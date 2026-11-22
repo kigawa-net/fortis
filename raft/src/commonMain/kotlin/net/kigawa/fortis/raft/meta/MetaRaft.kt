@@ -52,6 +52,15 @@ class MetaRaft private constructor(
     suspend fun putRange(range: RangeMetadata, timeout: Duration = 5.seconds) =
         submit(MetaCommand.PutRange(range), timeout)
 
+    /** ACTIVE なレンジの配置を更新し、epoch を進める。 */
+    suspend fun setReplicas(
+        rangeId: RangeId,
+        expectedEpoch: Long,
+        replicas: Set<String>,
+        timeout: Duration = 5.seconds,
+    ) = submit(MetaCommand.SetReplicas(rangeId, expectedEpoch, replicas), timeout)
+
+    /** メタデータ上で親を廃止し、子の境界を確定する。データとグループの準備は呼び出し側が行う。 */
     suspend fun splitRange(
         parent: RangeId,
         expectedEpoch: Long,

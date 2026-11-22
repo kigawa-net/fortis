@@ -23,8 +23,10 @@ import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.sharding.KeyRange
+import net.kigawa.fortis.raft.sharding.GroupHandle
 import net.kigawa.fortis.raft.sharding.RangeId
 import net.kigawa.fortis.raft.sharding.RangeMetadata
+import net.kigawa.fortis.raft.sharding.RangeRoute
 import net.kigawa.fortis.raft.sharding.RangeState
 import net.kigawa.fortis.raft.snapshot.FileRaftSnapshotStore
 import net.kigawa.fortis.raft.snapshot.SnapshotMetadata
@@ -124,6 +126,99 @@ class MetaRaftTest {
         assertFailsWith<IllegalArgumentException> {
             first.putRange(RangeMetadata(parent.keyRange, 10))
         }
+    }
+
+    @Test
+    fun setReplicasRejectsStaleEpochsAndUnregisteredNodesAndRetriesOnce() = runTest {
+        val first = Cluster(backgroundScope.coroutineContext).open("first")
+        first.bootstrap()
+        first.registerNode(node)
+        val range = RangeMetadata(KeyRange("all", null, null), epoch = 7)
+        first.putRange(range)
+        val before = first.localSnapshot()
+        assertFailsWith<IllegalArgumentException> { first.setReplicas(range.rangeId, 6, emptySet()) }
+        assertFailsWith<IllegalArgumentException> { first.setReplicas(range.rangeId, 7, setOf("unknown")) }
+        assertEquals(before, first.localSnapshot())
+
+        first.setReplicas(range.rangeId, 7, setOf("first"))
+        val updated = first.localSnapshot()
+        assertEquals(8L, updated.ranges.getValue(range.rangeId).epoch)
+        assertEquals(setOf("first"), updated.ranges.getValue(range.rangeId).replicas)
+        first.setReplicas(range.rangeId, 7, setOf("first"))
+        assertEquals(updated, first.localSnapshot())
+        assertFailsWith<IllegalArgumentException> { first.setReplicas(range.rangeId, 7, emptySet()) }
+
+        first.putRange(updated.ranges.getValue(range.rangeId).relocated())
+        assertFailsWith<IllegalArgumentException> { first.setReplicas(range.rangeId, 8, setOf("first")) }
+        val splitting = first.localSnapshot().ranges.getValue(range.rangeId).beginSplit()
+        first.putRange(splitting)
+        assertEquals(setOf("first"), first.localSnapshot().ranges.getValue(range.rangeId).replicas)
+        assertFailsWith<IllegalArgumentException> { first.setReplicas(range.rangeId, splitting.epoch, setOf("first")) }
+    }
+
+    @Test
+    fun setReplicasRemainsIdempotentAfterSnapshotInstallAndLeaderChange() = runTest {
+        val file = FsPath(
+            listOf(FsPath.Element.Name("tmp"), FsPath.Element.Name("fortis-meta-${Random.nextLong()}")),
+            isAbsolute = true,
+        ).toFile()
+        try {
+            val cluster = Cluster(backgroundScope.coroutineContext)
+            val first = cluster.open("first", FileRaftSnapshotStore(file))
+            first.bootstrap()
+            first.addLearner("second")
+            first.registerNode(node)
+            first.registerNode(RegisteredNode("second", "second:9000", RegisteredNodeState.ACTIVE, 10))
+            val range = RangeMetadata(KeyRange("all", null, null))
+            first.putRange(range)
+            first.setReplicas(range.rangeId, 0, setOf("first", "second"))
+            val boundary = first.saveSnapshot()
+
+            val second = cluster.open("second")
+            assertTrue(withContext(Dispatchers.Default) { first.catchUpLearner("second") })
+            assertEquals(listOf(boundary), cluster.installedSnapshots)
+            first.promoteLearner("second")
+            first.runtime.replicate()
+            second.runtime.onElectionTimeout()
+            assertIs<LeaderNode>(second.runtime.currentNode)
+            second.setReplicas(range.rangeId, 0, setOf("second", "first"))
+            assertEquals(1L, second.snapshot().ranges.getValue(range.rangeId).epoch)
+            second.setReplicas(range.rangeId, 1, setOf("second"))
+            second.runtime.replicate()
+            for (replica in listOf(first, second)) {
+                val updated = replica.localSnapshot().ranges.getValue(range.rangeId)
+                assertEquals(2L, updated.epoch)
+                assertEquals(setOf("second"), updated.replicas)
+            }
+        } finally {
+            file.deleteIfExists()
+        }
+    }
+
+    @Test
+    fun snapshotRouterRebuildsSplitBoundariesAndExcludesDeletedParent() = runTest {
+        val first = Cluster(backgroundScope.coroutineContext).open("first")
+        first.bootstrap()
+        first.registerNode(node)
+        val parent = RangeMetadata(KeyRange("parent", null, byteArrayOf(9)), epoch = 7, replicas = setOf("first"))
+        first.putRange(parent)
+        first.putRange(RangeMetadata(KeyRange("tail", byteArrayOf(9), null), epoch = 4))
+        val before = first.snapshot().toRouter()
+        fun route(id: String, epoch: Long) = RangeRoute(GroupHandle(id), epoch)
+        assertEquals(route("parent", 7), before.routeWithEpoch(byteArrayOf(5)))
+        assertEquals(route("tail", 4), before.routeWithEpoch(byteArrayOf(9)))
+
+        first.splitRange(parent.rangeId, 7, byteArrayOf(5), RangeId("left"), RangeId("right"))
+        val snapshot = first.snapshot()
+        val after = snapshot.toRouter()
+        assertEquals(RangeState.DELETED, snapshot.ranges.getValue(parent.rangeId).state)
+        assertTrue(snapshot.ranges.filterKeys { it.value != "tail" }.values.all { it.replicas == setOf("first") })
+        assertEquals(setOf("left", "right", "tail"), after.groups.keys)
+        assertEquals(route("left", 9), after.routeWithEpoch(byteArrayOf(4)))
+        assertEquals(route("right", 9), after.routeWithEpoch(byteArrayOf(5)))
+        assertEquals(route("right", 9), after.routeWithEpoch(byteArrayOf(8)))
+        assertEquals(route("tail", 4), after.routeWithEpoch(byteArrayOf(9)))
+        assertEquals(route("parent", 7), before.routeWithEpoch(byteArrayOf(5)))
     }
 
     @Test

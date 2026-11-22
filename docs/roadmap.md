@@ -4,7 +4,7 @@
 設計定義は `docs/architecture.md` を参照。本書はフェーズ・状態・残件に特化し、設計の重複記述は避ける。
 
 > 注記: #20 本文は計画時点の記述であり、チェックボックス状態も計画当時のものである。
-> 本書は PR #69〜#73 がマージされた `main` の実装状態を基準とする。#20 本文との差分は「#20 本文との差分注記」にまとめる。
+> 本書は PR #69〜#73 と、その後の Meta Raft とルーティングの連携実装を反映する。#20 本文との差分は「#20 本文との差分注記」にまとめる。
 
 ## 目的と対応表
 
@@ -13,8 +13,8 @@
 | 1 | — | Storage 基盤 | 完了 |
 | 2 | #18 / #17 / #26 | Raft 基盤 / Snapshot 回復 / CI | ほぼ完了（#17 完了） |
 | 3 | #21 | MVCC・版付き KV・snapshot read | 単一ノードで完了、複数レプリカは一部実装済み |
-| 4 | #22 | Range Sharding・Multi-Raft・Routing | 複数レンジで実装済み |
-| 5 | #23 | Meta Raft・Membership・配置・Rebalance | Meta Raft・昇格・移動計画を実装済み（実データ移動は未実装） |
+| 4 | #22 | Range Sharding・Multi-Raft・Routing | 複数レンジの操作と Meta snapshot からのルーティング更新を実装済み |
+| 5 | #23 | Meta Raft・Membership・配置・Rebalance | Meta Raft・昇格・レプリカ配置更新・ローカル反映・移動計画を実装済み |
 | 6 | #24 | KV Transaction・Cross-Shard 2PC・Recovery | 固定レンジ構成で 2PC・クラッシュ復旧まで実装済み |
 | 7 | #25 | LSM・可観測性・セキュリティ・運用 | 第一歩＋第二歩完了 |
 
@@ -44,13 +44,15 @@
 
 - PR #71 で `RangeMetadata` と epoch による古い要求の拒否、Leader redirect、レンジ単位の scan 分割と結果の結合を実装。
 - `RaftGroupManager` が複数レンジの Raft Runtime を管理し、レンジ単位で KV 操作と Raft RPC を振り分ける。
-- 残件は Meta Raft と連携したルーティング更新と、レンジ再構成時の切替。
+- Meta Raft の snapshot から Router を再構築し、レンジ境界と epoch を反映できる。
+- 残件は子レンジへのデータ複製を伴う split 時のルーティング切替。
 
 ### Phase 5 — Meta Raft (#23): メタデータ複製・昇格・移動計画を実装済み
 
 - PR #72 で専用 Raft Group の bootstrap、node registry と range map の複製、メタデータ上の原子的な split を実装。
 - Meta Raft の Learner 追加・catch-up・voter 昇格と、負荷に基づくレプリカ移動計画の算出を実装。
-- 残件はデータレンジのレプリカ移動と旧 voter の除外、split 時のデータ移動とルーティング切替、merge。
+- Meta Raft のレプリカ配置を epoch 付きで更新し、`RaftGroupManager.reconcile` でローカルグループの epoch 更新・生成・停止を行える。
+- 残件はレプリカの実データ移動、旧 voter の除外、split 時の子レンジへのデータ複製と安全な切り替え、merge。
 
 ### Phase 6 — Transaction (#24): 固定レンジ構成で実装済み
 
@@ -90,7 +92,7 @@
 ## 優先順位（現状に合わせた次の順序案）
 
 1. #21 の残件。timestamp・commit ordering、ローカル intent と版ストアの複製、レプリカ間の GC 境界の調整。
-2. #22・#23 の残件。Meta Raft とルーティングの連携、レプリカの実データ移動と旧 voter の除外、split 時のルーティング切替。
+2. #22・#23 の残件。レプリカの実データ移動と旧 voter の除外、split 時のデータ複製と安全なルーティング切替。
 3. #24 の残件。レンジ再構成との連携、確定処理の並列化、トランザクション記録の GC。
 4. #25 の残件。本番セキュリティ、障害試験、性能測定、運用手順。安全性に関わる作業は並行して進める。
 5. 未決定事項を順次確定する。Public Protocol、認証・認可、レプリカ移動手順を先行する。

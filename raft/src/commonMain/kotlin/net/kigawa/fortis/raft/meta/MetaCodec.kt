@@ -1,6 +1,7 @@
 package net.kigawa.fortis.raft.meta
 
 import net.kigawa.fortis.raft.sharding.KeyRange
+import net.kigawa.fortis.raft.sharding.RangeId
 import net.kigawa.fortis.raft.sharding.RangeMetadata
 import net.kigawa.fortis.raft.sharding.RangeState
 
@@ -25,12 +26,18 @@ internal class MetaWriter {
         long(node.lastHeartbeat)
     }
 
-    fun range(range: RangeMetadata) {
+    fun strings(values: Set<String>) {
+        long(values.size.toLong())
+        values.sorted().forEach(::string)
+    }
+
+    fun range(range: RangeMetadata, includeReplicas: Boolean = true) {
         string(range.rangeId.value)
         bytes(range.keyRange.startInclusive)
         bytes(range.keyRange.endExclusive)
         long(range.epoch)
         string(range.state.name)
+        if (includeReplicas) strings(range.replicas)
     }
 
     fun encode(): ByteArray {
@@ -74,14 +81,24 @@ internal class MetaReader(private val data: ByteArray) {
 
     fun node(): RegisteredNode = RegisteredNode(string(), string(), RegisteredNodeState.valueOf(string()), long())
 
-    fun range(): RangeMetadata =
-        RangeMetadata(KeyRange(string(), bytes(), bytes()), long(), RangeState.valueOf(string()))
+    fun strings(): Set<String> {
+        val size = count()
+        return buildSet {
+            repeat(size) { require(add(string())) { "Duplicate Meta Raft set entry" } }
+        }
+    }
+
+    fun range(includeReplicas: Boolean = true): RangeMetadata =
+        RangeMetadata(
+            KeyRange(string(), bytes(), bytes()), long(), RangeState.valueOf(string()),
+            if (includeReplicas) strings() else emptySet(),
+        )
 
     fun requireEnd() = require(offset == data.size) { "Trailing bytes in Meta Raft payload" }
 }
 
-internal fun MetaRaftSnapshot.encode(): ByteArray = MetaWriter().apply {
-    long(1)
+internal fun MetaRaftSnapshot.encode(lastReplicaUpdates: Set<RangeId> = emptySet()): ByteArray = MetaWriter().apply {
+    long(2)
     val config = membership
     long(config?.version ?: -1)
     if (config != null) {
@@ -96,11 +113,17 @@ internal fun MetaRaftSnapshot.encode(): ByteArray = MetaWriter().apply {
     long(nodes.size.toLong())
     nodes.values.sortedBy { it.nodeId }.forEach(::node)
     long(ranges.size.toLong())
-    ranges.values.sortedBy { it.rangeId.value }.forEach(::range)
+    ranges.values.sortedBy { it.rangeId.value }.forEach { range(it) }
+    strings(lastReplicaUpdates.map { it.value }.toSet())
 }.encode()
 
-internal fun decodeMetaSnapshot(data: ByteArray): MetaRaftSnapshot = with(MetaReader(data)) {
-    require(long() == 1L) { "Unsupported Meta Raft snapshot format" }
+internal data class DecodedMetaSnapshot(val snapshot: MetaRaftSnapshot, val lastReplicaUpdates: Set<RangeId>)
+
+internal fun decodeMetaSnapshot(data: ByteArray): MetaRaftSnapshot = decodeMetaSnapshotState(data).snapshot
+
+internal fun decodeMetaSnapshotState(data: ByteArray): DecodedMetaSnapshot = with(MetaReader(data)) {
+    val format = long()
+    require(format == 1L || format == 2L) { "Unsupported Meta Raft snapshot format" }
     val version = long()
     val membership = if (version == -1L) null else {
         val memberCount = count()
@@ -126,10 +149,12 @@ internal fun decodeMetaSnapshot(data: ByteArray): MetaRaftSnapshot = with(MetaRe
     val rangeCount = count()
     val ranges = buildMap {
         repeat(rangeCount) {
-            val range = range()
+            val range = range(includeReplicas = format >= 2)
             require(put(range.rangeId, range) == null)
         }
     }
+    val lastReplicaUpdates = if (format >= 2) strings().map(::RangeId).toSet() else emptySet()
+    require(lastReplicaUpdates.all { id -> ranges[id]?.let { it.state == RangeState.ACTIVE && it.epoch > 0 } == true })
     requireEnd()
-    MetaRaftSnapshot(membership, nodes, ranges, pendingPromotion)
+    DecodedMetaSnapshot(MetaRaftSnapshot(membership, nodes, ranges, pendingPromotion), lastReplicaUpdates)
 }
