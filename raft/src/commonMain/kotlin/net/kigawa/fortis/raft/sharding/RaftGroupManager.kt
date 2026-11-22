@@ -24,27 +24,30 @@ class RaftGroupManager(
     val nodeId: String,
     private val peerResolver: RaftPeerResolver,
 ) {
+    private val metadataLock = Mutex()
     private val registryLock = Mutex()
     private val groups = mutableMapOf<RangeId, Group>()
-    private val starting = mutableMapOf<RangeId, Group>()
     private val tombstones = mutableMapOf<RangeId, RangeMetadata>()
 
     /** レンジ専用のログ・永続状態・スナップショット・状態機械を持つランタイムを起動する。 */
-    suspend fun create(metadata: RangeMetadata, runtime: RaftRuntime) {
+    suspend fun create(metadata: RangeMetadata, runtime: RaftRuntime) = metadataLock.withLock {
+        startGroup(metadata, runtime)
+    }
+
+    private suspend fun startGroup(metadata: RangeMetadata, runtime: RaftRuntime) {
         require(metadata.state == RangeState.ACTIVE)
         val node = runtime.currentNode
         require(node.nodeId == nodeId) { "runtime belongs to another node" }
         val id = metadata.rangeId
         val group = Group(metadata, runtime)
         registryLock.withLock {
-            require(id !in groups && id !in tombstones && id !in starting) { "range ID already registered: $id" }
-            for (other in groups.values + starting.values) {
+            require(id !in groups && id !in tombstones) { "range ID already registered: $id" }
+            for (other in groups.values) {
                 val otherNode = other.runtime.currentNode
                 require(node.log !== otherNode.log && node.stateMachine !== otherNode.stateMachine &&
                     node.persistentStateStore !== otherNode.persistentStateStore &&
                     node.volatileState !== otherNode.volatileState) { "range groups must own independent Raft state" }
             }
-            starting[id] = group
         }
         try {
             runtime.start()
@@ -58,8 +61,6 @@ class RaftGroupManager(
                 }
             }
             throw failure
-        } finally {
-            withContext(NonCancellable) { registryLock.withLock { starting.remove(id) } }
         }
     }
 
@@ -70,30 +71,80 @@ class RaftGroupManager(
     suspend fun advancePlacementEpoch(route: RangeRoute): RangeMetadata = change(route, RangeMetadata::relocated)
 
     private suspend fun change(route: RangeRoute, update: (RangeMetadata) -> RangeMetadata): RangeMetadata =
-        withRange(route) { group -> update(group.metadata).also { group.metadata = it } }
+        metadataLock.withLock {
+            withRange(route) { group -> update(group.metadata).also { group.metadata = it } }
+        }
 
     /** グループを停止し、廃止した ID と最終世代を保持する。 */
-    suspend fun delete(route: RangeRoute): RangeMetadata {
+    suspend fun delete(route: RangeRoute): RangeMetadata = metadataLock.withLock {
         val group = find(route)
-        return group.clientLock.withLock {
+        group.clientLock.withLock {
             group.metadata.checkEpoch(route)
             if (group.metadata.state == RangeState.DELETED) throw RangeUnavailableException(route.rangeId)
-            val deleted = group.metadata.deleted()
-            group.rpcLock.withLock {
-                withContext(NonCancellable) {
-                    group.retired = true
-                    group.metadata = deleted
-                    registryLock.withLock {
-                        tombstones[route.rangeId] = deleted
-                    }
-                    try {
-                        group.runtime.stop()
-                    } finally {
-                        registryLock.withLock { groups.remove(route.rangeId) }
-                    }
+            group.metadata.deleted().also { retire(group, it) }
+        }
+    }
+
+    /**
+     * Meta のレンジ状態を適用する。新規 ACTIVE レンジの起動には [createRuntime] を使う。
+     * ファクトリは準備済みのランタイムを返す。ローカルで起動しないレンジには null を返す。
+     * ファクトリや起動処理が失敗した場合は、同じ構成で再試行できる。
+     */
+    suspend fun reconcile(
+        desired: Collection<RangeMetadata>,
+        createRuntime: suspend (RangeMetadata) -> RaftRuntime? = { null },
+    ) = metadataLock.withLock {
+        val ranges = desired.toList()
+        require(ranges.map { it.rangeId }.toSet().size == ranges.size) { "Duplicate range IDs in Meta metadata" }
+        for (metadata in ranges) {
+            val current = groups[metadata.rangeId]?.metadata ?: tombstones[metadata.rangeId] ?: continue
+            if (metadata.epoch < current.epoch) {
+                throw StaleRangeEpochException(metadata.rangeId, metadata.epoch, current.epoch)
+            }
+            require(metadata.epoch != current.epoch || current.hasSameMetadata(metadata)) {
+                "Conflicting metadata at epoch ${current.epoch} for ${current.rangeId.value}"
+            }
+            require(current.state != RangeState.DELETED || metadata.state == RangeState.DELETED) {
+                "Range ID already deleted: ${current.rangeId.value}"
+            }
+        }
+        // Fence the old routes before asking the caller to supply any new runtimes.
+        for (metadata in ranges) applyMetaMetadata(metadata)
+        for (metadata in ranges) {
+            if (metadata.state == RangeState.ACTIVE && metadata.rangeId !in groups) {
+                val runtime = createRuntime(metadata) ?: continue
+                startGroup(metadata, runtime)
+            }
+        }
+    }
+
+    private suspend fun applyMetaMetadata(metadata: RangeMetadata) {
+        val group = groups[metadata.rangeId]
+        if (group == null) {
+            if (metadata.state == RangeState.DELETED) registryLock.withLock {
+                tombstones[metadata.rangeId] = metadata
+            }
+            return
+        }
+        group.clientLock.withLock {
+            if (metadata.epoch == group.metadata.epoch) return
+            if (metadata.state == RangeState.DELETED) retire(group, metadata)
+            else group.metadata = metadata
+        }
+    }
+
+    private suspend fun retire(group: Group, deleted: RangeMetadata) {
+        group.rpcLock.withLock {
+            withContext(NonCancellable) {
+                group.retired = true
+                group.metadata = deleted
+                registryLock.withLock { tombstones[deleted.rangeId] = deleted }
+                try {
+                    group.runtime.stop()
+                } finally {
+                    registryLock.withLock { groups.remove(deleted.rangeId) }
                 }
             }
-            deleted
         }
     }
 

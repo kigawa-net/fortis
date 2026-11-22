@@ -1,5 +1,6 @@
 package net.kigawa.fortis.raft.meta
 
+import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RangeId
 import net.kigawa.fortis.raft.sharding.RangeMetadata
 
@@ -23,4 +24,7 @@ data class MetaRaftSnapshot(
     val nodes: Map<String, RegisteredNode>,
     val ranges: Map<RangeId, RangeMetadata>,
     val pendingPromotion: String? = null,
-)
+) {
+    /** 全キー空間を覆うレンジ構成から、この時点のルーターを構築する。 */
+    fun toRouter(): MultiRaftRouter = MultiRaftRouter.fromMetadata(ranges.values)
+}

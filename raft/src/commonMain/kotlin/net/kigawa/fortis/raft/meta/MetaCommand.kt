@@ -13,6 +13,7 @@ internal sealed interface MetaCommand {
     data class UpdateNode(val node: RegisteredNode) : MetaCommand
     data class RemoveNode(val nodeId: String) : MetaCommand
     data class PutRange(val range: RangeMetadata) : MetaCommand
+    data class SetReplicas(val rangeId: RangeId, val expectedEpoch: Long, val replicas: Set<String>) : MetaCommand
     data class Split(
         val parent: RangeId,
         val expectedEpoch: Long,
@@ -32,7 +33,8 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
         is MetaCommand.Register -> "register"
         is MetaCommand.UpdateNode -> "update-node"
         is MetaCommand.RemoveNode -> "remove-node"
-        is MetaCommand.PutRange -> "put-range"
+        is MetaCommand.PutRange -> if (range.replicas.isEmpty()) "put-range" else "put-range-with-replicas"
+        is MetaCommand.SetReplicas -> "set-replicas"
         is MetaCommand.Split -> "split"
     }).encodeToByteArray(),
     MetaWriter().apply {
@@ -44,7 +46,12 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
             is MetaCommand.Register -> node(command.node)
             is MetaCommand.UpdateNode -> node(command.node)
             is MetaCommand.RemoveNode -> string(command.nodeId)
-            is MetaCommand.PutRange -> range(command.range)
+            is MetaCommand.PutRange -> range(command.range, includeReplicas = command.range.replicas.isNotEmpty())
+            is MetaCommand.SetReplicas -> {
+                string(command.rangeId.value)
+                long(command.expectedEpoch)
+                strings(command.replicas)
+            }
             is MetaCommand.Split -> {
                 string(command.parent.value)
                 long(command.expectedEpoch)
@@ -68,7 +75,9 @@ internal fun RaftCommand.toMetaCommand(): MetaCommand {
                 "fortis/meta/1/register" -> MetaCommand.Register(node())
                 "fortis/meta/1/update-node" -> MetaCommand.UpdateNode(node())
                 "fortis/meta/1/remove-node" -> MetaCommand.RemoveNode(string())
-                "fortis/meta/1/put-range" -> MetaCommand.PutRange(range())
+                "fortis/meta/1/put-range" -> MetaCommand.PutRange(range(includeReplicas = false))
+                "fortis/meta/1/put-range-with-replicas" -> MetaCommand.PutRange(range())
+                "fortis/meta/1/set-replicas" -> MetaCommand.SetReplicas(RangeId(string()), long(), strings())
                 "fortis/meta/1/split" -> MetaCommand.Split(
                     RangeId(string()), long(), checkNotNull(bytes()), RangeId(string()), RangeId(string()),
                 )

@@ -9,6 +9,7 @@ import net.kigawa.fortis.raft.log.RaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.sharding.KeyOrder
 import net.kigawa.fortis.raft.sharding.KeyRange
+import net.kigawa.fortis.raft.sharding.RangeId
 import net.kigawa.fortis.raft.sharding.RangeMetadata
 import net.kigawa.fortis.raft.sharding.RangeState
 import net.kigawa.fortis.raft.snapshot.RaftSnapshotApplier
@@ -17,13 +18,18 @@ import net.kigawa.fortis.raft.vote.RaftVotingConfiguration
 internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftStateMachine {
     private val mutex = Mutex()
     private var state = MetaRaftSnapshot(null, emptyMap(), emptyMap())
+    // For each marked range, its last transition was SetReplicas at epoch - 1.
+    private var lastReplicaUpdates = emptySet<RangeId>()
 
     val snapshotApplier = RaftSnapshotApplier { _, data ->
-        val restored = decodeMetaSnapshot(data)
+        val (restored, replicaUpdates) = decodeMetaSnapshotState(data)
         require(restored.membership == null || initialVoterId in restored.membership.voters()) {
             "Meta Raft snapshot does not contain the initial voter"
         }
-        mutex.withLock { state = restored }
+        mutex.withLock {
+            state = restored
+            lastReplicaUpdates = replicaUpdates
+        }
     }
 
     suspend fun snapshot(): MetaRaftSnapshot = mutex.withLock {
@@ -34,10 +40,20 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
         )
     }
 
-    suspend fun encodeSnapshot(): ByteArray = mutex.withLock { state.encode() }
+    suspend fun encodeSnapshot(): ByteArray = mutex.withLock { state.encode(lastReplicaUpdates) }
 
     override suspend fun apply(command: RaftCommand) = mutex.withLock {
-        state = nextState(command.toMetaCommand())
+        val meta = command.toMetaCommand()
+        val next = nextState(meta)
+        if (next !== state) {
+            lastReplicaUpdates = when (meta) {
+                is MetaCommand.SetReplicas -> lastReplicaUpdates + meta.rangeId
+                is MetaCommand.PutRange -> lastReplicaUpdates - meta.range.rangeId
+                is MetaCommand.Split -> lastReplicaUpdates - meta.parent
+                else -> lastReplicaUpdates
+            }
+            state = next
+        }
     }
 
     suspend fun members(): Set<String> = mutex.withLock {
@@ -153,6 +169,7 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
             }
             is MetaCommand.RemoveNode -> state.copy(nodes = state.nodes - command.nodeId)
             is MetaCommand.PutRange -> putRange(command.range)
+            is MetaCommand.SetReplicas -> setReplicas(command)
             is MetaCommand.Split -> split(command)
         }
     }
@@ -160,9 +177,7 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
     private fun putRange(range: RangeMetadata): MetaRaftSnapshot {
         val previous = state.ranges[range.rangeId]
         if (previous != null) {
-            if (previous.epoch == range.epoch && previous.state == range.state && previous.keyRange == range.keyRange) {
-                return state
-            }
+            if (previous.hasSameMetadata(range)) return state
             require(previous.state != RangeState.DELETED && range.epoch > previous.epoch) {
                 "Stale range epoch or deleted range: ${range.rangeId.value}"
             }
@@ -173,6 +188,17 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
             }) { "Range overlaps an existing range: ${range.rangeId.value}" }
         }
         return state.copy(ranges = state.ranges + (range.rangeId to range))
+    }
+
+    private fun setReplicas(command: MetaCommand.SetReplicas): MetaRaftSnapshot {
+        val range = requireNotNull(state.ranges[command.rangeId]) { "Unknown range: ${command.rangeId.value}" }
+        require(range.state == RangeState.ACTIVE) { "Range is not active: ${range.rangeId.value}" }
+        require(command.replicas.all { it in state.nodes }) { "Replica nodes must be registered" }
+        if (range.rangeId in lastReplicaUpdates && command.expectedEpoch == range.epoch - 1 &&
+            range.replicas == command.replicas
+        ) return state
+        require(command.expectedEpoch == range.epoch) { "Stale range epoch: ${range.epoch}" }
+        return putRange(range.relocated(command.replicas))
     }
 
     private fun split(command: MetaCommand.Split): MetaRaftSnapshot {

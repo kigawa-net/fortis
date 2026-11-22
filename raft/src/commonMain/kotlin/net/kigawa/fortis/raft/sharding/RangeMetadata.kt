@@ -15,8 +15,13 @@ class RangeMetadata(
     val keyRange: KeyRange,
     val epoch: Long = 0,
     val state: RangeState = RangeState.ACTIVE,
+    replicas: Set<String> = emptySet(),
 ) {
+    constructor(keyRange: KeyRange, epoch: Long = 0, state: RangeState = RangeState.ACTIVE) :
+        this(keyRange, epoch, state, emptySet())
+
     val rangeId = RangeId(keyRange.rangeId)
+    val replicas: Set<String> = buildSet { addAll(replicas) }
 
     init {
         require(epoch >= 0) { "epoch must not be negative" }
@@ -25,7 +30,7 @@ class RangeMetadata(
     /** 分割の開始時に世代を進め、親レンジへのクライアント要求を停止する。 */
     fun beginSplit(): RangeMetadata {
         check(state == RangeState.ACTIVE)
-        return RangeMetadata(keyRange, nextEpoch(), RangeState.SPLITTING)
+        return RangeMetadata(keyRange, nextEpoch(), RangeState.SPLITTING, replicas)
     }
 
     /** 分割中の親から、境界を共有する二つの新しいレンジを作る。 */
@@ -37,21 +42,26 @@ class RangeMetadata(
             "split key must be inside the range"
         }
         val epoch = nextEpoch()
-        return RangeMetadata(KeyRange(left.value, start, key), epoch) to
-            RangeMetadata(KeyRange(right.value, key, keyRange.endExclusive), epoch)
+        return RangeMetadata(KeyRange(left.value, start, key), epoch, replicas = replicas) to
+            RangeMetadata(KeyRange(right.value, key, keyRange.endExclusive), epoch, replicas = replicas)
     }
 
     /** 再配置の切り替え時に世代を進める。 */
-    fun relocated(): RangeMetadata {
+    fun relocated(): RangeMetadata = relocated(replicas)
+
+    internal fun relocated(replicas: Set<String>): RangeMetadata {
         check(state == RangeState.ACTIVE)
-        return RangeMetadata(keyRange, nextEpoch())
+        return RangeMetadata(keyRange, nextEpoch(), replicas = replicas)
     }
 
     /** レンジを廃止して、同じ ID の再利用を防ぐ墓標を作る。 */
     fun deleted(): RangeMetadata {
         check(state != RangeState.DELETED)
-        return RangeMetadata(keyRange, nextEpoch(), RangeState.DELETED)
+        return RangeMetadata(keyRange, nextEpoch(), RangeState.DELETED, replicas)
     }
+
+    internal fun hasSameMetadata(other: RangeMetadata): Boolean =
+        keyRange == other.keyRange && epoch == other.epoch && state == other.state && replicas == other.replicas
 
     private fun nextEpoch(): Long {
         check(epoch < Long.MAX_VALUE) { "range epoch is exhausted" }

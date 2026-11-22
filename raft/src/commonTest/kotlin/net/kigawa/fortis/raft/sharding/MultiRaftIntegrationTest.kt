@@ -8,6 +8,9 @@ import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.MemoryRaftLog
+import net.kigawa.fortis.raft.meta.MetaRaft
+import net.kigawa.fortis.raft.meta.RegisteredNode
+import net.kigawa.fortis.raft.meta.RegisteredNodeState
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
 import net.kigawa.fortis.raft.node.RaftTimer
@@ -151,6 +154,83 @@ class MultiRaftIntegrationTest {
     }
 
     @Test
+    fun reconcileAppliesMetaEpochsAndLeavesUnrelatedGroupsAvailable() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val manager = RaftGroupManager("n1", resolver)
+        val meta = MetaRaft.open("n1", "n1", RpcRaftTransport(channel), coroutineContext = backgroundScope.coroutineContext)
+        meta.bootstrap()
+        meta.registerNode(RegisteredNode("n1", "localhost:9001", RegisteredNodeState.ACTIVE, 0))
+        meta.putRange(left)
+        meta.putRange(right)
+        val initial = meta.snapshot()
+        val leftRoute = initial.toRouter().routeWithEpoch(key(127))
+        val rightRoute = initial.toRouter().routeWithEpoch(key(128))
+        val runtimes = mutableMapOf<RangeId, RaftRuntime>()
+        manager.reconcile(initial.ranges.values) {
+            newRuntime(manager, it, channel).also { runtime -> runtimes[it.rangeId] = runtime }
+        }
+        for (runtime in runtimes.values) runtime.onElectionTimeout()
+        assertEquals(setOf(left.rangeId, right.rangeId), runtimes.keys)
+
+        meta.setReplicas(left.rangeId, left.epoch, setOf("n1"))
+        meta.setReplicas(left.rangeId, left.epoch + 1, emptySet())
+        val updated = meta.snapshot()
+        manager.reconcile(updated.ranges.values) { error("existing groups must be reused") }
+        val stale = assertFailsWith<StaleRangeEpochException> { manager.put(leftRoute, key(127), key(1)) }
+        assertEquals(left.epoch + 2, stale.current)
+        val currentRoute = updated.toRouter().routeWithEpoch(key(127))
+        assertIs<RangeResponse.Success<*>>(manager.put(currentRoute, key(127), key(1)))
+        assertIs<RangeResponse.Success<*>>(manager.put(rightRoute, key(128), key(2)))
+
+        val eligibleRight = right.relocated()
+        assertFailsWith<StaleRangeEpochException> { manager.reconcile(listOf(eligibleRight, left)) }
+        assertContentEquals(key(2), assertIs<RangeResponse.Success<ByteArray?>>(manager.get(rightRoute, key(128))).value)
+        assertContentEquals(key(1), assertIs<RangeResponse.Success<ByteArray?>>(manager.get(currentRoute, key(127))).value)
+    }
+
+    @Test
+    fun reconcileFencesSplittingParentAndStopsDeletedGroupAtMetaEpoch() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val manager = RaftGroupManager("n1", resolver)
+        channel.registerGroupManager(manager)
+        val timer = RecordingTimer()
+        val parent = RangeMetadata(KeyRange("parent", null, null))
+        val parentRuntime = runtime(manager, parent, channel, timer = timer)
+        parentRuntime.onElectionTimeout()
+        val parentRoute = RangeRoute(GroupHandle("parent"), parent.epoch)
+        val splitting = parent.beginSplit()
+        manager.reconcile(listOf(splitting)) { error("splitting parent already exists") }
+        assertFailsWith<StaleRangeEpochException> { manager.put(parentRoute, key(127), key(1)) }
+        assertFailsWith<RangeUnavailableException> {
+            manager.put(parentRoute.copy(epoch = splitting.epoch), key(127), key(1))
+        }
+        assertEquals(RaftTimeoutEvent.Heartbeat, timer.lastEvent)
+
+        val (lower, upper) = splitting.splitAt(key(128), left.rangeId, right.rangeId)
+        val deleted = RangeMetadata(parent.keyRange, epoch = 12, state = RangeState.DELETED)
+        val desired = listOf(deleted, lower, upper)
+        manager.reconcile(desired)
+        assertNull(timer.lastEvent)
+        val stale = assertFailsWith<StaleRangeEpochException> { manager.put(parentRoute, key(127), key(1)) }
+        assertEquals(deleted.epoch, stale.current)
+        assertFailsWith<RangeUnavailableException> {
+            manager.put(parentRoute.copy(epoch = deleted.epoch), key(127), key(1))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            manager.reconcile(listOf(RangeMetadata(parent.keyRange, epoch = 13)))
+        }
+        val childRoute = MultiRaftRouter.fromMetadata(desired).routeWithEpoch(key(127))
+        assertFailsWith<RangeUnavailableException> { manager.put(childRoute, key(127), key(1)) }
+        var child: RaftRuntime? = null
+        manager.reconcile(desired) {
+            if (it.rangeId == lower.rangeId) newRuntime(manager, it, channel).also { runtime -> child = runtime }
+            else null
+        }
+        checkNotNull(child).onElectionTimeout()
+        assertIs<RangeResponse.Success<*>>(manager.put(childRoute, key(127), key(1)))
+    }
+
+    @Test
     fun scanClipsShardQueriesMergesUnsignedOrderAndHonorsLimit() = runTest {
         val channel = InMemoryRaftRpcChannel()
         val manager = RaftGroupManager("n1", resolver)
@@ -197,15 +277,21 @@ class MultiRaftIntegrationTest {
         channel: InMemoryRaftRpcChannel,
         peers: Set<String> = emptySet(),
         timer: RaftTimer = RaftTimer.None,
+    ): RaftRuntime = newRuntime(manager, metadata, channel, peers, timer).also { manager.create(metadata, it) }
+
+    private suspend fun TestScope.newRuntime(
+        manager: RaftGroupManager,
+        metadata: RangeMetadata,
+        channel: InMemoryRaftRpcChannel,
+        peers: Set<String> = emptySet(),
+        timer: RaftTimer = RaftTimer.None,
     ): RaftRuntime {
         val node = RaftNodeBuilder(
             manager.nodeId, peers, MemoryRaftPersistentStateStore(), RaftVolatileState(),
             MemoryRaftLog(), StorageEngineStateMachine(MemoryMvccStorageEngine()), timer,
         ).build()
         val transport = RpcRaftTransport.forGroup(metadata.rangeId.value, channel)
-        return RaftRuntime(node, transport, proposalCoroutineContext = backgroundScope.coroutineContext).also {
-            manager.create(metadata, it)
-        }
+        return RaftRuntime(node, transport, proposalCoroutineContext = backgroundScope.coroutineContext)
     }
 
     private class RecordingTimer : RaftTimer {
