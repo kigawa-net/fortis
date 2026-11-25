@@ -35,6 +35,15 @@ class StorageEngineStateMachine(
     /** Local read; call through RaftRuntime.linearizableRead for a quorum-confirmed read. */
     suspend fun get(key: ByteArray): ByteArray? = storage.get(key)
 
+    /**
+     * 値とそのキーの最終書き込み revision（Raft log index）を返す。未書き込みまたは削除済みは null。
+     * 線形化可能読み取り（RaftRuntime.linearizableRead）の中で呼ぶこと。
+     */
+    suspend fun getWithRevision(key: ByteArray): StoredValue? {
+        val value = storage.get(key) ?: return null
+        return StoredValue(value, versioned().versionOf(key))
+    }
+
     internal suspend fun getAt(key: ByteArray, revision: Long): ByteArray? = versioned().getAt(key, revision)
 
     internal suspend fun versionOf(key: ByteArray): Long = versioned().versionOf(key)
@@ -117,4 +126,17 @@ class StorageEngineStateMachine(
         checkNotNull(storage as? VersionedFortisStorageEngine) {
             "Conditional batch requires a versioned storage engine"
         }
+}
+
+/** [StorageEngineStateMachine.getWithRevision] の結果。[revision] は最終書き込みの Raft log index（>0）。 */
+class StoredValue(value: ByteArray, val revision: Long) {
+    val value: ByteArray = value.copyOf()
+        get() = field.copyOf()
+
+    override fun equals(other: Any?): Boolean =
+        other is StoredValue && revision == other.revision && value.contentEquals(other.value)
+
+    override fun hashCode(): Int = 31 * value.contentHashCode() + revision.hashCode()
+
+    override fun toString(): String = "StoredValue(size=${value.size}, revision=$revision)"
 }

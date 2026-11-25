@@ -108,7 +108,10 @@ class ConditionalBatchClusterTest {
 
         val losing = request("loser", listOf(KvCondition.Absent(k1)), listOf(KvMutation.Put(k2, v2)))
         val rejected = assertIs<ConditionalBatchResponse.Stored>(client.submit(losing))
-        assertEquals(BatchOutcome.Rejected(0, observedRevision = 2L), rejected.receipt.outcome)
+        val rejectedOutcome = assertIs<BatchOutcome.Rejected>(rejected.receipt.outcome)
+        assertEquals(0, rejectedOutcome.failedCondition)
+        assertEquals(2L, rejectedOutcome.observedRevision)
+        assertTrue(rejectedOutcome.raftIndex > 2L)
         leader.runtime.onHeartbeatTimeout()
 
         for (node in cluster.nodes.values) {

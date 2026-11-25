@@ -153,9 +153,10 @@ object ConditionalBatchCodec {
                 }
 
                 is BatchOutcome.Rejected -> {
-                    writer.byte(OUTCOME_REJECTED)
+                    writer.byte(OUTCOME_REJECTED_WITH_INDEX)
                     writer.int(outcome.failedCondition)
                     writer.long(outcome.observedRevision)
+                    writer.long(outcome.raftIndex)
                 }
             }
         }
@@ -195,6 +196,7 @@ object ConditionalBatchCodec {
             val outcome = when (val tag = reader.byte()) {
                 OUTCOME_APPLIED -> BatchOutcome.Applied(reader.long())
                 OUTCOME_REJECTED -> BatchOutcome.Rejected(reader.int(), reader.long())
+                OUTCOME_REJECTED_WITH_INDEX -> BatchOutcome.Rejected(reader.int(), reader.long(), reader.long())
                 else -> throw IllegalArgumentException("Unknown outcome tag: $tag")
             }
             RequestReceipt(principal, requestId, digest, outcome)
@@ -208,6 +210,7 @@ object ConditionalBatchCodec {
 
     private const val OUTCOME_APPLIED: Byte = 1
     private const val OUTCOME_REJECTED: Byte = 2
+    private const val OUTCOME_REJECTED_WITH_INDEX: Byte = 3
 }
 
 internal data class MvccSnapshotMetadata(val floor: Long, val issuedTimestamp: Long)
