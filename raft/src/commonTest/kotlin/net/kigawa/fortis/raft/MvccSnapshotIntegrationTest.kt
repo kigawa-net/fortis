@@ -2,7 +2,10 @@ package net.kigawa.fortis.raft
 
 import kotlinx.coroutines.test.runTest
 import net.kigawa.fortis.raft.batch.BatchOutcome
+import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
+import net.kigawa.fortis.raft.batch.MvccSnapshotMetadata
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
+import net.kigawa.fortis.storage.engine.mvcc.MvccHistoryRecord
 import net.kigawa.fortis.storage.engine.mvcc.MvccCommitResult
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -30,6 +33,24 @@ class MvccSnapshotIntegrationTest {
         assertFailsWith<IllegalStateException> { target.release(pin) }
         assertFailsWith<IllegalStateException> { target.commit(reservation) }
         assertEquals(reservation.version + 1, target.nextTimestamp())
+    }
+
+    @Test
+    fun raftInstallReplacesLegacyReservedTimestampHighWaterMark() = runTest {
+        val key = byteArrayOf(1)
+        val history = listOf(MvccHistoryRecord(key, 5, byteArrayOf(10)))
+        val legacy = ConditionalBatchCodec.encodeSnapshot(history, emptyList(), MvccSnapshotMetadata(0, 100))
+        val current = ConditionalBatchCodec.encodeSnapshot(history, emptyList(), MvccSnapshotMetadata(5, 5))
+        val storage = MemoryMvccStorageEngine()
+        val machine = StorageEngineStateMachine(storage)
+        machine.bindToRaft()
+        machine.restoreSnapshot(legacy)
+        assertEquals(100L, storage.checkpoint().issuedTimestamp)
+
+        machine.installSnapshot(current)
+
+        assertContentEquals(current, machine.snapshotData())
+        assertFailsWith<IllegalStateException> { storage.nextTimestamp() }
     }
 
     @Test

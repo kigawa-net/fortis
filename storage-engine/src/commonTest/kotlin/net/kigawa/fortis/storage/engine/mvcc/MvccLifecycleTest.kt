@@ -16,6 +16,54 @@ class MvccLifecycleTest {
     private val otherKey = byteArrayOf(2)
 
     @Test
+    fun raftBindingRejectsLocalVersionSourcesAndCompaction() = runTest {
+        val storage = MemoryMvccStorageEngine()
+        storage.bindToRaft()
+        storage.bindToRaft()
+        assertFailsWith<IllegalStateException> { storage.nextTimestamp() }
+        assertFailsWith<IllegalStateException> { storage.beginWrite(key, byteArrayOf(1)) }
+        assertFailsWith<IllegalStateException> { storage.put(key, byteArrayOf(1)) }
+        assertFailsWith<IllegalStateException> { storage.delete(key) }
+        storage.putAt(key, byteArrayOf(1), 5)
+        assertFailsWith<IllegalStateException> { storage.compact(5) }
+        assertFailsWith<IllegalStateException> { storage.compactBelowSafePoint(6) }
+        assertFailsWith<IllegalStateException> { storage.collectGarbage() }
+        assertEquals(5L, storage.latestVersion())
+        assertEquals(0L, storage.checkpoint().compactedFloor)
+    }
+
+    @Test
+    fun localReservationPreventsBindingAndCanStillCommit() = runTest {
+        val storage = MemoryMvccStorageEngine()
+        val intent = storage.beginWrite(key, byteArrayOf(1))
+        assertFailsWith<IllegalStateException> { storage.bindToRaft() }
+        assertEquals(MvccCommitResult.COMMITTED, storage.commit(intent))
+        assertEquals(intent.version + 1, storage.nextTimestamp())
+    }
+
+    @Test
+    fun replicatedBoundaryInvalidatesOldReadsButPreservesPinReleaseAndFloorRead() = runTest {
+        val storage = MemoryMvccStorageEngine()
+        storage.bindToRaft()
+        storage.putAt(key, byteArrayOf(1), 1)
+        val firstPin = storage.retainLatest()
+        val secondPin = storage.retain(1)
+        storage.putAt(key, byteArrayOf(2), 2)
+        val floorPin = storage.retainLatest()
+
+        storage.applyReplicatedGcBoundary(3)
+        storage.applyReplicatedGcBoundary(2)
+        assertEquals(2L, storage.checkpoint().compactedFloor)
+        assertEquals(listOf(2L), storage.exportHistory().map { it.version })
+        assertFailsWith<IllegalArgumentException> { storage.getAt(key, firstPin.version) }
+        assertEquals(MvccScanResult.Compacted(2), storage.scanPrefixAt(byteArrayOf(), firstPin.version, null, 1))
+        assertContentEquals(byteArrayOf(2), storage.getAt(key, floorPin.version))
+        storage.release(firstPin)
+        storage.release(secondPin)
+        storage.release(floorPin)
+    }
+
+    @Test
     fun sequentialTimestampsAreStrictlyIncreasingWithoutPublishingVersions() = runTest {
         val storage = MemoryMvccStorageEngine()
         val timestamps = (1..100).map { storage.nextTimestamp() }

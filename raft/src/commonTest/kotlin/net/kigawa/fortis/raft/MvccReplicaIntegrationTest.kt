@@ -29,6 +29,7 @@ import net.kigawa.fortis.raft.transport.RaftRpcHandler
 import net.kigawa.fortis.raft.transport.RpcRaftTransport
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
+import net.kigawa.fortis.storage.engine.mvcc.MvccScanResult
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -58,22 +59,31 @@ class MvccReplicaIntegrationTest {
         val initial = a.propose(RaftCommand.Put(key, first))
         val updated = a.propose(RaftCommand.Put(key, second))
         val deleted = a.propose(RaftCommand.Delete(otherKey))
-        val pin = c.storage.retain(initial)
+        val leaderPin = a.storage.retain(initial)
+        val pin = b.storage.retain(initial)
+        cluster.setAvailable("c", false)
         val gc = a.collectGarbage()
         assertEquals(deleted + 1, gc.garbageCollectionSafePoint)
         assertNull(gc.command)
         assertEquals(gc, gc.copy())
-        assertEquals(gc.index, c.runtime.currentNode.volatileState.lastApplied)
+        assertEquals(gc.index, b.runtime.currentNode.volatileState.lastApplied)
         assertEquals(0L, c.storage.checkpoint().compactedFloor)
-        assertContentEquals(first, c.storage.getAt(key, initial))
-        c.storage.release(pin)
+        assertSameMvcc(a, b, deleted)
+        assertFailsWith<IllegalArgumentException> { b.storage.getAt(key, pin.version) }
+        val scan = b.storage.scanPrefixAt(byteArrayOf(), pin.version, null, 10)
+        assertEquals(deleted, assertIs<MvccScanResult.Compacted>(scan).floor)
+        a.storage.release(leaderPin)
+        b.storage.release(pin)
 
-        a.collectGarbage()
+        cluster.setAvailable("c", true)
+        a.runtime.onHeartbeatTimeout()
         assertEquals(listOf(updated, deleted), a.storage.exportHistory().map { it.version })
         for (peer in listOf(b, c)) assertSameMvcc(a, peer, deleted)
 
         cluster.setAvailable("a", false)
         b.elect()
+        b.collectGarbage()
+        assertSameMvcc(b, c, deleted)
         val inserted = b.propose(RaftCommand.Put(otherKey, first))
         val tombstone = b.propose(RaftCommand.Delete(key))
         b.collectGarbage()
@@ -90,6 +100,62 @@ class MvccReplicaIntegrationTest {
     }
 
     @Test
+    fun retentionWindowCountsLogRevisions() = runTest {
+        val cluster = Cluster(backgroundScope.coroutineContext)
+        val a = cluster.open("a")
+        val b = cluster.open("b")
+        val c = cluster.open("c")
+        a.elect()
+        val initial = a.propose(RaftCommand.Put(key, first))
+        val retained = a.propose(RaftCommand.Put(key, second))
+        val next = a.propose(RaftCommand.Put(key, first))
+        val latest = a.propose(RaftCommand.Put(key, second))
+
+        assertFailsWith<IllegalArgumentException> { a.runtime.proposeCollectGarbage(retainRevisions = -1) }
+        val oversized = a.runtime.proposeCollectGarbage(retainRevisions = Long.MAX_VALUE)
+        assertEquals(0L, oversized.garbageCollectionSafePoint)
+        assertEquals(0L, a.storage.checkpoint().compactedFloor)
+        val gc = a.runtime.proposeCollectGarbage(retainRevisions = 1)
+        a.runtime.onHeartbeatTimeout()
+
+        assertEquals(latest - 1, gc.garbageCollectionSafePoint)
+        assertEquals(listOf(retained, next, latest), a.storage.exportHistory().map { it.version })
+        assertFailsWith<IllegalArgumentException> { a.storage.getAt(key, initial) }
+        for (peer in listOf(b, c)) assertSameMvcc(a, peer, retained)
+    }
+
+    @Test
+    fun overwrittenUncommittedEntryNeverPublishesAnMvccVersion() = runTest {
+        val cluster = Cluster(backgroundScope.coroutineContext)
+        val a = cluster.open("a")
+        val b = cluster.open("b")
+        val c = cluster.open("c")
+        a.elect()
+        val firstVersion = a.propose(RaftCommand.Put(key, first))
+        cluster.setAvailable("b", false)
+        cluster.setAvailable("c", false)
+        val uncommitted = a.runtime.appendCommand(RaftCommand.Delete(key))
+        assertEquals(firstVersion, a.storage.latestVersion())
+        assertEquals(listOf(firstVersion), a.storage.exportHistory().map { it.version })
+
+        cluster.setAvailable("a", false)
+        cluster.setAvailable("b", true)
+        cluster.setAvailable("c", true)
+        b.elect()
+        val updated = b.propose(RaftCommand.Put(key, second))
+        val deleted = b.propose(RaftCommand.Delete(key))
+        cluster.setAvailable("a", true)
+        b.runtime.onHeartbeatTimeout()
+
+        assertEquals(b.runtime.currentNode.log.get(uncommitted.index), a.runtime.currentNode.log.get(uncommitted.index))
+        assertNull(assertNotNull(a.runtime.currentNode.log.get(uncommitted.index)).command)
+        assertTrue(updated > uncommitted.index)
+        assertTrue(deleted > updated)
+        assertEquals(listOf(firstVersion, updated, deleted), b.storage.exportHistory().map { it.version })
+        for (peer in listOf(a, c)) assertSameMvcc(b, peer, 0)
+    }
+
+    @Test
     fun prepareIsAppliedButInvisibleOnEveryReplicaUntilCommit() = runTest {
         val cluster = Cluster(backgroundScope.coroutineContext)
         val leader = cluster.open("a")
@@ -101,6 +167,10 @@ class MvccReplicaIntegrationTest {
         val prepare = ConditionalBatchRequest("client", "txn$PREPARED_BATCH_SUFFIX", conditions, mutations, BatchMode.PREPARE)
         val prepared = leader.propose(RaftCommand.ConditionalBatch(prepare))
         for (replica in replicas) {
+            // A Raft-backed engine cannot create a local intent for the applier to commit.
+            assertFailsWith<IllegalStateException> { replica.storage.beginWrite(key, first) }
+            assertFailsWith<IllegalStateException> { replica.storage.nextTimestamp() }
+            assertTrue(replica.storage.checkpoint().uncommittedVersions.isEmpty())
             assertEquals(BatchOutcome.Applied(prepared), replica.machine.receipts.find("client", prepare.requestId)?.outcome)
             assertNull(replica.machine.get(key))
             assertNull(replica.machine.getAt(key, prepared))
@@ -138,11 +208,14 @@ class MvccReplicaIntegrationTest {
                 )
                 val updated = leader.propose(RaftCommand.ConditionalBatch(update))
                 val floor = leader.propose(RaftCommand.Delete(key))
+                val prepare = ConditionalBatchRequest(
+                    "client", "pending$PREPARED_BATCH_SUFFIX", listOf(KvCondition.Absent(otherKey)),
+                    listOf(KvMutation.Put(otherKey, first)), BatchMode.PREPARE,
+                )
+                val prepared = leader.propose(RaftCommand.ConditionalBatch(prepare))
                 val gc = leader.collectGarbage()
                 val diskLog = FileRaftLog.open(Fs.getPath("$prefix-a.log").toFile())
                 assertEquals(gc, diskLog.get(gc.index))
-                val reserved = leader.storage.beginWrite(otherKey, first)
-                assertEquals(gc.index, reserved.version)
                 val metadata = leader.runtime.saveMvccSnapshot()
                 assertEquals(gc.index, metadata.lastIncludedIndex)
                 val saved = assertNotNull(cluster.snapshotStore("a").load())
@@ -155,7 +228,7 @@ class MvccReplicaIntegrationTest {
                 val restarted = cluster.open("a")
                 assertEquals(metadata, restarted.runtime.currentNode.log.snapshotMetadata())
                 assertEquals(gc.index, restarted.runtime.currentNode.volatileState.lastApplied)
-                assertRestored(leader, restarted, floor, initial, reserved.version)
+                assertRestored(leader, restarted, floor, initial)
                 assertNull(lagging.machine.receipts.find("client", update.requestId))
 
                 restarted.elect()
@@ -166,11 +239,12 @@ class MvccReplicaIntegrationTest {
                 val installed = assertNotNull(cluster.snapshotStore("c").load())
                 assertEquals(metadata, installed.first)
                 assertContentEquals(saved.second, installed.second)
-                assertRestored(leader, lagging, floor, initial, reserved.version)
+                assertRestored(leader, lagging, floor, initial)
                 for (replica in listOf(restarted, lagging)) {
                     assertEquals(BatchOutcome.Applied(updated), replica.machine.receipts.find("client", update.requestId)?.outcome)
+                    assertEquals(BatchOutcome.Applied(prepared), replica.machine.receipts.find("client", prepare.requestId)?.outcome)
+                    assertFailsWith<IllegalStateException> { replica.storage.nextTimestamp() }
                 }
-                assertEquals(reserved.version + 1, restarted.storage.nextTimestamp())
 
                 restarted.propose(RaftCommand.Put(key, first))
                 assertSameMvcc(restarted, lagging, floor)
@@ -187,9 +261,8 @@ class MvccReplicaIntegrationTest {
         }
     }
 
-    private suspend fun assertRestored(source: Replica, restored: Replica, floor: Long, old: Long, issued: Long) {
+    private suspend fun assertRestored(source: Replica, restored: Replica, floor: Long, old: Long) {
         assertSameMvcc(source, restored, floor)
-        assertEquals(issued, restored.storage.checkpoint().issuedTimestamp)
         assertFailsWith<IllegalArgumentException> { restored.machine.getAt(key, old) }
         assertNull(restored.machine.getAt(key, floor))
         assertNull(restored.machine.get(key))
@@ -207,6 +280,7 @@ class MvccReplicaIntegrationTest {
             assertContentEquals(left.key, right.key)
             assertContentEquals(left.value, right.value)
         }
+        assertContentEquals(expected.machine.snapshotData(), actual.machine.snapshotData())
     }
 
     private class Cluster(private val context: CoroutineContext, private val prefix: String? = null) {

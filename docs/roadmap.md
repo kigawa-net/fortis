@@ -33,12 +33,13 @@
 - #17（PR #69）完了。Snapshot 永続化、単一メッセージ／チャンクでの InstallSnapshot、base-index 前方圧縮、snapshot とログによる再起動復旧を実装。詳細は `docs/architecture.md` のスナップショット節を参照。
   - 従来の単一メッセージ形式・未圧縮ログ・版1スナップショットとの読み取り互換性を維持。
 
-### Phase 3 — MVCC (#21): 複数レプリカは一部実装済み
+### Phase 3 — MVCC (#21): グループ内の複数レプリカ対応（A 分類）
 
 - PR #70 で単調増加する timestamp の発行、write intent の予約・確定・破棄、版ベースの競合検出、pin と GC safe point に基づく version GC・stale intent GC を実装。
-- ローカル checkpoint は未確定の予約版を stale として復元する。Raft では GC 境界を複製し、永続スナップショット v2 で確定履歴・floor・発行済み timestamp 上限・受付記録を復元する。v1 の読み取りにも対応する。[MVCC 契約](mvcc-contract.md)
-- 3 レプリカで履歴と floor の一致、リーダー交代、PREPARE の非露出、GC 後の再起動と InstallSnapshot を検証した。
-- #21 の残件 (1)(2)(3)(8) は timestamp 衝突回避と順序付け（HLC を含む）、ローカル write intent と版ストアの複製、レプリカ間の GC 境界の調整。
+- 版の発行と順序はグループ内の Raft log index に統一した。Raft 管理下ではローカル counter の発行を拒否し、未コミットの末尾切り詰め後もキーごとの確定版は厳密に増加する。
+- ローカル write intent はエンジン内で管理する。Raft は PREPARE の受付記録を複製し、COMMIT_PREPARED の適用まで値の変更を公開しない。v2 スナップショットは確定履歴・floor・発行済み timestamp 上限・受付記録を復元し、v1 の読み取りにも対応する。
+- リーダーが保持窓を含めて決めた GC 境界をログで複製する。各レプリカはローカル pin に関わらず同じ floor に進む。3 レプリカでログ追従、リーダー交代、GC 後の再起動と InstallSnapshot をまたぐ履歴・floor・スナップショットの一致を検証した。[MVCC 契約](mvcc-contract.md)
+- グループ間の順序付け（HLC を含む）と、レプリカをまたぐ active read・transaction を考慮した GC 境界の調整は別 issue に切り出す。
 
 ### Phase 4 — Range Sharding (#22): 複数レンジで実装済み
 
@@ -91,7 +92,7 @@
 
 ## 優先順位（現状に合わせた次の順序案）
 
-1. #21 の残件。timestamp・commit ordering、ローカル intent と版ストアの複製、レプリカ間の GC 境界の調整。
+1. Phase 3 の後続。グループ間の順序付けと、レプリカをまたぐ active read・transaction を考慮した GC 境界の調整。
 2. #22・#23 の残件。レプリカの実データ移動と旧 voter の除外、split 時のデータ複製と安全なルーティング切替。
 3. #24 の残件。レンジ再構成との連携、確定処理の並列化、トランザクション記録の GC。
 4. #25 の残件。本番セキュリティ、障害試験、性能測定、運用手順。安全性に関わる作業は並行して進める。

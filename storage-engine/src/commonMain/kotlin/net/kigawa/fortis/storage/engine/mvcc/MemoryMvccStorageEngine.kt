@@ -5,6 +5,8 @@ import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.storage.engine.ByteArrayKey
 import net.kigawa.fortis.storage.engine.BytewiseOrder
 import net.kigawa.fortis.storage.engine.hasBytePrefix
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 // バージョン付き履歴エントリ。value=null は削除マーカー。
 class VersionedEntry(
@@ -27,7 +29,11 @@ class VersionedEntry(
 }
 
 // メモリ常駐の MVCC 実装
+@OptIn(ExperimentalAtomicApi::class)
 class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
+    private enum class Mode { UNBOUND, LOCAL, RAFT }
+
+    private val mode = AtomicReference(Mode.UNBOUND)
     private val histories = mutableMapOf<ByteArrayKey, MutableList<VersionedEntry>>()
     private var latest = 0L
     private var issuedTimestamp = 0L
@@ -35,9 +41,20 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     private val staleIntents = mutableSetOf<Long>()
     // ピン留め中の version と参照数
     private val pins = mutableMapOf<Long, Int>()
-    // compact 済みの上限。retain はこの版以下を拒否する。
+    // 履歴を復元できる最古の版。retain はこの版以下を拒否する。
     private var compactedFloor = 0L
     private val mutex = Mutex()
+
+    /** Raft が版と GC 境界を管理する。ローカル counter / GC 使用後の切り替えは拒否する。 */
+    fun bindToRaft() {
+        mode.compareAndSet(Mode.UNBOUND, Mode.RAFT)
+        check(mode.load() == Mode.RAFT) { "Raft requires an engine without local writes or compaction" }
+    }
+
+    private fun requireLocalMode() {
+        mode.compareAndSet(Mode.UNBOUND, Mode.LOCAL)
+        check(mode.load() == Mode.LOCAL) { "Raft manages MVCC versions and compaction" }
+    }
 
     override suspend fun get(key: ByteArray): ByteArray? = mutex.withLock {
         newestAt(histories[ByteArrayKey(key)], Long.MAX_VALUE)?.copyOf()
@@ -111,6 +128,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     }
 
     override suspend fun compact(upToVersion: Long) = mutex.withLock {
+        requireLocalMode()
         val floor = pins.keys.minOrNull()
         require(floor == null || upToVersion < floor) {
             "compact($upToVersion) would destroy retained snapshot at version $floor"
@@ -118,12 +136,21 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
         compactLocked(upToVersion)
     }
 
-    /** Raft から指定された境界未満を圧縮する。対象の版が pin 中なら見送る。 */
+    /** ローカルで指定された境界未満を圧縮する。対象の版が pin 中なら見送る。 */
     suspend fun compactBelowSafePoint(safePoint: Long) = mutex.withLock {
+        requireLocalMode()
         if (safePoint <= 0) return@withLock
         val upToVersion = minOf(latest, safePoint - 1)
         if (upToVersion <= compactedFloor || pins.keys.any { it <= upToVersion }) return@withLock
         compactLocked(upToVersion)
+    }
+
+    /** 確定済み Raft ログの GC 境界を適用する。pin は release 用に保持する。 */
+    suspend fun applyReplicatedGcBoundary(safePoint: Long) = mutex.withLock {
+        check(mode.load() == Mode.RAFT) { "Replicated GC requires Raft management" }
+        if (safePoint <= 0) return@withLock
+        val upToVersion = minOf(latest, safePoint - 1)
+        if (upToVersion > compactedFloor) compactLocked(upToVersion)
     }
 
     private fun compactLocked(upToVersion: Long) {
@@ -143,6 +170,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     suspend fun nextTimestamp(): Long = mutex.withLock { nextTimestampLocked() }
 
     private fun nextTimestampLocked(): Long {
+        requireLocalMode()
         val previous = maxOf(issuedTimestamp, latest, compactedFloor)
         check(previous < Long.MAX_VALUE) { "timestamp exhausted" }
         issuedTimestamp = previous + 1
@@ -204,6 +232,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
 
     /** pin を保護して履歴と stale 予約を GC し、削除した予約数を返す。 */
     suspend fun collectGarbage(): Int = mutex.withLock {
+        requireLocalMode()
         val safePoint = gcSafePointLocked()
         compactLocked(minOf(latest, safePoint - 1))
         val removed = staleIntents.filter { it < safePoint }
@@ -226,6 +255,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
         check(histories.isEmpty() && issuedTimestamp == 0L && compactedFloor == 0L) {
             "checkpoint restore target must be empty"
         }
+        requireLocalMode()
         for (record in checkpoint.history) {
             val value = record.value
             if (value == null) removeLocked(record.key, record.version)
@@ -256,7 +286,11 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
             if (value == null) removeLocked(record.key, record.version)
             else addLocked(record.key.copyOf(), value.copyOf(), record.version)
         }
-        this.issuedTimestamp = maxOf(this.issuedTimestamp, issuedTimestamp)
+        this.issuedTimestamp = if (mode.load() == Mode.RAFT) {
+            issuedTimestamp
+        } else {
+            maxOf(this.issuedTimestamp, issuedTimestamp)
+        }
         compactedFloor = floor
     }
 
