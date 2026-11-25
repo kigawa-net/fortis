@@ -96,7 +96,8 @@ class RevisionScanClientTest {
         val cursor = assertNotNull(first.nextCursor)
 
         // 固定 revision より後まで compact されると、残りのページは返らない
-        fixture.engine.compact(first.revision + 1)
+        fixture.runtime.propose(RaftCommand.Put(key("p", 0), value(100)))
+        fixture.runtime.proposeCollectGarbage()
         assertEquals(
             ScanResult.RevisionCompacted(first.revision + 1),
             fixture.client.scanAtRevision(request(pageSize = 2, cursor = cursor)),
@@ -115,7 +116,7 @@ class RevisionScanClientTest {
         fixture.runtime.propose(RaftCommand.Put(key("p", 0), value(100)))
         val first = assertIs<ScanResult.Page>(fixture.client.scanAtRevision(request(pageSize = 2)))
 
-        fixture.engine.compact(first.revision)
+        fixture.runtime.proposeCollectGarbage()
         val keys = first.entries.map { it.key } + fixture.scanFrom(first, pageSize = 2).map { it.key }
 
         assertEquals((0 until 6).map { key("p", it).toList() }, keys.map { it.toList() })
@@ -231,7 +232,6 @@ class RevisionScanClientTest {
 
     private class Fixture(
         val runtime: RaftRuntime,
-        val engine: MemoryMvccStorageEngine,
         val machine: StorageEngineStateMachine,
         val client: RevisionScanClient,
     )
@@ -249,6 +249,6 @@ class RevisionScanClientTest {
         ).build()
         val runtime = RaftRuntime(node, LocalRaftTransport(), backgroundScope.coroutineContext)
         if (elect) runtime.onElectionTimeout()
-        return Fixture(runtime, engine, machine, RevisionScanClient(runtime))
+        return Fixture(runtime, machine, RevisionScanClient(runtime))
     }
 }

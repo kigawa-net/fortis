@@ -26,10 +26,21 @@ class StorageEngineStateMachine(
         }
     }
 
-    internal suspend fun gcSafePoint(): Long = memoryMvcc().gcSafePoint()
+    internal fun bindToRaft() {
+        (storage as? MemoryMvccStorageEngine)?.bindToRaft()
+    }
+
+    internal suspend fun gcSafePoint(retainRevisions: Long?): Long {
+        val latest = memoryMvcc().latestVersion()
+        return if (retainRevisions == null) {
+            if (latest == Long.MAX_VALUE) latest else latest + 1
+        } else {
+            (latest - retainRevisions).coerceAtLeast(0)
+        }
+    }
 
     internal suspend fun compactBelowSafePoint(safePoint: Long) {
-        (storage as? MemoryMvccStorageEngine)?.compactBelowSafePoint(safePoint)
+        (storage as? MemoryMvccStorageEngine)?.applyReplicatedGcBoundary(safePoint)
     }
 
     /** Local read; call through RaftRuntime.linearizableRead for a quorum-confirmed read. */

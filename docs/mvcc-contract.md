@@ -10,13 +10,15 @@
 - `commit(intent)` と `abort(intent)` は生成元のエンジンで一度だけ実行できる。abort と競合した予約は stale となり、GC 対象になる。
 - `readVersioned(key)` は値と版を原子的に読む。これを `reads` に渡すと、commit と同じ排他区間で各キーの版を検証する。変更時は `READ_CONFLICT` として書き込みを公開しない。値が元に戻る ABA、未存在キーの挿入・削除、tombstone も版で区別する。読み取り依存のない blind write は空の `reads` を使える。
 - write の後勝ちは **予約 timestamp の順序** で決める。後の予約が確定した場合、古い予約は `SUPERSEDED` になる。取得済み snapshot への後付け変更を防ぐため、別キーでも公開済み最大版以下の予約は確定できない。必要なら新しい intent で再試行する。
-- 明示版 API は従来どおり順不同の履歴再生を許す。snapshot の一貫性が必要な運用では、Raft 適用順など呼び出し側で版を順序付け、ローカル counter と Raft log index を同時に書き込み源として使わない。
+- Raft 管理下では、確定済みログの index だけを版として使う。比較は同じ Raft グループ内で行い、キーごとに確定版は厳密に増加する。同一の batch 内の複数キーは版を共有する。未コミットのログが切り詰められて index が再利用されても、公開済みの版は再利用されない。
+- Raft に接続したメモリ MVCC では `nextTimestamp()`、`beginWrite()`、版指定なしの `put` / `delete` は `IllegalStateException` になる。明示版 API は適用済みログやスナップショットの再生用で、スタンドアロン利用時は従来どおり順不同の履歴再生もできる。
+- ローカル write intent は生成元のエンジンで管理する。Raft では `PREPARE` をログで適用して `RequestReceiptLedger` に受付記録を保存し、v2 スナップショットにも含める。変更は `COMMIT_PREPARED` の適用時にそのログ index で可視化する。
 
 ## Pin と GC
 
-- `snapshot()` は版の取得だけ。GC 中も読み取りを保持するには `retainLatest()` で取得と pin を原子的に行うか、`retain(version)` を使う。同じ版の複数 pin は参照数で管理し、取得した回数だけ `release` する。
-- `gcSafePoint()` は active pin の最小版を返す。pin がない場合は発行済み最大版（floor を含む）の次版、上限時は `Long.MAX_VALUE`。この境界より低い版を GC できる。
-- `collectGarbage()` は同じ排他区間で safe point を計算し、適用済み最大版までの履歴を compact し、境界未満の stale 予約を削除する。返り値は削除した予約数。active intent は stale として回収しない。
+- `snapshot()` は版の取得だけ。`retainLatest()` は取得と pin を原子的に行い、`retain(version)` は指定版を pin する。同じ版の複数 pin は参照数で管理し、取得した回数だけ `release` する。
+- スタンドアロンの `gcSafePoint()` は active pin の最小版を返す。pin がない場合は発行済み最大版（floor を含む）の次版、上限時は `Long.MAX_VALUE`。この境界より低い版を GC できる。
+- スタンドアロンの `collectGarbage()` は同じ排他区間で safe point を計算し、適用済み最大版までの履歴を compact し、境界未満の stale 予約を削除する。返り値は削除した予約数。active intent は stale として回収しない。
 - 既存の `compact` と同じく、各キーの境界以前の最新値を後続版の読み取り用に残す。GC 後の `get` は変わらず、floor 未満の `getAt` は例外、`scanPrefixAt` は `Compacted` を返す。floor 自体の読み取りは可能。
 - pin の既存契約に従い、floor 以下の版は新規 retain できない。pin なしで最新版まで GC した後は、次の版を書き込むまで `retainLatest()` も失敗する。
 
@@ -24,14 +26,15 @@
 
 - `checkpoint()` は全履歴、適用済み最大版、発行済み counter、compaction floor、未確定予約の版を原子的に保存する。`restoreCheckpoint()` は空のエンジンへ復元する。これはメモリ上の状態転送 API であり、ディスク永続化は呼び出し側の責務。
 - 復旧時は旧プロセスの pin を持ち越さず、未確定予約はすべて stale として GC できる。未確定値は復元も公開もせず、counter は予約版を超えて継続する。checkpoint の配列を変更しても保存内容は変わらない。
-- `StorageEngineStateMachine.snapshotData()` はメモリ MVCC の確定履歴（tombstone を含む）、受付記録、compaction floor、発行済み timestamp 上限を v2 に保存する。v1 は floor を 0 とし、確定履歴の最大版から timestamp を復元する。Raft スナップショットから復元する予約の情報は timestamp 上限のみ。
-- 永続化には `FileRaftSnapshotStore` を使う。`RaftRuntime.saveMvccSnapshot()` は適用済み index とデータを同じ排他区間で保存し、ログを圧縮する。再起動時は `RaftNodeBuilder.build` のスナップショット適用関数で `restoreSnapshot` を呼ぶ。受信側は `RaftRuntime` の適用関数で `installSnapshot` を呼び、適用済みの履歴と受付記録を置き換える。置き換え時にローカルの pin と予約は失効し、timestamp 発行済み上限はローカルとスナップショットの大きい値を保持する。
+- `StorageEngineStateMachine.snapshotData()` はメモリ MVCC の確定履歴（tombstone を含む）、受付記録、compaction floor、発行済み timestamp 上限を v2 に保存する。v1 は floor を 0 とし、確定履歴の最大版から timestamp を復元する。
+- 永続化には `FileRaftSnapshotStore` を使う。`RaftRuntime.saveMvccSnapshot()` は適用済み index とデータを同じ排他区間で保存し、ログを圧縮する。再起動時は `RaftNodeBuilder.build` のスナップショット適用関数で `restoreSnapshot` を呼ぶ。受信側は `RaftRuntime` の適用関数で `installSnapshot` を呼び、履歴・受付記録・floor・timestamp 上限をスナップショットの値に置き換える。置き換え時にローカルの pin と予約は失効する。スタンドアロンでスナップショットをインストールする場合、timestamp 上限はローカルとスナップショットの大きい値を保持する。
 
 ## 複数レプリカでの GC と可視性
 
-- `RaftRuntime.proposeCollectGarbage()` はリーダーの GC 境界を決めてログに記録する。各レプリカは記録された境界未満を対象とし、確定履歴の最大版まで圧縮する。対象版にローカルの pin があるレプリカはその適用を見送り、pin の解放後に後続の GC 提案で追いつく。
-- 3 レプリカのテストで Put・Delete・GC の履歴と floor がリーダー交代後も一致し、PREPARE の変更が COMMIT まで `get` / `getAt` に現れないことを確認する。GC 後のスナップショットからの再起動と、遅延 follower への InstallSnapshot でも履歴と floor を検証する。
+- `RaftRuntime.proposeCollectGarbage()` はリーダーが適用済みの最大 MVCC 版 `latest` の次版を排他的な safe point としてログに記録する。上限は `Long.MAX_VALUE`。保持窓付きの `proposeCollectGarbage(retainRevisions = N)` は `max(0, latest - N)` を記録する。窓の単位は Raft log index の差で、キーごとの履歴件数とは独立している。保持窓を広げても過去の floor は戻らない。
+- Raft 管理下の floor は確定済みログとスナップショットで決まる。各レプリカは記録された safe point 未満を対象とし、適用済み最大 MVCC 版まで圧縮する。pin はローカル読み取り用であり、Raft GC は pin を参照せず適用される。floor 未満になった pin の版で `getAt` は例外、`scanPrefixAt` は `Compacted` を返す。失効した pin も `release` できる。
+- 3 レプリカで pin の有無、ログ追従、リーダー交代、再起動、InstallSnapshot をまたいで履歴・floor・スナップショットの一致を検証する。未コミットの末尾が切り詰められた場合の版の単調性と、`PREPARE` の受付記録の復元も検証する。
 
 ## 後課題
 
-#21 は残件 (1)(2)(3)(8) のため継続する。グループをまたぐ timestamp の衝突回避と HLC／グローバル commit ordering、ローカル write intent と版ストアの複製、レプリカの active read・transaction を考慮した GC 境界の調整が残る。ローカル counter の単調性はエンジン単位で保証する。
+複数グループをまたぐ順序付け（HLC を含む）と、レプリカをまたぐ active read・transaction による GC 境界の調整は、別 issue に切り出す。

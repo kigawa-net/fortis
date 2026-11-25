@@ -22,6 +22,10 @@ class RaftApplier(
 ) {
     private val mutex = Mutex()
 
+    init {
+        (stateMachine as? StorageEngineStateMachine)?.bindToRaft()
+    }
+
     suspend fun applyCommitted(): Unit = mutex.withLock {
         while (volatileState.lastApplied < volatileState.commitIndex) {
             val index = volatileState.lastApplied + 1

@@ -315,7 +315,15 @@ class RaftRuntime(
 
     /** リーダーのメモリ MVCC で GC 境界を決め、Raft ログで提案する。 */
     suspend fun proposeCollectGarbage(timeout: Duration = 5.seconds): RaftLogEntry =
-        propose(timeout) { leader -> leader.appendGarbageCollection(storageStateMachine(leader).gcSafePoint()) }
+        propose(timeout) { leader -> leader.appendGarbageCollection(storageStateMachine(leader).gcSafePoint(null)) }
+
+    /** 適用済みの最大 MVCC 版から retainRevisions を引いた値を GC の上限（対象外）にする。 */
+    suspend fun proposeCollectGarbage(retainRevisions: Long, timeout: Duration = 5.seconds): RaftLogEntry {
+        require(retainRevisions >= 0) { "Retention window must be non-negative" }
+        return propose(timeout) { leader ->
+            leader.appendGarbageCollection(storageStateMachine(leader).gcSafePoint(retainRevisions))
+        }
+    }
 
     private fun storageStateMachine(node: RaftNode): StorageEngineStateMachine =
         checkNotNull(node.stateMachine as? StorageEngineStateMachine) { "StorageEngineStateMachine required" }

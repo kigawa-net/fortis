@@ -77,9 +77,10 @@ class SnapshotDurabilityTest {
             val node = RaftNodeBuilder("f", setOf("l"), stateStore, state, log, machine).build()
             val runtime = RaftRuntime(node, LocalRaftTransport(), snapshotStore = FileRaftSnapshotStore(snapshotFile))
             runtime.saveSnapshot(boundary, machine.snapshotData())
-            log.append(entry(4))
-            // メモリ上の値を削除しても永続スナップショットは残る。
-            storage.delete(byteArrayOf(1))
+            val deletion = RaftLogEntry(5, 2, RaftCommand.Delete(byteArrayOf(1)))
+            val suffix = AppendEntriesRequest(2, "l", 3, 2, listOf(entry(4), deletion), 5)
+            // スナップショット保存後の Raft apply でメモリ上の値を削除する。
+            assertTrue(node.handleAppendEntries(suffix).value.success)
             assertNull(machine.get(byteArrayOf(1)))
             runtime.stop()
 
@@ -92,9 +93,10 @@ class SnapshotDurabilityTest {
             assertContentEquals(byteArrayOf(10), restored.get(byteArrayOf(1)))
             assertEquals(3, restoredState.lastApplied)
             assertNull(restored.get(byteArrayOf(4)))
-            assertTrue(reopened.handleAppendEntries(AppendEntriesRequest(2, "l", 3, 2, listOf(entry(4)), 4)).value.success)
+            assertTrue(reopened.handleAppendEntries(suffix).value.success)
             assertContentEquals(byteArrayOf(40), restored.get(byteArrayOf(4)))
-            assertEquals(4, restoredState.lastApplied)
+            assertNull(restored.get(byteArrayOf(1)))
+            assertEquals(5, restoredState.lastApplied)
         }
     }
 
