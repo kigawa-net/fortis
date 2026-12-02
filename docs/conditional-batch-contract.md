@@ -15,12 +15,12 @@
   1. 同一 `(principal, requestId)` の受付記録があれば再実行しない（3 節）。
   2. 全条件を適用時点の確定状態で評価する。
   3. 全条件が成立すれば全変更を同じ log index の版で適用し、`Applied(raftIndex)` を記録する。
-  4. 1 つでも不成立なら変更は一切行わず、`Rejected(failedCondition, observedRevision)` を記録する。
+  4. 1 つでも不成立なら変更は一切行わず、`Rejected(failedCondition, observedRevision, raftIndex)` を記録する。`raftIndex` は拒否を確定した log index（Applied と同じ意味の log 位置）。
 - 同一 log index 内の条件評価・変更・受付記録は状態機械の適用直列化の内側で行われ、線形化可能な読み取り（`linearizableRead`）には途中状態を見せない。
 
 ### 受付記録（Request Receipt）
 
-- キーは `(principal, requestId)`。保存内容は正規形 `requestDigest`、結果（APPLIED/REJECTED）、log index。
+- キーは `(principal, requestId)`。保存内容は正規形 `requestDigest`、結果（APPLIED/REJECTED）、log index（APPLIED・REJECTED とも `raftIndex` を保持）。
 - `requestDigest` は条件と変更の正規エンコードそのもの（ハッシュではない）。同一性は厳密比較される。
 - 同一 `requestId` + 同一 digest の再送: 再実行せず保存結果を返す（replay）。
 - 同一 `requestId` + 異なる digest: `DigestMismatch`。保存結果は返さず、記録も変更しない。
@@ -44,6 +44,8 @@
 
 - 受付記録は状態機械の一部として保持される（`StorageEngineStateMachine.receipts`）。
 - Raft log の符号化（`RaftLogCodec`）と RPC 符号化（`RaftRpcCodec`）は `ConditionalBatch` を command type 4 として扱う。バックアップ（`RaftBackupProcedures` / `RaftBackupCodec`）は log 経由で含まれ、復元後の再生で同じ受付記録になる。
+- 値と revision の同時読み取り: `StorageEngineStateMachine.getWithRevision(key): StoredValue?`（`value` と最終書き込み revision = Raft log index）。不在（未書き込み・削除済み）は null で、revision 0 の値は返さない。`RaftRuntime.linearizableRead { (it as StorageEngineStateMachine).getWithRevision(key) }` で線形化読みできる。
+- スナップショット: 受付記録の Rejected は `raftIndex` を含む新 outcome tag(3) で符号化する。旧 tag(2) のスナップショットも復元でき、その場合 `raftIndex` は 0（不明）。
 - スナップショット: `StorageEngineStateMachine.snapshotData()` は MVCC 履歴（`VersionedFortisStorageEngine.exportHistory()`、tombstone 含む）と受付記録を符号化する。`restoreSnapshot()` は空の状態機械にのみ復元する。
 - 再起動: 永続化された log を新しい状態機械へ再適用すると、同じ状態と受付記録になる（決定的）。同じ log を同じ状態機械へ再適用しても受付記録により状態は変わらない。
 

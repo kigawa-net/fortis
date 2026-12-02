@@ -7,8 +7,16 @@ sealed interface BatchOutcome {
     /** 全条件が成立し、全変更を [raftIndex] の版で適用した。 */
     data class Applied(val raftIndex: Long) : BatchOutcome
 
-    /** [failedCondition] の条件が不成立。対応する prepare が無い内部 commit は -1 を返す。 */
-    data class Rejected(val failedCondition: Int, val observedRevision: Long) : BatchOutcome
+    /**
+     * [failedCondition] の条件が不成立。対応する prepare が無い内部 commit は -1 を返す。
+     * [raftIndex] は拒否が確定した Raft log index（Applied と同じ log 位置の意味）。
+     * 旧形式スナップショットから復元した受付記録では不明のため 0。
+     */
+    data class Rejected(
+        val failedCondition: Int,
+        val observedRevision: Long,
+        val raftIndex: Long = 0L,
+    ) : BatchOutcome
 }
 
 /**
@@ -127,7 +135,7 @@ internal object ConditionalBatchApplier {
             failedCondition(request, storage)
         }
         val outcome = failure?.let { (index, observed) ->
-            BatchOutcome.Rejected(index, observed)
+            BatchOutcome.Rejected(index, observed, raftIndex)
         } ?: run {
             if (request.mode != BatchMode.PREPARE) {
                 for (mutation in request.mutations) {

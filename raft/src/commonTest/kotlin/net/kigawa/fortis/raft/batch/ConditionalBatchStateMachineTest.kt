@@ -44,7 +44,7 @@ class ConditionalBatchStateMachineTest {
             2L,
         )
 
-        assertEquals(BatchOutcome.Rejected(failedCondition = 0, observedRevision = 1L), receipt(machine, "r1").outcome)
+        assertEquals(BatchOutcome.Rejected(failedCondition = 0, observedRevision = 1L, raftIndex = 2L), receipt(machine, "r1").outcome)
         assertNull(machine.get(k2))
         assertNull(machine.get(k3))
     }
@@ -59,7 +59,7 @@ class ConditionalBatchStateMachineTest {
             2L,
         )
 
-        assertEquals(BatchOutcome.Rejected(failedCondition = 1, observedRevision = 0L), receipt(machine, "r1").outcome)
+        assertEquals(BatchOutcome.Rejected(failedCondition = 1, observedRevision = 0L, raftIndex = 2L), receipt(machine, "r1").outcome)
         assertNull(machine.get(k2))
     }
 
@@ -73,7 +73,7 @@ class ConditionalBatchStateMachineTest {
         machine.applyAt(batch("absent", listOf(KvCondition.Absent(k1)), listOf(KvMutation.Put(k2, v2))), 5L)
 
         assertEquals(BatchOutcome.Applied(2L), receipt(machine, "update").outcome)
-        assertEquals(BatchOutcome.Rejected(0, observedRevision = 2L), receipt(machine, "stale").outcome)
+        assertEquals(BatchOutcome.Rejected(0, observedRevision = 2L, raftIndex = 3L), receipt(machine, "stale").outcome)
         assertEquals(BatchOutcome.Applied(4L), receipt(machine, "delete").outcome)
         assertEquals(BatchOutcome.Applied(5L), receipt(machine, "absent").outcome)
         assertNull(machine.get(k1))
@@ -155,7 +155,7 @@ class ConditionalBatchStateMachineTest {
         restored.restoreSnapshot(snapshot)
 
         assertEquals(receipt(source, "r1"), receipt(restored, "r1"))
-        assertEquals(BatchOutcome.Rejected(0, observedRevision = 1L), receipt(restored, "r3").outcome)
+        assertEquals(BatchOutcome.Rejected(0, observedRevision = 1L, raftIndex = 4L), receipt(restored, "r3").outcome)
         assertContentEquals(snapshot, restored.snapshotData())
 
         // 同一要求の再送は保存結果を返し、二重適用しない
@@ -202,7 +202,7 @@ class ConditionalBatchStateMachineTest {
         log.forEachIndexed { offset, command -> replayed.applyAt(command, offset + 1L) }
         assertContentEquals(afterFirstPass, replayed.snapshotData())
         assertEquals(BatchOutcome.Applied(1L), receipt(replayed, "r1").outcome)
-        assertEquals(BatchOutcome.Rejected(0, observedRevision = 1L), receipt(replayed, "r2").outcome)
+        assertEquals(BatchOutcome.Rejected(0, observedRevision = 1L, raftIndex = 2L), receipt(replayed, "r2").outcome)
         assertEquals(BatchOutcome.Applied(4L), receipt(replayed, "r3").outcome)
         assertContentEquals(w, replayed.get(k1))
         assertEquals(3, replayed.receipts.size)
@@ -234,4 +234,38 @@ class ConditionalBatchStateMachineTest {
     ): RaftCommand.ConditionalBatch = RaftCommand.ConditionalBatch(
         ConditionalBatchRequest(principal, requestId, conditions, mutations),
     )
+
+    @Test
+    fun getWithRevisionReturnsValueAndLastWriteRevision() = runTest {
+        val machine = newMachine()
+        assertNull(machine.getWithRevision(k1))
+        assertEquals(0L, machine.versionOf(k1))
+
+        machine.applyAt(batch("put", listOf(KvCondition.Absent(k1)), listOf(KvMutation.Put(k1, v1))), 3L)
+        val first = assertNotNull(machine.getWithRevision(k1))
+        assertContentEquals(v1, first.value)
+        assertEquals(3L, first.revision)
+
+        machine.applyAt(RaftCommand.Put(k1, v2), 7L)
+        val second = assertNotNull(machine.getWithRevision(k1))
+        assertContentEquals(v2, second.value)
+        assertEquals(7L, second.revision)
+
+        machine.applyAt(RaftCommand.Delete(k1), 9L)
+        assertNull(machine.getWithRevision(k1))
+    }
+
+    @Test
+    fun rejectedRaftIndexIsLogPositionOfRejectedEntryAndSurvivesSnapshot() = runTest {
+        val machine = newMachine()
+        machine.applyAt(batch("a", listOf(KvCondition.Absent(k1)), listOf(KvMutation.Put(k1, v1))), 5L)
+        machine.applyAt(batch("b", listOf(KvCondition.Absent(k1)), listOf(KvMutation.Put(k2, v2))), 8L)
+
+        assertEquals(5L, assertIs<BatchOutcome.Applied>(receipt(machine, "a").outcome).raftIndex)
+        assertEquals(8L, assertIs<BatchOutcome.Rejected>(receipt(machine, "b").outcome).raftIndex)
+
+        val restored = newMachine()
+        restored.restoreSnapshot(machine.snapshotData())
+        assertEquals(8L, assertIs<BatchOutcome.Rejected>(receipt(restored, "b").outcome).raftIndex)
+    }
 }
