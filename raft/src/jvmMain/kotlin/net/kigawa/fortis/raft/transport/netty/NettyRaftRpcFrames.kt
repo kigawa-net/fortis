@@ -9,8 +9,14 @@ import net.kigawa.fortis.raft.transport.RaftTransportException
 import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
 import net.kigawa.fortis.raft.transport.codec.RaftRpcDecodeResult
 
-internal abstract class NettyRaftRpcFrameHandler(
-    private val codec: RaftRpcCodec,
+/**
+ * QUIC ストリームから 1 フレームを蓄積し、[validate] が許可したものだけを [onFrame] に渡す。
+ * 不正なフレームは [onFailure] に原因を渡して接続を閉じる。
+ */
+internal abstract class NettyFrameHandler(
+    private val maximumFrameSize: Long,
+    private val validate: (ByteArray) -> String?,
+    private val failureFactory: (String) -> Throwable = ::RaftTransportException,
 ) : ChannelInboundHandlerAdapter() {
     private val buffer = ByteArrayOutputStream()
     private var failed = false
@@ -20,8 +26,8 @@ internal abstract class NettyRaftRpcFrameHandler(
         val bytes = message as ByteBuf
         try {
             if (failed || delivered) return
-            if (buffer.size().toLong() + bytes.readableBytes() > maximumFrameSize()) {
-                fail(context, "Raft RPC frame is too large")
+            if (buffer.size().toLong() + bytes.readableBytes() > maximumFrameSize) {
+                fail(context, "RPC frame is too large")
                 return
             }
             val chunk = ByteArray(bytes.readableBytes())
@@ -60,29 +66,9 @@ internal abstract class NettyRaftRpcFrameHandler(
     private fun finish(context: ChannelHandlerContext) {
         if (failed || delivered) return
         val frame = buffer.toByteArray()
-        if (codec.isGroupFrame(frame)) {
-            try {
-                codec.decodeGroup(frame)
-                deliver(context, frame)
-            } catch (cause: RaftTransportException) {
-                fail(context, cause.message ?: "Corrupted Raft group RPC frame")
-            }
-            return
-        }
-        when (val result = codec.decode(frame)) {
-            is RaftRpcDecodeResult.Success -> {
-                if (result.bytesRead != frame.size) {
-                    fail(context, "Unexpected trailing bytes in Raft RPC frame")
-                } else {
-                    deliver(context, frame)
-                }
-            }
-
-            RaftRpcDecodeResult.Incomplete -> fail(context, "Incomplete Raft RPC frame")
-            is RaftRpcDecodeResult.Corrupted -> fail(
-                context,
-                "Corrupted Raft RPC frame: ${result.reason}",
-            )
+        when (val problem = validate(frame)) {
+            null -> deliver(context, frame)
+            else -> fail(context, problem)
         }
     }
 
@@ -100,10 +86,33 @@ internal abstract class NettyRaftRpcFrameHandler(
     private fun fail(context: ChannelHandlerContext, message: String) {
         if (failed) return
         failed = true
-        onFailure(RaftTransportException(message))
+        onFailure(failureFactory(message))
         context.close()
     }
+}
 
-    private fun maximumFrameSize(): Long =
-        codec.headerSize.toLong() + codec.maxPayloadLength.toLong()
+/** Raft peer RPC 用。単一グループとグループ付きフレームを [RaftRpcCodec] で検証する。 */
+internal abstract class NettyRaftRpcFrameHandler(
+    private val codec: RaftRpcCodec,
+) : NettyFrameHandler(
+    codec.headerSize.toLong() + codec.maxPayloadLength.toLong(),
+    { frame -> raftFrameProblem(codec, frame) },
+)
+
+private fun raftFrameProblem(codec: RaftRpcCodec, frame: ByteArray): String? {
+    if (codec.isGroupFrame(frame)) {
+        return try {
+            codec.decodeGroup(frame)
+            null
+        } catch (cause: RaftTransportException) {
+            cause.message ?: "Corrupted Raft group RPC frame"
+        }
+    }
+    return when (val result = codec.decode(frame)) {
+        is RaftRpcDecodeResult.Success ->
+            if (result.bytesRead != frame.size) "Unexpected trailing bytes in Raft RPC frame" else null
+
+        RaftRpcDecodeResult.Incomplete -> "Incomplete Raft RPC frame"
+        is RaftRpcDecodeResult.Corrupted -> "Corrupted Raft RPC frame: ${result.reason}"
+    }
 }
