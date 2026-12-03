@@ -60,6 +60,8 @@ jobs:
 
   macos-native:
     name: macOS ARM64 Native (io + storage-engine)
+    # macOS runners only exist on GitHub; Forgejo's runner would queue forever.
+    if: github.server_url == 'https://github.com'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
