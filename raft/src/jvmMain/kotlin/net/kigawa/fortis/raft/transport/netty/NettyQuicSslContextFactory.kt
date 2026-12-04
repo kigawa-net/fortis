@@ -5,7 +5,8 @@ import io.netty.handler.codec.quic.QuicSslContextBuilder
 import io.netty.handler.ssl.ClientAuth
 
 object NettyQuicSslContextFactory {
-    fun client(config: NettyRaftTlsConfig): QuicSslContext =
+    /** [alpn] は Raft peer（[NettyQuicRaftRpcChannel.ALPN]）とクライアント向け KV API で分ける。 */
+    fun client(config: NettyRaftTlsConfig, alpn: String = NettyQuicRaftRpcChannel.ALPN): QuicSslContext =
         QuicSslContextBuilder.forClient()
             .keyManager(
                 config.identity.privateKey,
@@ -14,10 +15,10 @@ object NettyQuicSslContextFactory {
             )
             .trustManager(*config.trustedCertificates.toTypedArray())
             .endpointIdentificationAlgorithm(null)
-            .applicationProtocols(NettyQuicRaftRpcChannel.ALPN)
+            .applicationProtocols(alpn)
             .build()
 
-    fun server(config: NettyRaftTlsConfig): QuicSslContext =
+    fun server(config: NettyRaftTlsConfig, alpn: String = NettyQuicRaftRpcChannel.ALPN): QuicSslContext =
         QuicSslContextBuilder.forServer(
             config.identity.privateKey,
             null,
@@ -25,6 +26,6 @@ object NettyQuicSslContextFactory {
         )
             .trustManager(*config.trustedCertificates.toTypedArray())
             .clientAuth(ClientAuth.REQUIRE)
-            .applicationProtocols(NettyQuicRaftRpcChannel.ALPN)
+            .applicationProtocols(alpn)
             .build()
 }

@@ -1,0 +1,197 @@
+package net.kigawa.fortis.raft.kv
+
+import net.kigawa.fortis.raft.batch.BatchOutcome
+import net.kigawa.fortis.raft.batch.KvCondition
+import net.kigawa.fortis.raft.batch.KvMutation
+
+/**
+ * クライアント向け KV API（unary）の要求。
+ *
+ * principal は要求に含めない。サーバは mTLS クライアント証明書から導出する（docs/kv-api-protocol.md 3 節）。
+ * [requestId] は冪等性の識別子で、`Submit`/`Lookup` は `(principal, requestId)` の受付記録に束縛される。
+ */
+sealed interface KvRequest {
+    val requestId: String
+
+    /** キーの値と最終書き込み revision を線形化可能に読む。 */
+    data class GetWithRevision(override val requestId: String, val key: ByteArray) : KvRequest {
+        override fun equals(other: Any?): Boolean =
+            other is GetWithRevision && requestId == other.requestId && key.contentEquals(other.key)
+
+        override fun hashCode(): Int = 31 * requestId.hashCode() + key.contentHashCode()
+
+        override fun toString(): String = "GetWithRevision(requestId=$requestId, key=${key.size} bytes)"
+    }
+
+    /** 条件付き batch を提出する。結果が確認できない場合は [KvResponse.OutcomeUnknown]。 */
+    data class Submit(override val requestId: String, val batch: KvConditionalBatch) : KvRequest
+
+    /** 受付記録を照会する。実行しない。 */
+    data class Lookup(override val requestId: String, val batch: KvConditionalBatch) : KvRequest
+
+    /** revision 固定の prefix scan を 1 ページ返す。[readRevision] は 0 なら「未指定（最新）」。 */
+    data class Scan(
+        override val requestId: String,
+        val prefix: ByteArray,
+        val readRevision: Long,
+        val cursor: ByteArray?,
+        val pageSize: Int,
+    ) : KvRequest {
+        init {
+            require(readRevision >= 0) { "readRevision must not be negative" }
+            require(pageSize in 1..MAX_SCAN_PAGE_SIZE) { "pageSize must be in 1..$MAX_SCAN_PAGE_SIZE" }
+        }
+
+        override fun equals(other: Any?): Boolean = other is Scan &&
+            requestId == other.requestId &&
+            prefix.contentEquals(other.prefix) &&
+            readRevision == other.readRevision &&
+            (cursor == null && other.cursor == null || cursor != null && other.cursor != null && cursor.contentEquals(other.cursor)) &&
+            pageSize == other.pageSize
+
+        override fun hashCode(): Int {
+            var result = requestId.hashCode()
+            result = 31 * result + prefix.contentHashCode()
+            result = 31 * result + readRevision.hashCode()
+            result = 31 * result + (cursor?.contentHashCode() ?: 0)
+            return 31 * result + pageSize
+        }
+
+        override fun toString(): String =
+            "Scan(requestId=$requestId, prefix=${prefix.size} bytes, readRevision=$readRevision, pageSize=$pageSize)"
+
+        companion object {
+            const val MAX_SCAN_PAGE_SIZE = 1000
+        }
+    }
+}
+
+/**
+ * 条件付き batch のワイヤ表現。[KvRequest.Submit] と [KvRequest.Lookup] が使う。
+ *
+ * digest は送らない。サーバとクライアントは同じ正規形（[net.kigawa.fortis.raft.batch.ConditionalBatchCodec]）から
+ * 算出し、`Lookup` の不一致は `DigestMismatch` として検出される。
+ */
+data class KvConditionalBatch(
+    val conditions: List<KvCondition>,
+    val mutations: List<KvMutation>,
+) {
+    init {
+        require(mutations.isNotEmpty()) { "a conditional batch needs at least one mutation" }
+    }
+}
+
+/** クライアント向け KV API の応答。unary なので 1 要求に 1 応答。 */
+sealed interface KvResponse {
+    /** [KvRequest.GetWithRevision] の結果。 */
+    data class Value(val value: ByteArray, val revision: Long) : KvResponse {
+        override fun equals(other: Any?): Boolean =
+            other is Value && revision == other.revision && value.contentEquals(other.value)
+
+        override fun hashCode(): Int = 31 * value.contentHashCode() + revision.hashCode()
+
+        override fun toString(): String = "Value(size=${value.size}, revision=$revision)"
+    }
+
+    /** キーは未書き込み（または削除済み）。revision は返さない。 */
+    data object Absent : KvResponse
+
+    /** [KvRequest.Submit] の確定結果。再送しても同じ結果が返る。 */
+    data class Stored(val receipt: KvReceipt) : KvResponse
+
+    /** [KvRequest.Lookup] の結果。受付記録が存在する。 */
+    data class Found(val receipt: KvReceipt) : KvResponse
+
+    /** 同じ requestId で別の内容が記録されている。保存結果は返さない。 */
+    data object DigestMismatch : KvResponse
+
+    /** 受付記録が無い。未実行の証明ではない。 */
+    data object ReceiptExpiredOrUnknown : KvResponse
+
+    /** 提案の確定結果を確認できない。同じ `(principal, requestId, 内容)` で再送すること。 */
+    data object OutcomeUnknown : KvResponse
+
+    data class ScanPage(
+        val entries: List<KvScanEntry>,
+        val revision: Long,
+        val nextCursor: ByteArray?,
+    ) : KvResponse {
+        override fun equals(other: Any?): Boolean = other is ScanPage &&
+            entries == other.entries &&
+            revision == other.revision &&
+            (nextCursor == null && other.nextCursor == null ||
+                nextCursor != null && other.nextCursor != null && nextCursor.contentEquals(other.nextCursor))
+
+        override fun hashCode(): Int {
+            var result = entries.hashCode()
+            result = 31 * result + revision.hashCode()
+            return 31 * result + (nextCursor?.contentHashCode() ?: 0)
+        }
+    }
+
+    /** 指定 revision の版が GC で失われている。部分結果は返さない。 */
+    data class RevisionCompacted(val floor: Long) : KvResponse
+
+    data class InvalidCursor(val reason: String) : KvResponse
+
+    data class Unsupported(val reason: String) : KvResponse
+
+    /** 読み取り・スキャンを確定できない（タイムアウト、Quorum 喪失、停止）。データの欠落を意味しない。 */
+    data class Unavailable(val reason: String) : KvResponse
+
+    /** 型付きエラー。詳細は docs/kv-api-protocol.md 5 節。 */
+    data class Error(
+        val code: KvErrorCode,
+        val message: String,
+        val leaderHint: String? = null,
+    ) : KvResponse
+}
+
+enum class KvErrorCode {
+    /** このノードは Leader ではない。[KvResponse.Error.leaderHint] に既知の Leader nodeId。 */
+    NOT_LEADER,
+
+    /** 確定できない（再試行可）。書き込みは `Lookup` で照合してから再試行すること。 */
+    UNAVAILABLE,
+
+    DEADLINE_EXCEEDED,
+    INVALID_ARGUMENT,
+    UNAUTHENTICATED,
+    PERMISSION_DENIED,
+    PROTOCOL_VERSION_UNSUPPORTED,
+    INTERNAL,
+}
+
+/** 受付記録の結果。[logIndex] は適用または拒否が確定した Raft log index。 */
+data class KvReceipt(val logIndex: Long, val outcome: KvOutcome)
+
+sealed interface KvOutcome {
+    data object Applied : KvOutcome
+
+    data class Rejected(
+        val failedCondition: Int,
+        val observedRevision: Long,
+        val raftIndex: Long,
+    ) : KvOutcome
+}
+
+data class KvScanEntry(val key: ByteArray, val value: ByteArray, val revision: Long) {
+    override fun equals(other: Any?): Boolean = other is KvScanEntry &&
+        key.contentEquals(other.key) &&
+        value.contentEquals(other.value) &&
+        revision == other.revision
+
+    override fun hashCode(): Int {
+        var result = key.contentHashCode()
+        result = 31 * result + value.contentHashCode()
+        return 31 * result + revision.hashCode()
+    }
+
+    override fun toString(): String = "KvScanEntry(key=${key.size} bytes, value=${value.size} bytes, revision=$revision)"
+}
+
+/** [BatchOutcome] から [KvOutcome] へ（ワイヤは BatchOutcome の再利用）。 */
+fun BatchOutcome.toKvOutcome(): KvOutcome = when (this) {
+    is BatchOutcome.Applied -> KvOutcome.Applied
+    is BatchOutcome.Rejected -> KvOutcome.Rejected(failedCondition, observedRevision, raftIndex)
+}

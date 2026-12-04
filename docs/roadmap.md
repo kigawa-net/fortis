@@ -80,7 +80,7 @@
 ## 未決定事項（#20 本文に基づく残件）
 
 - Key / Value サイズ上限と大容量 Value の扱い
-- Public Protocol（QUIC / gRPC / HTTP など）
+- Public Protocol（QUIC / gRPC / HTTP など）: **KV は QUIC + 独自バイナリで確定**（[KV API プロトコル](kv-api-protocol.md)、MVP 実装済み）。残りは Watch/Coordination のストリーミングと gRPC 移行の要否
 - LSM 実装方針（独自 / 既存 Engine）
 - Timestamp・Commit Ordering・Isolation
 - Deadlock / lock recovery
@@ -88,7 +88,7 @@
 - Meta Raft の quorum 配置・障害時の運用
 - Snapshot のストリーミング処理・差分転送
 - Range Split の consistent cut / routing 切替
-- API Authentication / Authorization
+- API Authentication / Authorization: **KV API は mTLS から principal を導出する方式で確定**（allow-list のみ。namespace 単位の RBAC と証明書ローテーションは #34）
 
 ## 優先順位（現状に合わせた次の順序案）
 
