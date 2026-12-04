@@ -61,7 +61,7 @@ jobs:
     name: macOS ARM64 native tests (raft)
     # macOS runners only exist on GitHub; Forgejo's runner would queue forever.
     if: github.server_url == 'https://github.com'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
