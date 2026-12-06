@@ -78,6 +78,30 @@ object ConditionalBatchCodec {
         val requestId = reader.string()
         val body = reader.bytes()
         reader.requireEnd()
+        return decodeBody(principal, requestId, body)
+    }
+
+    /** principal・requestId を正規形 body に束ねる。digest が一致しない入力は拒否する。 */
+    internal fun decodeBody(principal: String, requestId: String, body: ByteArray): ConditionalBatchRequest {
+        val (mode, conditions, mutations) = parseBody(body)
+        val request = ConditionalBatchRequest(principal, requestId, conditions, mutations, mode)
+        require(request.requestDigest.contentEquals(body)) { "Conditional batch body is not canonical" }
+        return request
+    }
+
+    /**
+     * KV API 用。principal を持たない正規形 body だけを読む。正規形でない入力は拒否するので、
+     * 呼び出し側は [encodeRequestBody] で同じ digest を再計算できる。
+     */
+    internal fun decodeBody(body: ByteArray): Pair<List<KvCondition>, List<KvMutation>> {
+        val (mode, conditions, mutations) = parseBody(body)
+        require(encodeRequestBody(conditions, mutations, mode).contentEquals(body)) {
+            "Conditional batch body is not canonical"
+        }
+        return conditions to mutations
+    }
+
+    private fun parseBody(body: ByteArray): Triple<BatchMode, List<KvCondition>, List<KvMutation>> {
         val bodyReader = BinaryReader(body)
         val mode = when (bodyReader.byte()) {
             VERSION -> BatchMode.APPLY
@@ -89,9 +113,7 @@ object ConditionalBatchCodec {
             else -> throw IllegalArgumentException("Unsupported conditional batch version")
         }
         val (conditions, mutations) = decodeRequestBody(bodyReader)
-        val request = ConditionalBatchRequest(principal, requestId, conditions, mutations, mode)
-        require(request.requestDigest.contentEquals(body)) { "Conditional batch body is not canonical" }
-        return request
+        return Triple(mode, conditions, mutations)
     }
 
     private fun decodeRequestBody(reader: BinaryReader): Pair<List<KvCondition>, List<KvMutation>> {

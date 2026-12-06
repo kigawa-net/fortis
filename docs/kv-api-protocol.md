@@ -1,0 +1,101 @@
+# KV API プロトコル（クライアント向け公開 API）
+
+Status: **MVP 実装中**。本書は #33（Client SDK & API Protocol）の KV 部分、および #34（認証・認可）の
+最小部分を対象とする。Coordination（Session/Lease/Election/Lock/Watch）、マルチレンジのルーティング、
+ストリーミングは対象外。
+
+## 1. 目的
+
+Fortis の内部 Raft 状態をクライアントに直接見せず、**強整合の KV 操作だけ**を公開する。
+recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`）が別プロセス・別 Pod から
+同じセマンティクスで使えることが最小目標。Raft peer RPC とは別プロトコルであり、peer としての
+参加権限を持たないクライアントは KV しか呼べない。
+
+## 2. トランスポート
+
+| 項目 | 決定 |
+| --- | --- |
+| トランスポート | QUIC（Netty QUIC、Raft peer と同一のスタック） |
+| ALPN | `fortis-kv/1`（Raft peer の `fortis-raft/1` と分離） |
+| 認証 | mTLS 必須（`ClientAuth.REQUIRE`）。サーバはクライアント証明書から principal を導出する |
+| ストリーム | unary のリクエストごとに 1 本の双方向 QUIC ストリーム。1 リクエスト = 1 フレーム = 1 レスポンス → FIN |
+| フレーム | 長さプレフィックス付き単一バイナリフレーム（Raft RPC と同じ扱い）。最大長は codec の `maxPayloadLength` で制限 |
+| タイムアウト | 接続・リクエストごとの deadline をクライアントが持つ。サーバ側はリクエスト処理を打ち切らない（クライアントが打ち切る） |
+
+同一 ALPN でもサーバは証明書の識別子を必ず照合する。クライアントはサーバ証明書を同じ CA で検証し、
+**想定クラスタのノードであることを確認してから**リダイレクト先を信頼する。
+
+## 3. principal の導出（#34 の最小部分）
+
+- principal は **mTLS クライアント証明書の識別子（CN または SAN URI/DNS）からサーバが導出**する。
+- リクエストに載せた principal は無視する（受信側では検証対象にしない）。同一 requestId でも
+  principal が異なれば別レコードとして扱われる。
+- MVP の認可は設定ファイルの principal許可リスト（`allow`）のみ。拒否は `PERMISSION_DENIED`。
+  サーバ側 RBAC（namespace/scope 単位）と証明書ローテーションは #34 で拡張する。
+- SDK ローカルのチェックはセキュリティ境界にしない。
+
+## 4. 操作（MVP）
+
+| 操作 | 語意 | サーバ側の実装 |
+| --- | --- | --- |
+| `GetWithRevision` | キーの値と最終書き込み revision を線形化可能に読む | `StorageEngineStateMachine.getWithRevision`（`linearizableRead` 内） |
+| `Submit` | 条件付き batch を提出し確定結果を返す | `ConditionalBatchClient.submit` |
+| `Lookup` | 受付記録を照会する（**実行しない**） | `ConditionalBatchClient.lookupResult` |
+| `Scan` | revision 固定の prefix scan 1 ページ | `RevisionScanClient.scanAtRevision` |
+
+リクエストは `requestId`（冪等性）と、条件・変更の正規形 `requestDigest` を持ち、`Submit`/`Lookup` は
+`(principal, requestId)` で受付記録に束縛される。**結果が確認できない書き込みを無条件に再送しては
+ならない**。`OutcomeUnknown` を返されたクライアントは同じ `(principal, requestId, digest)` で再送し、
+それでも不明なら `Lookup` で照合する。
+
+## 5. エラー体系
+
+| コード | 意味 | クライアントの扱い |
+| --- | --- | --- |
+| `NOT_LEADER` | このノードは Leader ではない。`leaderHint` に既知の Leader nodeId を載せる | ヒント先へ再送（証明書を検証した後）。ヒントが無い場合は再解決を試みる |
+| `UNAVAILABLE` | 線形化読み/提案を確定できない（タイムアウト、Quorum 喪失、停止） | 再試行可。書き込みは `Lookup` で照合してから |
+| `UNKNOWN_OUTCOME` | 提案の確定結果が確認できない | 同じ requestId で再送、または `Lookup` |
+| `DEADLINE_EXCEEDED` | クライアント指定の deadline 超過 | 再試行可（書き込みは照合付き） |
+| `INVALID_ARGUMENT` | サイズ上限・形式・cursor 不正 | 再試行しない |
+| `UNAUTHENTICATED` | クライアント証明書が無い/CA が違う | 設定を疑う |
+| `PERMISSION_DENIED` | principal が許可リストに無い | 再試行しない |
+| `PROTOCOL_VERSION_UNSUPPORTED` | バージョン不一致 | アップグレードが必要 |
+
+`ReceiptExpiredOrUnknown`・`DigestMismatch` はエラーではなく**結果**として返す（既存クライアント契約と同じ）。
+
+## 6. リーダーリダイレクト
+
+1. サーバは `NOT_LEADER` に `knownLeaderId()`（あれば）をヒントとして載せる。
+2. クライアントはヒントの nodeId を設定済み resolver でアドレスに解決し、接続時にサーバ証明書を
+   検証する（Raft peer の `requirePeer` 相当の識別子照合）。検証できないヒントは破棄する。
+3. **ヒントは権威ではない。** 最新の権限はクライアントが強整合の読み取り（`Lookup`/`GetWithRevision`）で
+   再検証する。Fencing はクライアント側で行う。
+
+## 7. バージョンと互換性
+
+- 先頭の 1 バイトがプロトコルバージョン（現状 `1`）。不一致は `PROTOCOL_VERSION_UNSUPPORTED`。
+- v1 は固定スキーマ。新しい操作は新しい `kind` を追加する。未知の `kind` は
+  `PROTOCOL_VERSION_UNSUPPORTED` ではなく `INVALID_ARGUMENT`（実装が古い）として返す。
+- 未知のフィールド追加は v2 以降の話題。v1 は末尾バイトを許さない（正規形）。
+
+## 8. 未対応（この MVP の外）
+
+- Watch / Session / Lease / Election / Lock（#28〜#32、ストリーミング RPC）
+- マルチレンジのルーティングとクライアント側の range 分割（サーバが `RaftGroupManager` で受け持つのは次の段階）
+- サーバ側 RBAC、証明書ローテーション、監査ログ（#34）
+- クライアント SDK のリトライポリシー・接続プール（#33 の SDK モジュール）
+- gRPC / Protocol Buffers への移行（現状は独自バイナリ。理由: 依存を増やさず既存 codec を再利用するため）
+
+## 9. recl との対応
+
+recl の `FortisKvPort`（同期）はこの API の 1:1 対応になる。
+
+| `FortisKvPort` | KV API |
+| --- | --- |
+| `getLinearizable` | `GetWithRevision` |
+| `submit` | `Submit` |
+| `lookup` | `Lookup` |
+| `scanPrefix` | `Scan` |
+
+リモート実装は `runBlocking` でこの API を呼び、`NOT_LEADER` を `Unavailable`（ヒントがあれば再送）、
+`UNKNOWN_OUTCOME` を `OutcomeUnknown` に写像する。in-process 実装と契約テストを共有する。

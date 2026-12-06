@@ -8,6 +8,7 @@ import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Date
 import java.util.concurrent.atomic.AtomicLong
+import net.kigawa.fortis.raft.kv.NettyKvClientIdentity
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.BasicConstraints
 import org.bouncycastle.asn1.x509.Extension
@@ -24,14 +25,20 @@ internal class TestRaftCertificateAuthority private constructor(
     val certificate: X509Certificate,
     private val keyPair: KeyPair,
 ) {
-    fun identity(peerId: String): NettyRaftTlsIdentity {
+    fun identity(peerId: String): NettyRaftTlsIdentity = identity(peerId, NettyRaftCertificateIdentity.uri(peerId))
+
+    /** KV クライアント用（`fortis://client/<principal>` SAN）。 */
+    fun clientIdentity(principal: String): NettyRaftTlsIdentity =
+        identity(principal, NettyKvClientIdentity.uri(principal))
+
+    private fun identity(name: String, sanUri: String): NettyRaftTlsIdentity {
         val nodeKeyPair = keyPair()
         val certificateBuilder = JcaX509v3CertificateBuilder(
             X500Name(certificate.subjectX500Principal.name),
             serialNumber(),
             NOT_BEFORE,
             NOT_AFTER,
-            X500Name("CN=$peerId"),
+            X500Name("CN=$name"),
             nodeKeyPair.public,
         )
             .addExtension(Extension.basicConstraints, true, BasicConstraints(false))
@@ -56,7 +63,7 @@ internal class TestRaftCertificateAuthority private constructor(
                 GeneralNames(
                     GeneralName(
                         GeneralName.uniformResourceIdentifier,
-                        NettyRaftCertificateIdentity.uri(peerId),
+                        sanUri,
                     ),
                 ),
             )
