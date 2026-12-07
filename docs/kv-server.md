@@ -5,6 +5,25 @@
 
 recl からは [`RECL_STORAGE=fortis-remote`](../../../recl/docs/fortis-remote.md) で接続します。
 
+## コンテナイメージ
+
+リポジトリ直下の `Dockerfile` が `:server:installDist` をビルドして実行します（uid 10001、データは
+`/var/lib/fortis` に `VOLUME` 宣言）。`.github/workflows/build-image.yml` が main の変更を
+`harbor.kigawa.net/library/fortis-server:<sha>` に push します（`HARBOR_PASS` が必要）。
+
+```sh
+docker build -t fortis-server:local .
+docker run --rm -p 7443:7443/udp -p 8081:8081 \
+  -v $PWD/tls:/certs:ro -v fortis-data:/var/lib/fortis \
+  -e FORTIS_DATA_DIR=/var/lib/fortis \
+  -e FORTIS_NODE_ID=kv-server \
+  -e FORTIS_TLS_CERT=/certs/server.pem \
+  -e FORTIS_TLS_KEY=/certs/server-key.pem \
+  -e FORTIS_TLS_CA=/certs/ca.pem \
+  -e FORTIS_ALLOWED_PRINCIPALS=recl \
+  fortis-server:local
+```
+
 ## 起動
 
 設定はすべて環境変数です。必須項目が欠けていると fail-closed で起動しません（エラーはどの変数かを示します）。
@@ -75,6 +94,6 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 
 ## 未整備（このモジュールの範囲外）
 
-- **コンテナイメージと k8s マニフェスト**（Dockerfile / Deployment / Service / 証明書配布）は未作成
+- **k8s マニフェスト**（Deployment / Service / 証明書配布）は未作成（イメージは上記のとおりビルドできる）
 - 複数 Group のルーティング、HA（複数 voters）は Fortis 側の未実装要素
 - 証明書ローテーションと namespace RBAC は #34

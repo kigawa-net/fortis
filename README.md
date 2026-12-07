@@ -15,7 +15,7 @@ Fortis は、Raft・MVCC・Range Sharding・Transaction を備えた強整合な
 | `raft` | Raft 実装（選挙・ログ複製・スナップショット・永続化）と、sharding / meta / txn / scan / batch 等の上位機能。JVM では Netty QUIC をトランスポートに使う。`io` と `storage-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `server` | 単一ノードの KV サーバ（Raft ＋ 公開 KV API ＋ health probe）とそのエントリポイント。`raft` に依存 | jvm |
 
-`server` は JVM 向けの実行可能モジュールで、環境変数で構成する単一ノード KV サーバです（[docs/kv-server.md](docs/kv-server.md)）。
+`server` は JVM 向けの実行可能モジュールで、環境変数で構成する単一ノード KV サーバです（[docs/kv-server.md](docs/kv-server.md)）。リポジトリ直下の `Dockerfile` でコンテナイメージもビルドできます。
 
 ```sh
 ./gradlew :server:installDist
