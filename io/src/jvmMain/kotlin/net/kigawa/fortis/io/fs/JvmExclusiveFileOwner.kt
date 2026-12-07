@@ -12,13 +12,13 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * JVM-local filesystem writer ownership prototype for fortis#53.
+ * JVM-local filesystem writer ownership (fortis#53), used by the KV server entrypoint and by
+ * embedders (recl) to keep a single durable writer per replica directory.
  *
- * This is NOT wired to WAL/Raft constructors and is NOT a production safety claim.
- * In particular, Native interoperability, network filesystems, aliasing and Kubernetes
- * overlap must be verified before this can guard writable production storage.
+ * Advisory lock plus a fail-closed identity check, not a fencing token: Native
+ * interoperability, network filesystems and aliasing are outside this class's scope.
  */
-internal class JvmExclusiveFileOwner private constructor(
+class JvmExclusiveFileOwner private constructor(
     val dataDirectory: Path,
     private val channel: FileChannel,
     private val lock: FileLock,
@@ -115,5 +115,5 @@ internal class JvmExclusiveFileOwner private constructor(
     }
 }
 
-internal class WriterAlreadyOwned(directory: Path) :
+class WriterAlreadyOwned(directory: Path) :
     IOException("Another durable writer owns replica directory: $directory")
