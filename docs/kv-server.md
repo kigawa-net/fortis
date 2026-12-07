@@ -92,8 +92,15 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 4. Raft ランタイムを停止
 5. writer ロックを解放
 
+## k8s へのデプロイ
+
+マニフェストは [kigawa-net/kigawa-net-k8s](https://github.com/kigawa-net/kigawa-net-k8s) の `recl/` にあります
+（PR #85）。cert-manager の内部 CA で URI SAN 付き証明書を発行し、recl と同じ namespace の別 Pod として
+動かします。証明書・プローブ・`strategy: Recreate` の理由はそちらの PR 説明を参照してください。
+
 ## 未整備（このモジュールの範囲外）
 
-- **k8s マニフェスト**（Deployment / Service / 証明書配布）は未作成（イメージは上記のとおりビルドできる）
+- **専用 namespace への分離**: 現状は recl と同じ namespace（cert-manager は CA secret を跨げず、`ClusterIssuer` には cert-manager namespace への CA 鍵配置が要るため）。→ [kigawa-net-k8s#85](https://git.kigawa.net/kigawa-net/kigawa-net-k8s/pulls/85)
+- **複数 Group のルーティングと HA（複数 voters）**
 - 複数 Group のルーティング、HA（複数 voters）は Fortis 側の未実装要素
 - 証明書ローテーションと namespace RBAC は #34
