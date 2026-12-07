@@ -13,6 +13,15 @@ Fortis は、Raft・MVCC・Range Sharding・Transaction を備えた強整合な
 | `io` | ファイル I/O 抽象（`fs`）とディスク操作（`disk`）。JVM / Linux / macOS 向けの実装を持つ | jvm, linuxX64, macosArm64 |
 | `storage-engine` | ストレージエンジン。Memory / WAL / Disk 実装と MVCC（`mvcc`）を持つ。`io` に依存 | jvm, linuxX64, macosArm64 |
 | `raft` | Raft 実装（選挙・ログ複製・スナップショット・永続化）と、sharding / meta / txn / scan / batch 等の上位機能。JVM では Netty QUIC をトランスポートに使う。`io` と `storage-engine` に依存 | jvm, linuxX64, macosArm64 |
+| `server` | 単一ノードの KV サーバ（Raft ＋ 公開 KV API ＋ health probe）とそのエントリポイント。`raft` に依存 | jvm |
+
+`server` は JVM 向けの実行可能モジュールで、環境変数で構成する単一ノード KV サーバです（[docs/kv-server.md](docs/kv-server.md)）。
+
+```sh
+./gradlew :server:installDist
+FORTIS_DATA_DIR=... FORTIS_NODE_ID=... FORTIS_TLS_CERT=... FORTIS_TLS_KEY=... \
+FORTIS_TLS_CA=... FORTIS_ALLOWED_PRINCIPALS=recl ./server/build/install/server/bin/server
+```
 
 ルート直下の `src/nativeMain` は、Linux / macOS 向けネイティブ実行ファイル用のエントリポイント（`Main.kt`）です。
 
@@ -29,7 +38,7 @@ CI で実行されているタスクと同じものです。
 
 ```sh
 # JVM テスト（io / storage-engine / raft）
-./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest
+./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test
 
 # Linux ネイティブ（raft）
 ./gradlew :raft:compileTestKotlinLinuxX64 :raft:linuxX64Test
@@ -44,3 +53,5 @@ CI で実行されているタスクと同じものです。
 - [docs/roadmap.md](docs/roadmap.md) — フェーズ別の実装状況と残件
 - [docs/conditional-batch-contract.md](docs/conditional-batch-contract.md) — 条件付きバッチの契約
 - [docs/revision-scan-contract.md](docs/revision-scan-contract.md) — revision 固定 prefix scan の契約
+- [docs/kv-api-protocol.md](docs/kv-api-protocol.md) — 公開 KV API（QUIC + mTLS）のプロトコル
+- [docs/kv-server.md](docs/kv-server.md) — 単一ノード KV サーバの起動と運用手順

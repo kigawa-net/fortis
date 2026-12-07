@@ -2,6 +2,7 @@ rootProject.name = "fortis"
 include("storage-engine")
 include("io")
 include("raft")
+include("server")
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)

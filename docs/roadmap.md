@@ -81,6 +81,7 @@
 
 - Key / Value サイズ上限と大容量 Value の扱い
 - Public Protocol（QUIC / gRPC / HTTP など）: **KV は QUIC + 独自バイナリで確定**（[KV API プロトコル](kv-api-protocol.md)、MVP 実装済み）。残りは Watch/Coordination のストリーミングと gRPC 移行の要否
+- KV サーバのエントリポイント: **単一ノード版を `server` モジュールで実装済み**（[KV サーバ](kv-server.md)）。残りはコンテナイメージと k8s マニフェスト、複数 Group のルーティング、HA（複数 voters）
 - LSM 実装方針（独自 / 既存 Engine）
 - Timestamp・Commit Ordering・Isolation
 - Deadlock / lock recovery

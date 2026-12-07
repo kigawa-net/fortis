@@ -1,0 +1,80 @@
+# KV サーバ（`server` モジュール）
+
+単一ノードの Fortis KV サーバ。Raft（単一 voter）と公開 KV API（[kv-api-protocol.md](kv-api-protocol.md)）を
+1 プロセスで待ち受け、k8s の probe 用に HTTP の health エンドポイントも出します。
+
+recl からは [`RECL_STORAGE=fortis-remote`](../../../recl/docs/fortis-remote.md) で接続します。
+
+## 起動
+
+設定はすべて環境変数です。必須項目が欠けていると fail-closed で起動しません（エラーはどの変数かを示します）。
+
+| 変数 | 必須 | 内容 |
+| --- | --- | --- |
+| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ（log / state / snapshot を置く） |
+| `FORTIS_NODE_ID` | ✅ | このノードの nodeId。サーバ証明書の `fortis://raft/<nodeId>` SAN と一致すること |
+| `FORTIS_TLS_CERT` | ✅ | サーバ証明書チェーンの PEM |
+| `FORTIS_TLS_KEY` | ✅ | 上記の **PKCS#8** 秘密鍵 PEM（暗号化鍵は未対応） |
+| `FORTIS_TLS_CA` | ✅ | クライアント証明書を署名するルート CA の PEM |
+| `FORTIS_ALLOWED_PRINCIPALS` | ✅ | 許可する principal のカンマ区切り一覧（空は拒否） |
+| `FORTIS_KV_HOST` | | KV の待ち受けアドレス（既定 `0.0.0.0`） |
+| `FORTIS_KV_PORT` | | KV のポート（既定 `7443`、QUIC = UDP） |
+| `FORTIS_HEALTH_HOST` / `FORTIS_HEALTH_PORT` | | health の待ち受け（既定 `0.0.0.0:8081`、TCP） |
+| `FORTIS_SNAPSHOT_INTERVAL_SECONDS` | | スナップショット間隔（既定 `300`） |
+
+```sh
+./gradlew :server:installDist
+FORTIS_DATA_DIR=/var/lib/fortis \
+FORTIS_NODE_ID=node-1 \
+FORTIS_TLS_CERT=/etc/fortis/tls/server.pem \
+FORTIS_TLS_KEY=/etc/fortis/tls/server-key.pem \
+FORTIS_TLS_CA=/etc/fortis/tls/ca.pem \
+FORTIS_ALLOWED_PRINCIPALS=recl \
+./server/build/install/server/bin/server
+```
+
+## 証明書
+
+- **サーバ**: SAN に `fortis://raft/<nodeId>` を **1 つ**。クライアントは接続時にこの nodeId を
+  `FORTIS_NODE_ID`（＝接続先 nodeId）と照合するので、一致しないと繋がりません。
+- **クライアント**: SAN に `fortis://client/<principal>` を **1 つ**。principal はここから導出し、
+  リクエストに載せられた principal は無視します。
+- 両者とも同じ `FORTIS_TLS_CA` で検証します（mTLS 必須）。
+- Raft peer 用の証明書と KV 用は役割が違うので、`fortis://raft/...` の証明書で KV クライアントにはなれません
+  （`UNAUTHENTICATED`）。ALPN も `fortis-kv/1`（KV）と peer 用で別です。
+
+## health probe
+
+QUIC は UDP なので kubelet から直接は確かめられません。TCP で別ポートを出します。
+
+| パス | 応答 |
+| --- | --- |
+| `GET /health` | 常に `200 ok`（プロセスが応答できること） |
+| `GET /ready` | リーダーで KV サーバが受け付け中なら `200`、そうでなければ `503` |
+
+## 挙動
+
+- **単一ノード前提。** `peerIds` は空で、peer RPC は使わない（`request` は即エラー）。
+  起動時に選挙を1回起こして必ずリーダーになる。リーダーになれなければ起動に失敗します。
+- **writer ロック。** 起動時に `FORTIS_DATA_DIR` で `JvmExclusiveFileOwner` を取り、取れるまで
+  WAL / ログを開きません。別プロセスが保持している場合は
+  `Another durable writer owns replica directory: ...` で失敗します。
+  クローズ（SIGTERM / SIGINT）でロックを解放します。
+- **単一 Group のみ。** マルチレンジのルーティングは未対応です。
+- **認可は allow-list のみ。** namespace RBAC と証明書ローテーションは [#34](https://github.com/kigawa-net/fortis/issues/34)。
+
+## クローズ時の順序
+
+`close()` は次の順に閉じ、途中で失敗しても後続を止めません（例外は抑止して最後に投げます）。
+
+1. スナップショットループを止め、遅ければ最終スナップショットを書き出す
+2. KV サーバを停止（新しい接続を受け付けない）
+3. health を閉じる
+4. Raft ランタイムを停止
+5. writer ロックを解放
+
+## 未整備（このモジュールの範囲外）
+
+- **コンテナイメージと k8s マニフェスト**（Dockerfile / Deployment / Service / 証明書配布）は未作成
+- 複数 Group のルーティング、HA（複数 voters）は Fortis 側の未実装要素
+- 証明書ローテーションと namespace RBAC は #34
