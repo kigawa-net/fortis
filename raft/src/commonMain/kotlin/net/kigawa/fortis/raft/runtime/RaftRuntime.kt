@@ -254,7 +254,12 @@ class RaftRuntime(
             if (!mutex.withLock { isCurrentElection(election) }) return@peerLock
             val response = try {
                 transport.requestVote(peerId, election.request)
-            } catch (_: RaftTransportException) {
+            } catch (failure: RaftTransportException) {
+                logger.warn(
+                    RaftLogEvents.COMPONENT_RUNTIME,
+                    "requestvote.failed",
+                    mapOf("peer" to peerId, "term" to election.request.term.toString(), "error" to (failure.message ?: "transport error")),
+                )
                 return@peerLock
             }
             mutex.withLock stateLock@{
@@ -262,6 +267,15 @@ class RaftRuntime(
                 if (!isCurrentElection(election)) return@stateLock
                 val previous = node
                 node = election.candidate.handleRequestVoteResponse(peerId, response)
+                logger.debug(
+                    RaftLogEvents.COMPONENT_RUNTIME,
+                    "requestvote.answered",
+                    mapOf(
+                        "peer" to peerId,
+                        "term" to response.term.toString(),
+                        "granted" to response.voteGranted.toString(),
+                    ),
+                )
                 logLeadershipTransition(previous, node)
                 settlePending()
             }
