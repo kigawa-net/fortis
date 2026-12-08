@@ -1,6 +1,7 @@
 package net.kigawa.fortis.server
 
 import java.nio.file.Path
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -81,6 +82,81 @@ class ServerConfigTest {
         }
         assertFailsWith<IllegalArgumentException> {
             ServerConfig.fromEnv(env("FORTIS_SNAPSHOT_INTERVAL_SECONDS" to "0"))
+        }
+    }
+
+    @Test
+    fun peerDefaultsAreSingleNode() {
+        val config = ServerConfig.fromEnv(env())
+        assertEquals(emptyMap(), config.peers)
+        assertEquals(ServerConfig.DEFAULT_PEER_HOST, config.peerHost)
+        assertEquals(ServerConfig.DEFAULT_PEER_PORT, config.peerPort)
+        assertEquals(ServerConfig.DEFAULT_RAFT_CONNECT_TIMEOUT, config.raftConnectTimeout)
+        assertEquals(ServerConfig.DEFAULT_RAFT_REQUEST_TIMEOUT, config.raftRequestTimeout)
+        assertEquals(ServerConfig.DEFAULT_ELECTION_TIMEOUT_MIN, config.electionTimeoutMin)
+        assertEquals(ServerConfig.DEFAULT_ELECTION_TIMEOUT_MAX, config.electionTimeoutMax)
+        assertEquals(ServerConfig.DEFAULT_HEARTBEAT_INTERVAL, config.heartbeatInterval)
+    }
+
+    @Test
+    fun peerSettingsAreRead() {
+        val config = ServerConfig.fromEnv(
+            env(
+                "FORTIS_PEERS" to "node-2=10.0.0.2:7444,node-3=10.0.0.3:7444",
+                "FORTIS_PEER_PORT" to "8444",
+                "FORTIS_RAFT_CONNECT_TIMEOUT_MS" to "1000",
+                "FORTIS_RAFT_REQUEST_TIMEOUT_MS" to "500",
+                "FORTIS_ELECTION_TIMEOUT_MIN_MS" to "200",
+                "FORTIS_ELECTION_TIMEOUT_MAX_MS" to "400",
+                "FORTIS_HEARTBEAT_INTERVAL_MS" to "100",
+            ),
+        )
+        assertEquals(
+            mapOf("node-2" to ("10.0.0.2" to 7444), "node-3" to ("10.0.0.3" to 7444)),
+            config.peers,
+        )
+        assertEquals(8444, config.peerPort)
+        assertEquals(1000.milliseconds, config.raftConnectTimeout)
+        assertEquals(500.milliseconds, config.raftRequestTimeout)
+        assertEquals(200.milliseconds, config.electionTimeoutMin)
+        assertEquals(400.milliseconds, config.electionTimeoutMax)
+        assertEquals(100.milliseconds, config.heartbeatInterval)
+    }
+
+    @Test
+    fun invalidPeerSettingsAreRejected() {
+        // 自分自身はピアに含めない
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_PEERS" to "node-1=127.0.0.1:7444"))
+        }
+        // 形式が壊れている
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_PEERS" to "not-a-pair"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_PEERS" to "node-2=127.0.0.1:notaport"))
+        }
+        // アドレスの重複
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_PEERS" to "node-2=127.0.0.1:7444,node-3=127.0.0.1:7444"))
+        }
+        // heartbeat は選挙タイムアウトの最小より短く
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(
+                env(
+                    "FORTIS_PEERS" to "node-2=127.0.0.1:7444",
+                    "FORTIS_HEARTBEAT_INTERVAL_MS" to "300",
+                ),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(
+                env(
+                    "FORTIS_PEERS" to "node-2=127.0.0.1:7444",
+                    "FORTIS_ELECTION_TIMEOUT_MIN_MS" to "400",
+                    "FORTIS_ELECTION_TIMEOUT_MAX_MS" to "200",
+                ),
+            )
         }
     }
 }

@@ -41,6 +41,12 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 | `FORTIS_KV_PORT` | | KV のポート（既定 `7443`、QUIC = UDP） |
 | `FORTIS_HEALTH_HOST` / `FORTIS_HEALTH_PORT` | | health の待ち受け（既定 `0.0.0.0:8081`、TCP） |
 | `FORTIS_SNAPSHOT_INTERVAL_SECONDS` | | スナップショット間隔（既定 `300`） |
+| `FORTIS_PEERS` | | 自分以外の全 voter を `nodeId=host:port` のカンマ区切りで列挙。空（既定）は単一ノード |
+| `FORTIS_PEER_HOST` / `FORTIS_PEER_PORT` | | Raft ピア RPC の待ち受け（既定 `0.0.0.0:7444`、QUIC = UDP。KV とは別ポート） |
+| `FORTIS_RAFT_CONNECT_TIMEOUT_MS` | | ピア接続タイムアウト（既定 `5000`） |
+| `FORTIS_RAFT_REQUEST_TIMEOUT_MS` | | ピア RPC タイムアウト（既定 `2000`） |
+| `FORTIS_ELECTION_TIMEOUT_MIN_MS` / `FORTIS_ELECTION_TIMEOUT_MAX_MS` | | 選挙タイムアウトの範囲（既定 `150` / `300`。ランダムに選ぶ） |
+| `FORTIS_HEARTBEAT_INTERVAL_MS` | | リーダーのハートビート間隔（既定 `50`。選挙タイムアウトの最小より短く） |
 
 ```sh
 ./gradlew :server:installDist
@@ -74,8 +80,15 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 
 ## 挙動
 
-- **単一ノード前提。** `peerIds` は空で、peer RPC は使わない（`request` は即エラー）。
+- **単一ノード（`FORTIS_PEERS` が空）:** peerIds は空で、peer RPC は使わない（`request` は即エラー）。
   起動時に選挙を1回起こして必ずリーダーになる。リーダーになれなければ起動に失敗します。
+- **複数ノード（`FORTIS_PEERS` に全ピアを列挙）:** 各ノードはピア RPC（QUIC、[peerPort]）を待ち受け、
+  選挙タイマ（ランダムな選挙タイムアウト＋定期ハートビート）でリーダーを選ぶ。
+  起動直後はフォロワーで、`/ready` はリーダーになるまで `503` を返す。
+  過半数（3 ノードなら 2 ノード）が応答しないと書き込みは進まない（Raft の quorum）。
+  リーダーを落としても残りの過半数で新しいリーダーが選ばれ、データは残る。
+- **KV API は全ノードで待ち受ける。** リーダー以外への `Submit` は `NOT_LEADER`（リーダーヒント付き）で拒否する。
+  recl の `fortis-remote` はヒントを追って再送するので、クライアント側の変更は要らない（`FORTIS_NODES` に全ノードを列挙するだけ）。
 - **writer ロック。** 起動時に `FORTIS_DATA_DIR` で `JvmExclusiveFileOwner` を取り、取れるまで
   WAL / ログを開きません。別プロセスが保持している場合は
   `Another durable writer owns replica directory: ...` で失敗します。
@@ -102,6 +115,6 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 ## 未整備（このモジュールの範囲外）
 
 - **専用 namespace への分離**: 現状は recl と同じ namespace（cert-manager は CA secret を跨げず、`ClusterIssuer` には cert-manager namespace への CA 鍵配置が要るため）。→ [kigawa-net-k8s#85](https://git.kigawa.net/kigawa-net/kigawa-net-k8s/pulls/85)
-- **複数 Group のルーティングと HA（複数 voters）**
-- 複数 Group のルーティング、HA（複数 voters）は Fortis 側の未実装要素
+- **複数ノードの k8s デプロイ**: サーバは複数 voter に対応済み（`FORTIS_PEERS`）。残りは StatefulSet（ノードごとの証明書・PVC）とデータ移行（backup/restore）で、別途対応する。
+- 複数 Group のルーティングは Fortis 側の未実装要素（HA のサーバ側は本モジュールで対応済み）
 - 証明書ローテーションと namespace RBAC は #34

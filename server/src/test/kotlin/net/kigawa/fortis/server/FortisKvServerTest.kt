@@ -21,6 +21,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -143,6 +144,14 @@ class FortisKvServerTest {
         tlsCaPath = ca.toString(),
         allowedPrincipals = principals.split(',').map { it.trim() }.toSet(),
         snapshotInterval = 60.seconds,
+        peers = emptyMap(),
+        peerHost = "127.0.0.1",
+        peerPort = 0,
+        raftConnectTimeout = 5.seconds,
+        raftRequestTimeout = 5.seconds,
+        electionTimeoutMin = 150.milliseconds,
+        electionTimeoutMax = 300.milliseconds,
+        heartbeatInterval = 50.milliseconds,
     )
 
     private fun client(server: FortisKvServer, certificates: ServerTestCertificates): NettyQuicKvClient =

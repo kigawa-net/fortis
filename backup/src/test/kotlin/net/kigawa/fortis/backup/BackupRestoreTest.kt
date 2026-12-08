@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -134,6 +135,14 @@ class BackupRestoreTest {
         tlsCaPath = ca,
         allowedPrincipals = setOf(principal),
         snapshotInterval = 60.seconds,
+        peers = emptyMap(),
+        peerHost = "127.0.0.1",
+        peerPort = 0,
+        raftConnectTimeout = 5.seconds,
+        raftRequestTimeout = 10.seconds,
+        electionTimeoutMin = 150.milliseconds,
+        electionTimeoutMax = 300.milliseconds,
+        heartbeatInterval = 50.milliseconds,
     )
 
     private fun testClient(server: FortisKvServer, certificates: BackupTestCertificates): NettyQuicKvClient =
