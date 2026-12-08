@@ -3,6 +3,7 @@ include("storage-engine")
 include("io")
 include("raft")
 include("server")
+include("backup")
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
