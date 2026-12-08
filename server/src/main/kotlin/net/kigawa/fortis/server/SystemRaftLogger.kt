@@ -11,7 +11,14 @@ import net.kigawa.fortis.raft.logging.RaftLogger
  * 出力は 1 行1イベント（`component event key=value ...`）。
  */
 class SystemRaftLogger(name: String) : RaftLogger {
-    private val logger = System.getLogger(name)
+    private val logger = System.getLogger(name).also {
+        // System.Logger 側に水準設定 API は無い。バックエンド（JUL）の水準を直接上げる。
+        // JUL は既定で INFO 以上しか出さない。運用時の切り分けに DEBUG まで要る。
+        java.util.logging.Logger.getLogger(name).level = java.util.logging.Level.ALL
+        java.util.logging.Logger.getLogger("").handlers.forEach { handler ->
+            handler.level = java.util.logging.Level.ALL
+        }
+    }
 
     override fun log(level: LogLevel, component: String, event: String, fields: Map<String, String>) {
         val message = buildString {
