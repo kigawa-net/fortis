@@ -20,13 +20,22 @@ import net.kigawa.fortis.raft.kv.NettyQuicKvServer
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.FileRaftLog
+import net.kigawa.fortis.raft.node.CoroutineRaftTimer
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
+import net.kigawa.fortis.raft.node.RaftTimeoutEvent
+import net.kigawa.fortis.raft.node.RaftTimer
+import net.kigawa.fortis.raft.node.RandomizedRaftElectionTimeoutProvider
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.snapshot.FileRaftSnapshotStore
 import net.kigawa.fortis.raft.snapshot.RaftSnapshotApplier
 import net.kigawa.fortis.raft.transport.RaftPeerAddress
 import net.kigawa.fortis.raft.transport.RaftRpcChannel
+import net.kigawa.fortis.raft.transport.RaftRpcHandler
+import net.kigawa.fortis.raft.transport.RaftTransport
 import net.kigawa.fortis.raft.transport.RpcRaftTransport
+import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcChannel
+import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcServer
+import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsMaterial
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
@@ -34,15 +43,16 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * 単一ノードの Fortis KV サーバ（Raft + 公開 KV API）。
+ * 単一ノードまたは複数ノードの Fortis KV サーバ（Raft + 公開 KV API）。
  *
  * [ServerConfig] から次の順に組み立てる。
  *
  * 1. レプリカディレクトリの writer ロックを取る（[JvmExclusiveFileOwner]）。取れるまで WAL / ログを開かない
- * 2. Raft ノードを単一 voter として構築し、リーダーになる
+ * 2. Raft ノードを構築する。`FORTIS_PEERS` が空なら単一 voter として即座にリーダーになり、
+ *    空でなければピア RPC を待ち受けて選挙タイマでリーダーを選ぶ
  * 3. [NettyQuicKvServer] で KV API を待ち受け、[HealthEndpoint] で probe を出す
  *
- * 複数 Group へのルーティングは未対応（単一 Group 前提）。クラスタは現状 1 ノードのみ。
+ * 複数 Group へのルーティングは未対応（単一 Group 前提）。
  */
 class FortisKvServer private constructor(
     private val config: ServerConfig,
@@ -50,6 +60,8 @@ class FortisKvServer private constructor(
     private val runtime: RaftRuntime,
     val kvServer: NettyQuicKvServer,
     private val health: HealthEndpoint,
+    private val peerServer: NettyQuicRaftRpcServer?,
+    private val peerChannel: NettyQuicRaftRpcChannel?,
     private val job: Job,
     private val snapshotEvery: Duration,
 ) : AutoCloseable {
@@ -68,7 +80,7 @@ class FortisKvServer private constructor(
     /** probe の実ポート。 */
     val healthPort: Int get() = health.boundPort
 
-    /** 単一ノードなので、起動直後は必ずリーダー。 */
+    /** 現在リーダーなら true。単一ノードでは起動直後から true。 */
     val isLeader: Boolean get() = runtime.currentNode is LeaderNode
 
     @Synchronized
@@ -87,13 +99,21 @@ class FortisKvServer private constructor(
                             kvServer.stop()
                         } finally {
                             try {
-                                health.close()
+                                peerServer?.stop()
                             } finally {
                                 try {
-                                    runtime.stop()
+                                    peerChannel?.close()
                                 } finally {
-                                    job.cancelAndJoin()
-                                    owner.close()
+                                    try {
+                                        health.close()
+                                    } finally {
+                                        try {
+                                            runtime.stop()
+                                        } finally {
+                                            job.cancelAndJoin()
+                                            owner.close()
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -104,6 +124,8 @@ class FortisKvServer private constructor(
     }
 
     private suspend fun saveSnapshotIfBehind() {
+        // フォロワーは readIndex を持たないので、リーダーのときだけ書き出す
+        if (!isLeaderReady(runtime)) return
         val appliedIndex = runtime.readIndex(SNAPSHOT_TIMEOUT).index
         val compactedIndex = runtime.currentNode.log.snapshotMetadata()?.lastIncludedIndex ?: 0L
         if (appliedIndex > compactedIndex) {
@@ -120,10 +142,15 @@ class FortisKvServer private constructor(
         /**
          * サーバを起動する。[ServerConfig] の必須設定が欠けている場合は [IllegalArgumentException]。
          * 失敗した場合は取得済みのロックと起動済みの部品をすべて閉じてから例外を投げる。
+         *
+         * `FORTIS_PEERS` が空なら単一 voter として即座にリーダーになる。空でなければ
+         * ピア RPC を待ち受け、選挙タイマでリーダーを選ぶ（起動直後はフォロワー）。
          */
         suspend fun start(config: ServerConfig): FortisKvServer {
             val owner = JvmExclusiveFileOwner.tryAcquire(Files.createDirectories(config.dataDir))
             val job = SupervisorJob()
+            var peerChannel: NettyQuicRaftRpcChannel? = null
+            var peerServer: NettyQuicRaftRpcServer? = null
             try {
                 val directory = owner.dataDirectory
                 val machine = StorageEngineStateMachine(MemoryMvccStorageEngine())
@@ -132,35 +159,82 @@ class FortisKvServer private constructor(
                 val snapshots = FileRaftSnapshotStore.open(
                     Fs.getPath(directory.resolve("snapshot").toString()).toFile(),
                 )
-                val node = RaftNodeBuilder(
-                    nodeId = config.nodeId,
-                    peerIds = emptySet(),
-                    persistentStateStore = state,
-                    volatileState = RaftVolatileState(),
-                    log = log,
-                    stateMachine = machine,
-                ).build(snapshots, RaftSnapshotApplier { _, data -> machine.restoreSnapshot(data) })
-
-                val runtime = RaftRuntime(
-                    node,
-                    RpcRaftTransport(NoPeers),
-                    snapshots,
-                    proposalCoroutineContext = Dispatchers.IO + job,
-                    snapshotApplier = RaftSnapshotApplier { _, data -> machine.installSnapshot(data) },
-                )
-                runtime.start()
-                runtime.onElectionTimeout()
-                if (runtime.currentNode !is LeaderNode) {
-                    // 単一 voter は即座に過半数に達するはず。達せなかったら設定か状態が壊れている。
-                    error("single-node Fortis did not become leader (node ${config.nodeId})")
-                }
-
-                val service = SingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
                 val tls = NettyRaftTlsMaterial.config(
                     certificatePath = config.tlsCertificatePath,
                     privateKeyPath = config.tlsPrivateKeyPath,
                     caPath = config.tlsCaPath,
                 )
+                val tlsConfig = NettyRaftTlsConfig(tls.identity, tls.trustedCertificates)
+
+                var runtimeRef: RaftRuntime? = null
+                val timer = if (config.peers.isEmpty()) {
+                    RaftTimer.None
+                } else {
+                    CoroutineRaftTimer(
+                        CoroutineScope(job + Dispatchers.Default),
+                        RandomizedRaftElectionTimeoutProvider(
+                            config.electionTimeoutMin,
+                            config.electionTimeoutMax,
+                        ),
+                        config.heartbeatInterval,
+                    ) { event ->
+                        val runtime = runtimeRef ?: return@CoroutineRaftTimer
+                        when (event) {
+                            RaftTimeoutEvent.Election -> runtime.onElectionTimeout()
+                            RaftTimeoutEvent.Heartbeat -> runtime.onHeartbeatTimeout()
+                        }
+                    }
+                }
+                val node = RaftNodeBuilder(
+                    nodeId = config.nodeId,
+                    peerIds = config.peers.keys,
+                    persistentStateStore = state,
+                    volatileState = RaftVolatileState(),
+                    log = log,
+                    stateMachine = machine,
+                    timer = timer,
+                ).build(snapshots, RaftSnapshotApplier { _, data -> machine.restoreSnapshot(data) })
+
+                peerChannel = if (config.peers.isEmpty()) {
+                    null
+                } else {
+                    NettyQuicRaftRpcChannel(
+                        { peerId ->
+                            config.peers[peerId]?.let { (host, port) -> RaftPeerAddress(host, port) }
+                                ?: error("unknown Raft peer: $peerId")
+                        },
+                        tlsConfig,
+                        connectTimeout = config.raftConnectTimeout,
+                        requestTimeout = config.raftRequestTimeout,
+                    )
+                }
+                val transport: RaftTransport =
+                    if (peerChannel == null) RpcRaftTransport(NoPeers) else RpcRaftTransport(peerChannel)
+                val runtime = RaftRuntime(
+                    node,
+                    transport,
+                    snapshots,
+                    proposalCoroutineContext = Dispatchers.IO + job,
+                    snapshotApplier = RaftSnapshotApplier { _, data -> machine.installSnapshot(data) },
+                )
+                runtimeRef = runtime
+                runtime.start()
+                if (config.peers.isEmpty()) {
+                    runtime.onElectionTimeout()
+                    if (runtime.currentNode !is LeaderNode) {
+                        // 単一 voter は即座に過半数に達するはず。達せなかったら設定か状態が壊れている。
+                        error("single-node Fortis did not become leader (node ${config.nodeId})")
+                    }
+                } else {
+                    peerServer = NettyQuicRaftRpcServer(
+                        RaftPeerAddress(config.peerHost, config.peerPort),
+                        RaftRpcHandler(runtime),
+                        tlsConfig,
+                    )
+                    peerServer.start()
+                }
+
+                val service = SingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),
                     tls,
@@ -174,15 +248,18 @@ class FortisKvServer private constructor(
                     System.Logger.Level.INFO,
                     "Fortis KV server listening on ${kvServer.boundAddress} " +
                         "(node ${config.nodeId}, health :${health.boundPort}, " +
-                        "principals ${config.allowedPrincipals.size})",
+                        "principals ${config.allowedPrincipals.size}, peers ${config.peers.size})",
                 )
                 return FortisKvServer(
-                    config, owner, runtime, kvServer, health, job, config.snapshotInterval,
+                    config, owner, runtime, kvServer, health, peerServer, peerChannel,
+                    job, config.snapshotInterval,
                 )
             } catch (failure: Throwable) {
                 runCatching {
                     withContext(NonCancellable) { job.cancelAndJoin() }
                 }.onFailure(failure::addSuppressed)
+                runCatching { peerServer?.stop() }.onFailure(failure::addSuppressed)
+                runCatching { peerChannel?.close() }.onFailure(failure::addSuppressed)
                 runCatching { owner.close() }.onFailure(failure::addSuppressed)
                 throw failure
             }
