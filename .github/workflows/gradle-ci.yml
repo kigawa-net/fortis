@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   jvm-tests:
-    name: JVM tests (io / storage-engine / raft / server)
+    name: JVM tests (io / storage-engine / raft / server / backup)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -24,7 +24,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
       - name: Run JVM tests
-        run: ./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test --console=plain
+        run: ./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test :backup:test --console=plain
       - name: Upload test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -35,6 +35,7 @@ jobs:
             storage-engine/build/reports/tests/
             raft/build/reports/tests/
             server/build/reports/tests/
+            backup/build/reports/tests/
 
   linux-native:
     name: Linux native (raft compile + test)

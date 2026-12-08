@@ -14,6 +14,7 @@ Fortis は、Raft・MVCC・Range Sharding・Transaction を備えた強整合な
 | `storage-engine` | ストレージエンジン。Memory / WAL / Disk 実装と MVCC（`mvcc`）を持つ。`io` に依存 | jvm, linuxX64, macosArm64 |
 | `raft` | Raft 実装（選挙・ログ複製・スナップショット・永続化）と、sharding / meta / txn / scan / batch 等の上位機能。JVM では Netty QUIC をトランスポートに使う。`io` と `storage-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `server` | 単一ノードの KV サーバ（Raft ＋ 公開 KV API ＋ health probe）とそのエントリポイント。`raft` に依存 | jvm |
+| `backup` | フルスキャンのダンプ（`backup`）と空サーバへの書き戻し（`restore`）を行う CLI。`raft` と `server`（テストのみ）に依存 | jvm |
 
 `server` は JVM 向けの実行可能モジュールで、環境変数で構成する単一ノード KV サーバです（[docs/kv-server.md](docs/kv-server.md)）。リポジトリ直下の `Dockerfile` でコンテナイメージもビルドできます。
 
@@ -37,8 +38,8 @@ FORTIS_TLS_CA=... FORTIS_ALLOWED_PRINCIPALS=recl ./server/build/install/server/b
 CI で実行されているタスクと同じものです。
 
 ```sh
-# JVM テスト（io / storage-engine / raft）
-./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test
+# JVM テスト（io / storage-engine / raft / server / backup）
+./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test :backup:test
 
 # Linux ネイティブ（raft）
 ./gradlew :raft:compileTestKotlinLinuxX64 :raft:linuxX64Test
@@ -55,3 +56,4 @@ CI で実行されているタスクと同じものです。
 - [docs/revision-scan-contract.md](docs/revision-scan-contract.md) — revision 固定 prefix scan の契約
 - [docs/kv-api-protocol.md](docs/kv-api-protocol.md) — 公開 KV API（QUIC + mTLS）のプロトコル
 - [docs/kv-server.md](docs/kv-server.md) — 単一ノード KV サーバの起動と運用手順
+- [docs/backup.md](docs/backup.md) — ダンプ（backup）と書き戻し（restore）の手順と形式

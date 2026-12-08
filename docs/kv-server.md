@@ -7,8 +7,9 @@ recl からは [`RECL_STORAGE=fortis-remote`](../../../recl/docs/fortis-remote.m
 
 ## コンテナイメージ
 
-リポジトリ直下の `Dockerfile` が `:server:installDist` をビルドして実行します（uid 10001、データは
-`/var/lib/fortis` に `VOLUME` 宣言）。`.github/workflows/build-image.yml` が main の変更を
+リポジトリ直下の `Dockerfile` が `:server:installDist` と `:backup:installDist` をビルドして実行します（uid 10001、データは
+`/var/lib/fortis` に `VOLUME` 宣言）。バックアップ CLI は `/opt/fortis-backup/bin/backup` に同梱する
+（使い方とダンプ形式は [backup.md](backup.md)）。`.github/workflows/build-image.yml` が main の変更を
 `harbor.kigawa.net/library/fortis-server:<sha>` に push します（`HARBOR_PASS` が必要）。
 
 ```sh
