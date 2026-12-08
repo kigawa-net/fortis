@@ -210,12 +210,14 @@ class FortisKvServer private constructor(
                 }
                 val transport: RaftTransport =
                     if (peerChannel == null) RpcRaftTransport(NoPeers) else RpcRaftTransport(peerChannel)
+                val raftLogger = SystemRaftLogger.fromEnv()
                 val runtime = RaftRuntime(
-                    node,
-                    transport,
-                    snapshots,
+                    initialNode = node,
+                    transport = transport,
+                    snapshotStore = snapshots,
                     proposalCoroutineContext = Dispatchers.IO + job,
                     snapshotApplier = RaftSnapshotApplier { _, data -> machine.installSnapshot(data) },
+                    logger = raftLogger,
                 )
                 runtimeRef = runtime
                 runtime.start()
