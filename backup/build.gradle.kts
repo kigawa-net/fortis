@@ -19,7 +19,7 @@ dependencies {
 
     testImplementation(project(":server"))
     testImplementation(kotlin("test"))
-    testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
+    testImplementation("org.junit.jupiter:junit-jupiter:5.14.5")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     // テスト専用: クライアント/サーバ証明書をその場で作る
     testImplementation("org.bouncycastle:bcpkix-jdk18on:1.86")
