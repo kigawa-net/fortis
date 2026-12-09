@@ -108,13 +108,14 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 
 ## k8s へのデプロイ
 
-マニフェストは [kigawa-net/kigawa-net-k8s](https://github.com/kigawa-net/kigawa-net-k8s) の `recl/` にあります
-（PR #85）。cert-manager の内部 CA で URI SAN 付き証明書を発行し、recl と同じ namespace の別 Pod として
-動かします。証明書・プローブ・`strategy: Recreate` の理由はそちらの PR 説明を参照してください。
+マニフェストは [kigawa-net/kigawa-net-k8s](https://github.com/kigawa-net/kigawa-net-k8s) の `fortis/` にあります。
+専用 namespace `kigawa-net-fortis` で StatefulSet × 3（`FORTIS_PEERS` で複数 voter 化済み、
+fortis#86）が動き、内部 CA＋URI SAN 付き証明書は `ClusterIssuer` 方式で発行します。
+CA 証明書（cert-manager namespace）と ArgoCD Application 定義は AppProject の許可外のため
+GitOps 管理外で、各1回だけ手動適用しています。recl は別 namespace から headless Service の
+DNS で接続します。
 
 ## 未整備（このモジュールの範囲外）
 
-- **専用 namespace への分離**: 現状は recl と同じ namespace（cert-manager は CA secret を跨げず、`ClusterIssuer` には cert-manager namespace への CA 鍵配置が要るため）。→ [kigawa-net-k8s#85](https://git.kigawa.net/kigawa-net/kigawa-net-k8s/pulls/85)
-- **複数ノードの k8s デプロイ**: サーバは複数 voter に対応済み（`FORTIS_PEERS`）。残りは StatefulSet（ノードごとの証明書・PVC）とデータ移行（backup/restore）で、別途対応する。
 - 複数 Group のルーティングは Fortis 側の未実装要素（HA のサーバ側は本モジュールで対応済み）
 - 証明書ローテーションと namespace RBAC は #34
