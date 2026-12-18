@@ -1,0 +1,121 @@
+package net.kigawa.fortis.kv.engine
+
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
+import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
+import net.kigawa.fortis.storage.engine.merkle.MerkleNodeNotFoundException
+import net.kigawa.fortis.storage.engine.merkle.MerkleReader
+
+class KvEngineTest {
+    private fun randomBytes(size: Int, seed: Int = 1): ByteArray {
+        return ByteArray(size).also { Random(seed).nextBytes(it) }
+    }
+
+    private fun key(name: String, namespace: Long = 1L): KeyRef {
+        return KeyRef(NamespaceId(namespace), name.encodeToByteArray())
+    }
+
+    private fun engine(): Pair<KvEngine, MemoryMerkleNodeStore> {
+        val merkle = MemoryMerkleNodeStore()
+        return KvEngine(MemoryKvRecordStore(), merkle) to merkle
+    }
+
+    @Test
+    fun putThenReadRecordAndValue() = runTest {
+        val (kv, _) = engine()
+        val data = randomBytes(2048)
+        val record = kv.put(key("a"), data, revision = 5)
+
+        assertEquals(5L, record.revision)
+        assertEquals(record, kv.readRecord(key("a")))
+        assertTrue(data.contentEquals(kv.readValue(key("a"))))
+    }
+
+    @Test
+    fun sameValueSharesRootAcrossKeys() = runTest {
+        val (kv, merkle) = engine()
+        val data = randomBytes(2048, seed = 10)
+        val recordA = kv.put(key("a"), data, revision = 1)
+        val recordC = kv.put(key("c"), data, revision = 2)
+
+        // 同じ Value は同じ Root を共有する（Key A → Root X、Key C → Root X）
+        assertEquals(recordA.root, recordC.root)
+        // Leaf 2 + Branch 1 のみで、キーが増えてもノードは増えない
+        assertEquals(3, merkle.nodes.size)
+    }
+
+    @Test
+    fun differentValueGivesDifferentRoot() = runTest {
+        val (kv, merkle) = engine()
+        val recordA = kv.put(key("a"), randomBytes(2048, seed = 20), revision = 1)
+        val recordB = kv.put(key("b"), randomBytes(2048, seed = 21), revision = 1)
+
+        assertTrue(recordA.root != recordB.root)
+        assertEquals(6, merkle.nodes.size)
+    }
+
+    @Test
+    fun recordReadableWithoutValueNodes() = runTest {
+        val (kv, merkle) = engine()
+        kv.put(key("a"), randomBytes(2048, seed = 30), revision = 1)
+
+        // Value 本体のノードを失っても、レコード（Root 参照）は読める（グラフ探索の前提）
+        merkle.nodes.clear()
+        val record = assertIs<KvRecord>(kv.readRecord(key("a")))
+        assertEquals(1L, record.revision)
+        assertFailsWith<MerkleNodeNotFoundException> { kv.readValue(key("a")) }
+    }
+
+    @Test
+    fun deleteRemovesRecordButKeepsMerkleNodes() = runTest {
+        val (kv, merkle) = engine()
+        val data = randomBytes(1024, seed = 40)
+        val record = kv.put(key("a"), data, revision = 1)
+
+        assertEquals(true, kv.delete(key("a")))
+        assertNull(kv.readRecord(key("a")))
+        assertNull(kv.readValue(key("a")))
+
+        // ノードは残り、Root 経由でまだ読める（GC は到達可能性で別途行う）
+        assertTrue(data.contentEquals(MerkleReader(merkle).read(record.root)))
+        assertEquals(false, kv.delete(key("a")))
+    }
+
+    @Test
+    fun emptyValueRoundtrip() = runTest {
+        val (kv, _) = engine()
+        val record = kv.put(key("empty"), ByteArray(0), revision = 1)
+
+        assertTrue(kv.readValue(key("empty"))!!.isEmpty())
+        assertEquals(record.root, kv.put(key("empty2"), ByteArray(0), revision = 1).root)
+    }
+
+    @Test
+    fun namespaceIsolatesSameKeyBytes() = runTest {
+        val (kv, _) = engine()
+        val data1 = randomBytes(16, seed = 50)
+        val data2 = randomBytes(16, seed = 51)
+        kv.put(key("a", namespace = 1L), data1, revision = 1)
+        kv.put(key("a", namespace = 2L), data2, revision = 1)
+
+        assertTrue(data1.contentEquals(kv.readValue(key("a", namespace = 1L))))
+        assertTrue(data2.contentEquals(kv.readValue(key("a", namespace = 2L))))
+    }
+
+    @Test
+    fun revisionIsRecordedByCaller() = runTest {
+        val (kv, _) = engine()
+        kv.put(key("a"), randomBytes(8, seed = 60), revision = 5)
+        val updated = kv.put(key("a"), randomBytes(8, seed = 61), revision = 7)
+
+        assertEquals(7L, kv.readRecord(key("a"))!!.revision)
+        assertEquals(updated.root, kv.readRecord(key("a"))!!.root)
+        assertFailsWith<IllegalArgumentException> { kv.put(key("b"), ByteArray(0), revision = -1) }
+    }
+}

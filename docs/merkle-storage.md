@@ -1,0 +1,60 @@
+# Merkle Storage Engine
+
+全体設計 §5（Merkle Storage Engine）のコア実装の契約。`storage-engine` の `net.kigawa.fortis.storage.engine.merkle` パッケージと、その上に載る `kv-engine` について記述する。
+
+## 構造
+
+- 最大 1 KiB（`MERKLE_CHUNK_BYTES = 1024`）の Chunk を Leaf とする Merkle 二分木。
+- ノードはイミュータブルで、更新は Copy-on-Write。物理的な参照構造は DAG になり、異なる Root 間で同一の Leaf / Branch を共有する。
+- ノード識別は Content Hash。キーがハッシュそのものであるため、ストアへの同一ハッシュの再 put は重複排除になる。
+
+### ノード
+
+| ノード | フィールド | 制約 |
+| --- | --- | --- |
+| `LeafNode` | `data` | サイズは 1 KiB 以下。空データも 1 つの空 Leaf として表現する |
+| `BranchNode` | `left`, `right`, `size` | `size` は部分木に含まれる実データの合計バイト数 |
+
+### ハッシュ（暫定決定）
+
+- アルゴリズムは **SHA-256**（全体設計の未決定事項につき暫定。`MerkleHasher` として差し替え可能）。
+- 純 Kotlin で commonMain に実装し、JVM の `MessageDigest` との照合テストを持つ。
+- ドメイン分離: Leaf は `0x00 || data`、Branch は `0x01 || left || right || size(BE 8 バイト)`。Leaf と Branch の前イメージが衝突しない。
+
+### 構築規則（暫定決定）
+
+1. 入力を 1 KiB ごとに切り、最後のチャンクは短くてもよい。空入力は空 Leaf 1 つ。
+2. 下位レベルから隣接 2 ノードを `BranchNode` にまとめる。
+3. 奇数のときは最右ノードをそのまま昇格させる（複製しない）。
+4. 1 チャンクに収まる入力の Root は Leaf ノード自身のハッシュになる。
+
+## 読み出しと破損検知
+
+- `MerkleReader.read / readRange` は訪問した各ノードの Content Hash を再計算して検証し、不一致は `MerkleCorruptionException`、ノード欠落は `MerkleNodeNotFoundException`。
+- `readRange(root, offset, length)` はチャンク粒度で範囲を読む。`BranchNode.size` により、範囲外の部分木はハッシュ検証のみで降りずにスキップできる。
+- `MerkleReader.size(root)` は Root ノード自身の検証のみで子を辿らない（軽量メタデータ読み出し）。部分木全体の破損検知は `read / readRange` が行う。
+- 子孫サイズの整合（`left + right == branch.size`）も訪問時に検証する。
+
+## KV Engine（`kv-engine` モジュール）
+
+Key と Value を管理し、Value 本体は Merkle Storage に保持する。レコードは Root 参照のみを持つ。
+
+```kotlin
+KeyRef(namespaceId, key)      // グラフの頂点もこれで表す
+KvRecord(key, root, revision) // revision の発行と単調性は呼び出し側（Raft / MVCC 層）が担う
+```
+
+- `readRecord(key)`: Value 本体を読まずにレコードだけ取得（グラフ探索の前提）。
+- `readValue(key)`: Root から Value 本体を読む。ハッシュ検証つき。
+- `put(key, value, revision)`: Merkle ノードの格納 → レコードの確定、の順（全体設計 §8 の Root 参照確定の規律）。
+- `delete(key)`: レコード削除のみ。ノードは残す（他キーが共有している可能性があるため。回収は Root からの到達可能性に基づく GC で行う）。
+- 同じ Value は同じ Root を共有する（Key A → Root X、Key C → Root X）。
+
+## 現状の実装範囲と残件
+
+- 実装: メモリ上の `MerkleNodeStore` / `KvRecordStore`、Writer / Reader、破損検知、範囲読み出し。
+- 残件（全体設計 §10 の未決定事項に対応）:
+  - 物理I/O（複数ノードを Segment にまとめる `segment` の設計・実装）
+  - 分散 GC（Root からの到達可能性、`gc` パッケージ）
+  - ハッシュアルゴリズムの確定（現在は SHA-256 の暫定採用）
+  - Merkle ノードの永続化と Raft 状態機械への統合、複数 Partition への分散
