@@ -13,7 +13,7 @@ Fortis は、Raft・MVCC・Range Sharding・Transaction を備えた強整合な
 | モジュール | 役割 | ターゲット |
 | --- | --- | --- |
 | `io` | ファイル I/O 抽象（`fs`）とディスク操作（`disk`）。JVM / Linux / macOS 向けの実装を持つ | jvm, linuxX64, macosArm64 |
-| `storage-engine` | ストレージエンジン。Memory / WAL / Disk 実装と MVCC（`mvcc`）、重複排除型 Merkle Storage Engine（`merkle`）を持つ。`io` に依存 | jvm, linuxX64, macosArm64 |
+| `storage-engine` | ストレージエンジン。Memory / WAL / Disk 実装と MVCC（`mvcc`）、重複排除型 Merkle Storage Engine（`merkle`）とその物理 I/O（`segment`）を持つ。`io` に依存 | jvm, linuxX64, macosArm64 |
 | `kv-engine` | KV Engine。Key → Root 参照のレコードを管理し、Value 本体を Merkle Storage に保持する（重複排除）。`storage-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `graph-engine` | Graph Engine。KV の Key を頂点とする有向グラフ（Edge・多重 Edge・自己ループ）を KV と独立に管理する。`kv-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `raft` | Raft 実装（選挙・ログ複製・スナップショット・永続化）と、sharding / meta / txn / scan / batch 等の上位機能。JVM では Netty QUIC をトランスポートに使う。`io` と `storage-engine` に依存 | jvm, linuxX64, macosArm64 |

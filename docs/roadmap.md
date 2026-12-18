@@ -74,9 +74,9 @@
 ### Phase 8 — Merkle Storage Engine・KV Engine: コア実装済み
 
 - 全体設計（§3 KV Engine、§5 Merkle Storage Engine）に基づく新設。契約は [Merkle Storage Engine](merkle-storage.md) を参照。
-- 実装済み: 1 KiB チャンクの Merkle 二分木（イミュータブル / CoW、Content Hash による重複排除）、ドメイン分離付き SHA-256（暫定・`MerkleHasher` で差し替え可能）、読み出し時ハッシュ検証（破損検知）とチャンク粒度の範囲読み出し、KV Engine（`kv-engine` モジュール。Key → Root 参照レコード、Value 本体は Merkle Storage、同じ Value は同じ Root を共有、レコードのみの読み出しに対応）。
+- 実装済み: 1 KiB チャンクの Merkle 二分木（イミュータブル / CoW、Content Hash による重複排除）、ドメイン分離付き SHA-256（暫定・`MerkleHasher` で差し替え可能）、読み出し時ハッシュ検証（破損検知）とチャンク粒度の範囲読み出し、KV Engine（`kv-engine` モジュール。Key → Root 参照レコード、Value 本体は Merkle Storage、同じ Value は同じ Root を共有、レコードのみの読み出しに対応）、Merkle ノードの物理 I/O（`segment` パッケージ。エントリ追記 + CRC 検証、まとめ書き + sync、同一ハッシュの書き込みスキップ、引き裂かれた tail の切り捨て復旧）。
 - 暫定決定: ハッシュ = SHA-256、構築規則 = 奇数の最右を昇格するボトムアップ二分木（詳細は契約ドキュメント）。
-- 残件: ノードの物理 I/O（Segment へのまとめ書き）、Root からの到達可能性に基づく GC、Raft 状態機械への統合（KV / Graph の partition 分散を含む）、Graph Engine。
+- 残件: Segment の分割と compaction、Root からの到達可能性に基づく GC、Raft 状態機械への統合（KV / Graph の partition 分散を含む）、Graph Engine の物理化。
 
 ### Phase 9 — Graph Engine: コア実装済み
 
