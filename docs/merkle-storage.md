@@ -52,9 +52,20 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 
 ## 現状の実装範囲と残件
 
-- 実装: メモリ上の `MerkleNodeStore` / `KvRecordStore`、Writer / Reader、破損検知、範囲読み出し。
+- 実装: メモリ上の `MerkleNodeStore` / `KvRecordStore`、Writer / Reader、破損検知、範囲読み出し。Merkle ノードの物理 I/O（`segment` パッケージの `SegmentMerkleNodeStore`）。
 - 残件（全体設計 §10 の未決定事項に対応）:
-  - 物理I/O（複数ノードを Segment にまとめる `segment` の設計・実装）
   - 分散 GC（Root からの到達可能性、`gc` パッケージ）
   - ハッシュアルゴリズムの確定（現在は SHA-256 の暫定採用）
   - Merkle ノードの永続化と Raft 状態機械への統合、複数 Partition への分散
+
+## Segment（物理 I/O）
+
+`SegmentMerkleNodeStore` は Merkle ノードを 1 つの Segment ファイルに追記して格納する（全体設計 §5「複数の小さなノードを Segment にまとめ、効率的に読み書きする」）。
+
+- ファイル形式: 8 バイトのマジック + バージョン（`FTSSEG01`）に続いて、エントリを追記していく。
+- エントリ: `hashLen:u8 | hash | kind:u8 | payloadLen:i32(BE) | payload | crc32:i32(BE)`。crc は先頭から payload までの全バイト。
+- `put` はエントリをメモリに溜め、`flushThresholdBytes`（既定 64 KiB）超過か `flush()` でまとめて追記 + `sync`。まとめ書きが物理 I/O の基本単位。
+- 同一ハッシュの再 put は書き込まない（重複排除）。ノードはイミュータブルなので追記のみ。
+- `get` は未フラッシュ分をメモリから、フラッシュ済み分をファイルから CRC 検証つきで返す。
+- `open` は全スキャンで索引を再構築する。末尾の引き裂かれたエントリ（クラッシュ時の部分書き込み）は切り捨てて復旧し、完全なエントリの検証失敗は `SegmentCorruptionException`。
+- 残件: 複数 Segment への分割、不要エントリの回収（compaction、GC と一体）、ストリーミングスキャン、ブロックキャッシュ。
