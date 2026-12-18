@@ -130,7 +130,7 @@ class SingleGroupKvServiceTest {
             service.handle(principal, KvRequest.GetWithRevision("g1", key)),
             // Scan も Error(NOT_LEADER) で返す。Unavailable には leaderHint を
             // 運ぶ場所がなく、クライアントのリダイレクトが効かないため。
-            service.handle(principal, KvRequest.Scan("p1", "p/".toByteArray(), 0L, null, 10)),
+            service.handle(principal, KvRequest.Scan("p1", "p/".encodeToByteArray(), 0L, null, 10)),
         )) {
             val error = assertIs<KvResponse.Error>(response)
             assertEquals(KvErrorCode.NOT_LEADER, error.code)
