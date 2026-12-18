@@ -1,6 +1,5 @@
 package net.kigawa.fortis.storage.engine.gc
 
-import net.kigawa.fortis.storage.engine.merkle.BranchNode
 import net.kigawa.fortis.storage.engine.merkle.NodeHash
 
 /**
@@ -21,19 +20,7 @@ class MerkleGc(
      * 到達集合に含まなくても、欠落したノードが壊れても、有効な Root への到達性は維持される。
      */
     suspend fun collect(roots: Set<NodeHash>): Set<NodeHash> {
-        val reachable = HashSet<NodeHash>()
-        val queue = ArrayDeque(roots)
-        while (queue.isNotEmpty()) {
-            val hash = queue.removeFirst()
-            if (!reachable.add(hash)) {
-                continue
-            }
-            val node = store.store.get(hash) ?: continue
-            if (node is BranchNode) {
-                queue.addLast(node.left)
-                queue.addLast(node.right)
-            }
-        }
+        val reachable = MerkleReachability.mark(store.store, roots)
         val unreachable = store.allHashes() - reachable
         for (hash in unreachable) {
             store.remove(hash)

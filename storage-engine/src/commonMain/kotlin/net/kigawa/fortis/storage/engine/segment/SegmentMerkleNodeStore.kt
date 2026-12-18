@@ -2,8 +2,13 @@ package net.kigawa.fortis.storage.engine.segment
 
 import net.kigawa.fortis.io.fs.FortisFile
 import net.kigawa.fortis.io.fs.FsFileNotFoundException
+import net.kigawa.fortis.io.fs.FsPath
+import net.kigawa.fortis.io.fs.atomicReplace
+import net.kigawa.fortis.io.fs.deleteIfExists
 import net.kigawa.fortis.io.fs.openRead
 import net.kigawa.fortis.io.fs.openWrite
+import net.kigawa.fortis.io.fs.syncDirectory
+import net.kigawa.fortis.storage.engine.gc.MerkleReachability
 import net.kigawa.fortis.storage.engine.merkle.MerkleHasher
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeStore
 import net.kigawa.fortis.storage.engine.merkle.NodeHash
@@ -44,6 +49,8 @@ class SegmentMerkleNodeStore(
     /** ファイルを開き、索引を再構築する。存在しない・空の場合はヘッダを作る。 */
     suspend fun open() {
         check(!opened) { "segment already opened" }
+        // 前回の compaction が中断された leftover を掃除する（本体は置き換え前なので無傷）
+        compactTmpFile().deleteIfExists()
         val size = readSize()
         if (size == null || size < SegmentFormat.HEADER_LENGTH) {
             initializeHeader()
@@ -122,6 +129,68 @@ class SegmentMerkleNodeStore(
         pendingBytes = 0
     }
 
+    /**
+     * [roots] から到達しないノードを除去した新ファイルへ到達ノードだけを書き出し、
+     * 原子的に置き換える（不要ノードの回収）。除去したノード数を返す。
+     *
+     * 未フラッシュ分は先に flush する。置き換えの前までは旧ファイルがそのままなので、
+     * 中断しても本体は壊れない（leftover の一時ファイルは次回 [open] で掃除される）。
+     * 全ノードが到達可能なら書き換えずに 0 を返す。
+     */
+    suspend fun compact(roots: Set<NodeHash>): Int {
+        check(opened) { "segment is not opened" }
+        flush()
+        val reachable = MerkleReachability.mark(this, roots)
+        val unreachable = index.keys - reachable
+        if (unreachable.isEmpty()) {
+            return 0
+        }
+
+        val temporary = compactTmpFile()
+        temporary.deleteIfExists()
+        val compacted = SegmentMerkleNodeStore(temporary, hasher, flushThresholdBytes)
+        compacted.open()
+        for (hash in index.keys) {
+            if (hash in reachable) {
+                val node = get(hash)
+                    ?: throw SegmentCorruptionException("reachable node $hash disappeared during compaction")
+                compacted.put(hash, node)
+            }
+        }
+        compacted.flush()
+
+        temporary.atomicReplace(file)
+        syncParentDirectory()
+
+        // 置き換え後のファイルから索引を再構築する
+        index.clear()
+        pending.clear()
+        pendingBytes = 0
+        val newSize = readSize()
+            ?: throw SegmentCorruptionException("segment disappeared after compaction")
+        recover(newSize)
+        return unreachable.size
+    }
+
+    /** compaction 用の一時ファイル（本体と同じディレクトリの sibling）。 */
+    fun compactTmpFile(): FortisFile {
+        val elements = file.path.elements
+        val last = elements.lastOrNull()
+        val name = if (last is FsPath.Element.Name) {
+            FsPath.Element.Name(last.name + COMPACT_TMP_SUFFIX)
+        } else {
+            FsPath.Element.Name(COMPACT_TMP_SUFFIX)
+        }
+        return FortisFile(FsPath(elements.dropLast(1) + name, file.path.isAbsolute))
+    }
+
+    private suspend fun syncParentDirectory() {
+        val parent = file.path.elements.dropLast(1)
+        if (parent.isNotEmpty()) {
+            FortisFile(FsPath(parent, file.path.isAbsolute)).syncDirectory()
+        }
+    }
+
     private suspend fun readSize(): Long? {
         var size = -1L
         try {
@@ -178,5 +247,6 @@ class SegmentMerkleNodeStore(
 
     companion object {
         const val DEFAULT_FLUSH_THRESHOLD_BYTES: Int = 64 * 1024
+        const val COMPACT_TMP_SUFFIX: String = ".compact.tmp"
     }
 }

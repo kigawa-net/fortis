@@ -66,7 +66,7 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 - スイープ: `SweepableMerkleStore`（全ノードの列挙 + 個別削除）から到達集合を除いたものを削除する。削除したハッシュを返す。
 - 1 つのノードでも有効な Root から参照されていれば残る（重複排除と両立）。共有ノードの保全をテストで担保。
 - `KvEngine.gc()` は格納済みレコードの全 Root を有効な Root として GC を実行する。
-- 現状は `MemoryMerkleNodeStore` が対象。Segment（追記型）の個別削除は compaction（到達ノードの書き出し、`SegmentMerkleNodeStore.allHashes()` が基準）と一体で今後実装する。
+- `MemoryMerkleNodeStore` は個別削除でスイープする。Segment（追記型）は `SegmentMerkleNodeStore.compact(roots)`（到達ノードの書き出し + 原子置換）で回収する。到達集合の計算はどちらも `MerkleReachability.mark` を共有する。
 
 ## Segment（物理 I/O）
 
@@ -78,4 +78,5 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 - 同一ハッシュの再 put は書き込まない（重複排除）。ノードはイミュータブルなので追記のみ。
 - `get` は未フラッシュ分をメモリから、フラッシュ済み分をファイルから CRC 検証つきで返す。
 - `open` は全スキャンで索引を再構築する。末尾の引き裂かれたエントリ（クラッシュ時の部分書き込み）は切り捨てて復旧し、完全なエントリの検証失敗は `SegmentCorruptionException`。
-- 残件: 複数 Segment への分割、不要エントリの回収（compaction、GC と一体）、ストリーミングスキャン、ブロックキャッシュ。
+- `compact(roots)` は到達可能性 GC の compaction 版: 到達ノードだけを一時ファイルへ書き出してから `atomicReplace` で本体を置き換える。未フラッシュ分は先行 flush。置き換え前までは旧ファイルが無傷で、中断時の leftover は次回 `open` で掃除される。全ノード到達可能なら 0 を返して書き換えない。
+- 残件: 複数 Segment への分割、ストリーミングスキャン、ブロックキャッシュ。
