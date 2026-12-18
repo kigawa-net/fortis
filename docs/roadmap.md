@@ -18,6 +18,7 @@
 | 6 | #24 | KV Transaction・Cross-Shard 2PC・Recovery | 固定レンジ構成で 2PC・クラッシュ復旧まで実装済み |
 | 7 | #25 | LSM・可観測性・セキュリティ・運用 | 第一歩＋第二歩完了 |
 | 8 | — | Merkle Storage Engine・KV Engine（全体設計 §3/§5） | コア実装済み（メモリストア）。物理 I/O・GC・Raft 統合は残件 |
+| 9 | — | Graph Engine（全体設計 §4） | コア実装済み（メモリストア）。物理化・分割・クエリ言語は残件 |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
 
@@ -76,6 +77,12 @@
 - 実装済み: 1 KiB チャンクの Merkle 二分木（イミュータブル / CoW、Content Hash による重複排除）、ドメイン分離付き SHA-256（暫定・`MerkleHasher` で差し替え可能）、読み出し時ハッシュ検証（破損検知）とチャンク粒度の範囲読み出し、KV Engine（`kv-engine` モジュール。Key → Root 参照レコード、Value 本体は Merkle Storage、同じ Value は同じ Root を共有、レコードのみの読み出しに対応）。
 - 暫定決定: ハッシュ = SHA-256、構築規則 = 奇数の最右を昇格するボトムアップ二分木（詳細は契約ドキュメント）。
 - 残件: ノードの物理 I/O（Segment へのまとめ書き）、Root からの到達可能性に基づく GC、Raft 状態機械への統合（KV / Graph の partition 分散を含む）、Graph Engine。
+
+### Phase 9 — Graph Engine: コア実装済み
+
+- 全体設計（§4 Graph Engine）に基づく新設。契約は [Graph Engine](graph-engine.md) を参照。
+- 実装済み: KV の Key を頂点とする有向グラフ（`graph-engine` モジュール）。多重 Edge・自己ループ・同一 Key の複数 Graph 所属を許可し、出力 / 入力 / 型の索引を持つメモリ EdgeStore で探索（`neighbors`・`edgesByType`）を提供。属性は `attributeKey` による KV 参照のみで、Graph Engine は KV / Merkle ストアなしで探索できる（Value を読まずにグラフ探索が可能）ことをテストで担保。KV 削除時も Edge を維持。
+- 残件: EdgeStore の物理化（Raft 状態機械への載せ替え）、Graph ID・Key による Partition 分割と再配置、孤立頂点の所属情報管理、グラフクエリ言語、Edge と属性の原子的更新。
 
 ## #20 本文との差分注記
 

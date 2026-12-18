@@ -1,6 +1,7 @@
 rootProject.name = "fortis"
 include("storage-engine")
 include("kv-engine")
+include("graph-engine")
 include("io")
 include("raft")
 include("server")

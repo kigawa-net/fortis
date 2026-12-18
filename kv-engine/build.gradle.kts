@@ -10,7 +10,8 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
-            implementation(project(":storage-engine"))
+            // KvRecord が storage-engine の NodeHash を公開 API として持つため api で公開する
+            api(project(":storage-engine"))
         }
 
         commonTest.dependencies {
