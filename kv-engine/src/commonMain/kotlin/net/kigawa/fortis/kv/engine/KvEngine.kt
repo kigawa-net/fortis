@@ -1,9 +1,12 @@
 package net.kigawa.fortis.kv.engine
 
+import net.kigawa.fortis.storage.engine.gc.MerkleGc
+import net.kigawa.fortis.storage.engine.gc.SweepableMerkleStore
 import net.kigawa.fortis.storage.engine.merkle.MerkleHasher
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeStore
 import net.kigawa.fortis.storage.engine.merkle.MerkleReader
 import net.kigawa.fortis.storage.engine.merkle.MerkleWriter
+import net.kigawa.fortis.storage.engine.merkle.NodeHash
 import net.kigawa.fortis.storage.engine.merkle.Sha256MerkleHasher
 
 /**
@@ -58,4 +61,16 @@ class KvEngine(
      * 回収は Root からの到達可能性に基づく GC で行う）。レコードが無ければ false。
      */
     suspend fun delete(key: KeyRef): Boolean = records.delete(key)
+
+    /**
+     * Root から到達しないノードをすべて削除する。削除したハッシュを返す。
+     *
+     * 有効な Root は格納済みレコードのすべて（[KvRecordStore.allRoots]）で、共有ノードは残る。
+     * Merkle ストアが [SweepableMerkleStore]（現状はメモリ実装）の場合のみ使える。
+     */
+    suspend fun gc(): Set<NodeHash> {
+        val sweepable = merkle as? SweepableMerkleStore
+            ?: throw IllegalStateException("merkle store does not support sweeping")
+        return MerkleGc(sweepable).collect(records.allRoots())
+    }
 }

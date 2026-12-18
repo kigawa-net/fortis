@@ -118,4 +118,40 @@ class KvEngineTest {
         assertEquals(updated.root, kv.readRecord(key("a"))!!.root)
         assertFailsWith<IllegalArgumentException> { kv.put(key("b"), ByteArray(0), revision = -1) }
     }
+
+    @Test
+    fun gcRemovesNodesOfDeletedKeysButKeepsSharedOnes() = runTest {
+        val (kv, merkle) = engine()
+        val dataA = randomBytes(2048, seed = 70) // L0 + L1 + Branch
+        val dataB = dataA.copyOfRange(0, 1024) + randomBytes(1024, seed = 71) // L0 を共有
+        kv.put(key("a"), dataA, revision = 1)
+        kv.put(key("b"), dataB, revision = 2)
+        assertEquals(5, merkle.nodes.size)
+
+        // b を削除して gc → b 専用ノードが消え、共有 L0 と a のノードは残る
+        kv.delete(key("b"))
+        kv.gc()
+        assertEquals(3, merkle.nodes.size)
+        assertTrue(dataA.contentEquals(kv.readValue(key("a"))))
+
+        // a も削除して gc → 残ったノードも消える
+        kv.delete(key("a"))
+        kv.gc()
+        assertTrue(merkle.nodes.isEmpty())
+    }
+
+    @Test
+    fun gcKeepsNodesReferencedByOtherKeys() = runTest {
+        val (kv, merkle) = engine()
+        val data = randomBytes(2048, seed = 80)
+        kv.put(key("a"), data, revision = 1)
+        kv.put(key("b"), data, revision = 1)
+        assertEquals(3, merkle.nodes.size)
+
+        // 同じ Value を参照するキーが 1 つでも残ればノードは全部残る
+        kv.delete(key("a"))
+        kv.gc()
+        assertEquals(3, merkle.nodes.size)
+        assertTrue(data.contentEquals(kv.readValue(key("b"))))
+    }
 }

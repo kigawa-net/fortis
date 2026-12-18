@@ -52,11 +52,21 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 
 ## 現状の実装範囲と残件
 
-- 実装: メモリ上の `MerkleNodeStore` / `KvRecordStore`、Writer / Reader、破損検知、範囲読み出し。Merkle ノードの物理 I/O（`segment` パッケージの `SegmentMerkleNodeStore`）。
+- 実装: メモリ上の `MerkleNodeStore` / `KvRecordStore`、Writer / Reader、破損検知、範囲読み出し。Merkle ノードの物理 I/O（`segment` パッケージの `SegmentMerkleNodeStore`）。Root からの到達可能性 GC（`gc` パッケージの `MerkleGc` と `KvEngine.gc()`）。
 - 残件（全体設計 §10 の未決定事項に対応）:
-  - 分散 GC（Root からの到達可能性、`gc` パッケージ）
+  - Segment の compaction（到達ノードの書き出しによる不要ノード回収）
   - ハッシュアルゴリズムの確定（現在は SHA-256 の暫定採用）
   - Merkle ノードの永続化と Raft 状態機械への統合、複数 Partition への分散
+
+## 到達可能性 GC
+
+`storage-engine` の `gc` パッケージ（`MerkleGc`）は、有効な Root 集合から到達しないノードを削除する。
+
+- マーク: 有効な Root（KV なら全レコードの `root`）から Branch を辿って到達集合を作る。追跡中に欠落したノードは無視する（到達性は壊れない）。
+- スイープ: `SweepableMerkleStore`（全ノードの列挙 + 個別削除）から到達集合を除いたものを削除する。削除したハッシュを返す。
+- 1 つのノードでも有効な Root から参照されていれば残る（重複排除と両立）。共有ノードの保全をテストで担保。
+- `KvEngine.gc()` は格納済みレコードの全 Root を有効な Root として GC を実行する。
+- 現状は `MemoryMerkleNodeStore` が対象。Segment（追記型）の個別削除は compaction（到達ノードの書き出し、`SegmentMerkleNodeStore.allHashes()` が基準）と一体で今後実装する。
 
 ## Segment（物理 I/O）
 

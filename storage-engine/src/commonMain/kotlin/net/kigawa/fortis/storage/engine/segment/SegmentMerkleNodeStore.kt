@@ -56,6 +56,12 @@ class SegmentMerkleNodeStore(
     /** 格納済み（未フラッシュ含む）のエントリ数。重複排除の効果の確認に使う。 */
     fun entryCount(): Int = index.size + pending.size
 
+    /**
+     * ファイルにフラッシュ済みのノードのハッシュ。未フラッシュ分は含まない。
+     * compaction（到達ノードの書き出し）の基準として使う。
+     */
+    suspend fun allHashes(): Set<NodeHash> = index.keys.toSet()
+
     override suspend fun get(hash: NodeHash): StorageNode? {
         check(opened) { "segment is not opened" }
         pending[hash]?.let { entry ->
