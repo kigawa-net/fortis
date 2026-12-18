@@ -68,6 +68,16 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 - `KvEngine.gc()` は格納済みレコードの全 Root を有効な Root として GC を実行する。
 - `MemoryMerkleNodeStore` は個別削除でスイープする。Segment（追記型）は `SegmentMerkleNodeStore.compact(roots)`（到達ノードの書き出し + 原子置換）で回収する。到達集合の計算はどちらも `MerkleReachability.mark` を共有する。
 
+## Raft 統合（`MerkleKvStateMachine`）
+
+`raft` モジュールの `MerkleKvStateMachine` が `VersionedRaftStateMachine` として Merkle KV を複製する。
+
+- `Put` / `Delete` を revision = Raft log index として `KvEngine` に適用する。Value 本体は Content Hash で保持されるため、コマンド列が同じなら各レプリカのノード集合は一致する（ノードのバイト列をログで複製しない）。
+- 読み取りは最新値（`get` / `getRecord`）。`getRecord` は Value を読まない。
+- スナップショットは「レコード + Root から到達するノード」を `MerkleKvSnapshotCodec` でエンコードする。復元は空の状態機械に対して行い、ノードは内容ハッシュを検証してから取り込む（`KvEngine.importRecordsAndNodes`）。
+- 削除は tombstone を持たない（最新値のみ）。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
+- 残件: `RaftRuntime` / サービスからの配線、InstallSnapshot との接続、複数 Range への partition 分散。
+
 ## Segment（物理 I/O）
 
 `SegmentMerkleNodeStore` は Merkle ノードを 1 つの Segment ファイルに追記して格納する（全体設計 §5「複数の小さなノードを Segment にまとめ、効率的に読み書きする」）。

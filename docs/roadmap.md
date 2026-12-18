@@ -17,8 +17,9 @@
 | 5 | #23 | Meta Raft・Membership・配置・Rebalance | Meta Raft・昇格・レプリカ配置更新・ローカル反映・移動計画を実装済み |
 | 6 | #24 | KV Transaction・Cross-Shard 2PC・Recovery | 固定レンジ構成で 2PC・クラッシュ復旧まで実装済み |
 | 7 | #25 | LSM・可観測性・セキュリティ・運用 | 第一歩＋第二歩完了 |
-| 8 | — | Merkle Storage Engine・KV Engine（全体設計 §3/§5） | コア実装済み（メモリストア）。物理 I/O・GC・Raft 統合は残件 |
+| 8 | — | Merkle Storage Engine・KV Engine（全体設計 §3/§5） | コア・物理 I/O（segment）・GC・compaction 完了。Raft 配線は Phase 10 |
 | 9 | — | Graph Engine（全体設計 §4） | コア実装済み（メモリストア）。物理化・分割・クエリ言語は残件 |
+| 10 | — | Raft 統合（Merkle KV 状態機械、全体設計 §8） | 状態機械・スナップショット実装済み。ランタイム配線・partition 分散は残件 |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
 
@@ -83,6 +84,12 @@
 - 全体設計（§4 Graph Engine）に基づく新設。契約は [Graph Engine](graph-engine.md) を参照。
 - 実装済み: KV の Key を頂点とする有向グラフ（`graph-engine` モジュール）。多重 Edge・自己ループ・同一 Key の複数 Graph 所属を許可し、出力 / 入力 / 型の索引を持つメモリ EdgeStore で探索（`neighbors`・`edgesByType`）を提供。属性は `attributeKey` による KV 参照のみで、Graph Engine は KV / Merkle ストアなしで探索できる（Value を読まずにグラフ探索が可能）ことをテストで担保。KV 削除時も Edge を維持。
 - 残件: EdgeStore の物理化（Raft 状態機械への載せ替え）、Graph ID・Key による Partition 分割と再配置、孤立頂点の所属情報管理、グラフクエリ言語、Edge と属性の原子的更新。
+
+### Phase 10 — Raft 統合（Merkle KV 状態機械）: 状態機械まで実装済み
+
+- `raft` の `MerkleKvStateMachine`（`VersionedRaftStateMachine`）が `Put` / `Delete` を revision = Raft log index として `KvEngine` に適用する。Value 本体は Content Hash 保持なので、同じコマンド列なら各レプリカのノード集合が一致することをテストで担保。
+- スナップショットは「レコード + 到達ノード」を `MerkleKvSnapshotCodec` で符号化。空状態への復元を要求し、ノードは内容ハッシュ検証つきで取り込む（[Merkle Storage Engine](merkle-storage.md) の Raft 統合節）。
+- 残件: `RaftRuntime` / サービス（`SingleGroupKvService`）からの配線、InstallSnapshot との接続、複数 Range への partition 分散、削除の tombstone 化（履歴読み取りとの両立）。
 
 ## #20 本文との差分注記
 

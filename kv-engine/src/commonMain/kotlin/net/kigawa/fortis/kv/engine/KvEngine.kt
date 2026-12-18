@@ -2,12 +2,15 @@ package net.kigawa.fortis.kv.engine
 
 import net.kigawa.fortis.storage.engine.gc.MerkleGc
 import net.kigawa.fortis.storage.engine.gc.SweepableMerkleStore
+import net.kigawa.fortis.storage.engine.merkle.BranchNode
+import net.kigawa.fortis.storage.engine.merkle.LeafNode
 import net.kigawa.fortis.storage.engine.merkle.MerkleHasher
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeStore
 import net.kigawa.fortis.storage.engine.merkle.MerkleReader
 import net.kigawa.fortis.storage.engine.merkle.MerkleWriter
 import net.kigawa.fortis.storage.engine.merkle.NodeHash
 import net.kigawa.fortis.storage.engine.merkle.Sha256MerkleHasher
+import net.kigawa.fortis.storage.engine.merkle.StorageNode
 
 /**
  * KV Engine。Key と Value を管理し、Value 本体は Merkle Storage に保持する。
@@ -72,5 +75,58 @@ class KvEngine(
         val sweepable = merkle as? SweepableMerkleStore
             ?: throw IllegalStateException("merkle store does not support sweeping")
         return MerkleGc(sweepable).collect(records.allRoots())
+    }
+
+    /** レコードが 1 件もなければ true（スナップショット復元前の状態確認に使う）。 */
+    suspend fun isEmpty(): Boolean = records.allRecords().isEmpty()
+
+    /**
+     * 全レコードと、各 Root から到達する Merkle ノード（重複排除済み）を返す。
+     * スナップショット・複製に使う。到達経路上のノードが欠落している場合は例外。
+     */
+    suspend fun exportRecordsAndNodes(): Pair<List<KvRecord>, List<Pair<NodeHash, StorageNode>>> {
+        val allRecords = records.allRecords()
+        val nodes = LinkedHashMap<NodeHash, StorageNode>()
+        val queue = ArrayDeque<NodeHash>()
+        for (record in allRecords) {
+            queue.addLast(record.root)
+        }
+        while (queue.isNotEmpty()) {
+            val hash = queue.removeFirst()
+            if (nodes.containsKey(hash)) {
+                continue
+            }
+            val node = merkle.get(hash)
+                ?: throw IllegalStateException("merkle node $hash is missing while exporting snapshot")
+            nodes[hash] = node
+            if (node is BranchNode) {
+                queue.addLast(node.left)
+                queue.addLast(node.right)
+            }
+        }
+        return allRecords to nodes.entries.map { it.key to it.value }
+    }
+
+    /**
+     * [importRecordsAndNodes] で取り込んだノードは内容ハッシュを検証してから格納する。
+     * レコードはノードの後に確定する（Root 参照確定の規律）。
+     */
+    suspend fun importRecordsAndNodes(
+        records: List<KvRecord>,
+        nodes: List<Pair<NodeHash, StorageNode>>,
+    ) {
+        for ((hash, node) in nodes) {
+            val expected = when (node) {
+                is LeafNode -> hasher.hashLeaf(node.data)
+                is BranchNode -> hasher.hashBranch(node.left, node.right, node.size)
+            }
+            if (expected != hash) {
+                throw IllegalArgumentException("merkle node content hash mismatch at $hash")
+            }
+            merkle.put(hash, node)
+        }
+        for (record in records) {
+            this.records.put(record)
+        }
     }
 }

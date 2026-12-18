@@ -1,0 +1,62 @@
+package net.kigawa.fortis.raft
+
+import net.kigawa.fortis.kv.engine.KeyRef
+import net.kigawa.fortis.kv.engine.KvEngine
+import net.kigawa.fortis.kv.engine.KvRecord
+import net.kigawa.fortis.kv.engine.NamespaceId
+
+/**
+ * 重複排除型 Merkle KV を Raft の状態機械として複製する（全体設計 §8）。
+ *
+ * [RaftCommand.Put] / [RaftCommand.Delete] を revision = Raft log index として [KvEngine] に適用する。
+ * Value 本体は Merkle Storage に Content Hash で保持されるため、コマンド列が同じなら
+ * 各レプリカのノード集合はハッシュ単位で一致する（ノードのバイト列をログで複製しない）。
+ *
+ * 提供する読み取りは最新値（[get] / [getRecord]）とスナップショット
+ * （レコード + 到達ノード、[snapshotData] / [restoreSnapshot]）。
+ * MVCC の履歴読み取り・条件付き batch は含まない（[StorageEngineStateMachine] の範囲）。
+ * 削除はレコードごと消すため tombstone（削除の履歴）を持たない。
+ *
+ * versionless の [apply] は revision 0 として適用する。Raft からは [applyAt] 経由で呼ばれる。
+ */
+class MerkleKvStateMachine(
+    internal val kv: KvEngine,
+    private val namespace: NamespaceId = NamespaceId(0),
+) : VersionedRaftStateMachine {
+
+    override suspend fun apply(command: RaftCommand) = applyAt(command, 0)
+
+    override suspend fun applyAt(command: RaftCommand, version: Long) {
+        when (command) {
+            is RaftCommand.Put -> kv.put(keyRef(command.key), command.value, version)
+            is RaftCommand.Delete -> kv.delete(keyRef(command.key))
+            is RaftCommand.ConditionalBatch -> throw IllegalStateException(
+                "ConditionalBatch is not supported by MerkleKvStateMachine",
+            )
+        }
+    }
+
+    /** 最新値。線形化可能読み取り（`RaftRuntime.linearizableRead`）の中で呼ぶこと。 */
+    suspend fun get(key: ByteArray): ByteArray? = kv.readValue(keyRef(key))
+
+    /**
+     * Root 参照のレコード（Value 本体を読まない）。線形化可能読み取りの中で呼ぶこと。
+     * グラフ探索など Value を必要としない処理に使う。
+     */
+    suspend fun getRecord(key: ByteArray): KvRecord? = kv.readRecord(keyRef(key))
+
+    /** レコードと到達ノードをエンコードしたスナップショット。線形化可能読み取りの中で取得すること。 */
+    suspend fun snapshotData(): ByteArray {
+        val (records, nodes) = kv.exportRecordsAndNodes()
+        return MerkleKvSnapshotCodec.encode(records, nodes)
+    }
+
+    /** [snapshotData] の内容を空の状態機械へ復元する。途中失敗時は状態機械を破棄すること。 */
+    suspend fun restoreSnapshot(data: ByteArray) {
+        check(kv.isEmpty()) { "Snapshot restore target must be empty" }
+        val (records, nodes) = MerkleKvSnapshotCodec.decode(data)
+        kv.importRecordsAndNodes(records, nodes)
+    }
+
+    private fun keyRef(key: ByteArray): KeyRef = KeyRef(namespace, key)
+}

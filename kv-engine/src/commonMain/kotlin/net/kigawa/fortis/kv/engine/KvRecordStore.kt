@@ -18,6 +18,9 @@ interface KvRecordStore {
 
     /** 格納済みレコードが参照する全 Root。到達可能性 GC の有効な Root 集合として使う。 */
     suspend fun allRoots(): Set<NodeHash>
+
+    /** 格納済みレコードの全件。スナップショット・複製に使う。 */
+    suspend fun allRecords(): List<KvRecord>
 }
 
 /**
@@ -41,4 +44,6 @@ class MemoryKvRecordStore : KvRecordStore {
     override suspend fun allRoots(): Set<NodeHash> {
         return records.values.mapTo(HashSet()) { it.root }
     }
+
+    override suspend fun allRecords(): List<KvRecord> = records.values.toList()
 }

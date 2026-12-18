@@ -8,6 +8,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import net.kigawa.fortis.storage.engine.merkle.LeafNode
 import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeNotFoundException
 import net.kigawa.fortis.storage.engine.merkle.MerkleReader
@@ -153,5 +154,49 @@ class KvEngineTest {
         kv.gc()
         assertEquals(3, merkle.nodes.size)
         assertTrue(data.contentEquals(kv.readValue(key("b"))))
+    }
+
+    @Test
+    fun exportImportRoundtrip() = runTest {
+        val (kv, _) = engine()
+        val shared = randomBytes(2048, seed = 90)
+        kv.put(key("a"), shared, revision = 1)
+        kv.put(key("b"), shared, revision = 2)
+        kv.put(key("c"), randomBytes(1024, seed = 91), revision = 3)
+        val (records, nodes) = kv.exportRecordsAndNodes()
+        assertEquals(3, records.size)
+        // A/B 共有 3 ノード + C の Leaf 1 ノード
+        assertEquals(4, nodes.size)
+
+        val (restored, restoredMerkle) = engine()
+        restored.importRecordsAndNodes(records, nodes)
+        assertEquals(4, restoredMerkle.nodes.size)
+        assertTrue(shared.contentEquals(restored.readValue(key("a"))))
+        assertTrue(shared.contentEquals(restored.readValue(key("b"))))
+        assertEquals(2L, restored.readRecord(key("b"))!!.revision)
+    }
+
+    @Test
+    fun exportFailsWhenNodeMissing() = runTest {
+        val (kv, merkle) = engine()
+        kv.put(key("a"), randomBytes(1024, seed = 100), revision = 1)
+        merkle.nodes.clear()
+
+        assertFailsWith<IllegalStateException> { kv.exportRecordsAndNodes() }
+    }
+
+    @Test
+    fun importRejectsCorruptNode() = runTest {
+        val (kv, _) = engine()
+        kv.put(key("a"), randomBytes(1024, seed = 110), revision = 1)
+        val (records, nodes) = kv.exportRecordsAndNodes()
+        val corrupted = nodes.map { (hash, node) ->
+            if (node is LeafNode) hash to LeafNode(byteArrayOf(9)) else hash to node
+        }
+
+        val (restored, _) = engine()
+        assertFailsWith<IllegalArgumentException> {
+            restored.importRecordsAndNodes(records, corrupted)
+        }
     }
 }

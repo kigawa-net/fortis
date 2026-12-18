@@ -18,6 +18,7 @@ kotlin {
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
             implementation(project(":io"))
             implementation(project(":storage-engine"))
+            implementation(project(":kv-engine"))
         }
 
         jvmMain.dependencies {
