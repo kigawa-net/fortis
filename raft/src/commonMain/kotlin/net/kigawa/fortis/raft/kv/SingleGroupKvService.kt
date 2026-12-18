@@ -96,6 +96,13 @@ class SingleGroupKvService(
     }
 
     private suspend fun scan(request: KvRequest.Scan): KvResponse {
+        // Scan も Submit と同じく NOT_LEADER を Error+leaderHint で返す。
+        // Unavailable("NOT_LEADER") にはヒントを運ぶ場所がなく、クライアントの
+        // リダイレクト（callWithRedirect）が効かず、初期接続がフォロワーの
+        // クライアントが回復できなかった（2026-12-16〜の recl 障害の原因）。
+        if (runtime.currentNode !is LeaderNode) {
+            return KvResponse.Error(KvErrorCode.NOT_LEADER, "not the group leader", runtime.knownLeaderId())
+        }
         val result = scans.scanAtRevision(
             ScanRequest(
                 prefix = request.prefix,
