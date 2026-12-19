@@ -93,7 +93,15 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
 - クエリ（`getEdge` / `outEdges` / `inEdges` / `neighbors` / `edgesByType`）は Value 本体を読まず、索引だけを参照する。
 - 削除は tombstone（deleted = true + 削除時の revision）として記録する。スナップショット形式（FTKVSNS2）もフラグを含む。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
 - partition 分散: `LocalKvReader`（`RaftGroupManager` 用の状態機械非依存な quorum 読み取り抽象）を導入し、`MerkleMultiRangeIntegrationTest` で複数レンジ構成（独立リーダー選出・レンジごとのリダイレクト・ノード共有ストア上の跨レンジ重複排除）を検証。ノードごとに共有されるノードストアを使うため、異なるレンジの同じ Value は 1 回だけ書かれる。
-- 残件: サービス（`SingleGroupKvService`）からの配線、レンジ split 時の実データ移行。
+- split の実データ移行: `RangeSplitMigrator` が Meta の原子 split（メタデータ切替）の前後にデータを動かす。
+  1. 親レプリカ全ノードのローカル metadata を SPLITTING にしてクライアント書き込みを止める（`beginSplit` は冪等）
+  2. 子の境界を Meta と同じ世代計算（親 epoch + 2）で確定し、`prepareChildren` コールバックで呼び出し側に子グループを作らせる
+  3. `RaftGroupManager.splitSource`（SPLITTING 中でも quorum 確認読み取り可）で親の全レコードをページングし、子へ Put（リダイレクト追従、リーダー知識のないノードはローテーション）
+  4. 呼び出し側が Meta `splitRange` を確定し、`reconcile` で親を retire
+  - tombstone は移行しない（子レンジでは不在と同じ扱い）。revision は子の Raft log index として振り直される
+  - 同じ Value は Content Hash で重複排除されるので、移行の前後でノード数は増えない（`RangeSplitMigratorTest` で検証）
+  - 残件: プロセスをまたぐ fence の Meta 経由配信、移行中のスループット制限
+- 残件: 宣言的クエリ言語。
 
 ## Segment（物理 I/O）
 

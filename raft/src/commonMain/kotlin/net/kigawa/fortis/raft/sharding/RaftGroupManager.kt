@@ -5,7 +5,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.raft.RaftCommand
-import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.runtime.RaftReadLeadershipLostException
 import net.kigawa.fortis.raft.runtime.RaftReadNotLeaderException
@@ -17,7 +16,6 @@ import net.kigawa.fortis.raft.transport.RaftRpcHandler
 import net.kigawa.fortis.raft.transport.RaftTransportException
 import net.kigawa.fortis.raft.transport.codec.GroupRaftRpcMessage
 import net.kigawa.fortis.raft.transport.codec.senderId
-import net.kigawa.fortis.storage.engine.mvcc.MvccScanResult
 
 /** 同一ノードのレンジ別 Raft ランタイムを管理する。 */
 class RaftGroupManager(
@@ -64,8 +62,23 @@ class RaftGroupManager(
         }
     }
 
-    /** 分割開始を反映し、この世代から親レンジへの KV アクセスを停止する。 */
-    suspend fun beginSplit(route: RangeRoute): RangeMetadata = change(route, RangeMetadata::beginSplit)
+    /**
+     * 分割開始を反映し、この世代から親レンジへの KV アクセスを止める（クライアント経路は
+     * SPLITTING で [RangeUnavailableException]、旧経路は [StaleRangeEpochException]）。
+     * SPLITTING 中の再呼び出しは冪等（同じ世代を返す）。移行の再試行に使う。
+     */
+    suspend fun beginSplit(route: RangeRoute): RangeMetadata = metadataLock.withLock {
+        val group = find(route)
+        group.clientLock.withLock {
+            val current = group.metadata
+            if (current.state == RangeState.SPLITTING && current.epoch >= route.epoch) {
+                return@withLock current
+            }
+            current.checkEpoch(route)
+            if (current.state != RangeState.ACTIVE) throw RangeUnavailableException(route.rangeId)
+            current.beginSplit().also { group.metadata = it }
+        }
+    }
 
     /** 再配置の切り替えを反映する。 */
     suspend fun advancePlacementEpoch(route: RangeRoute): RangeMetadata = change(route, RangeMetadata::relocated)
@@ -157,6 +170,25 @@ class RaftGroupManager(
         }
     }
 
+    /**
+     * split のデータ移行元として、SPLITTING 中の親レンジの全レコードを quorum 確認して読む。
+     * [after] より大きいキーから [limit] 件ずつページングする（移行ループ用）。
+     * tombstone は返さない（子レンジでは不在と同じ扱い）。
+     */
+    suspend fun splitSource(
+        route: RangeRoute,
+        after: ByteArray?,
+        limit: Int,
+    ): RangeResponse<List<ScanEntry>> {
+        require(limit > 0) { "scan limit must be positive" }
+        return withRange(route, allowSplitting = true) { group ->
+            val bounds = group.metadata.keyRange
+            responding(group) {
+                group.runtime.linearizableRead { (it as LocalKvReader).scanAfter(bounds, after, limit) }
+            }
+        }
+    }
+
     suspend fun put(route: RangeRoute, key: ByteArray, value: ByteArray): RangeResponse<RaftLogEntry> =
         RaftCommand.Put(key, value).let { command -> propose(route, command, command.key) }
 
@@ -176,7 +208,7 @@ class RaftGroupManager(
         return withRange(slice.route) { group ->
             group.metadata.requireBounds(slice.bounds)
             responding(group) {
-                group.runtime.linearizableRead { (it as StorageEngineStateMachine).scanRange(slice.bounds, limit) }
+                group.runtime.linearizableRead { (it as LocalKvReader).scanAfter(slice.bounds, null, limit) }
             }
         }
     }
@@ -212,11 +244,21 @@ class RaftGroupManager(
         return RedirectResponse(route, leaderId, peerResolver.resolve(leaderId))
     }
 
-    private suspend fun <T> withRange(route: RangeRoute, operation: suspend (Group) -> T): T {
+    private suspend fun <T> withRange(route: RangeRoute, operation: suspend (Group) -> T): T =
+        withRange(route, allowSplitting = false, operation)
+
+    private suspend fun <T> withRange(
+        route: RangeRoute,
+        allowSplitting: Boolean,
+        operation: suspend (Group) -> T,
+    ): T {
         val group = find(route)
         return group.clientLock.withLock {
             group.metadata.checkEpoch(route)
-            if (group.metadata.state != RangeState.ACTIVE) throw RangeUnavailableException(route.rangeId)
+            val state = group.metadata.state
+            if (state == RangeState.DELETED || (state == RangeState.SPLITTING && !allowSplitting)) {
+                throw RangeUnavailableException(route.rangeId)
+            }
             operation(group)
         }
     }
@@ -255,25 +297,4 @@ class RaftGroupManager(
         var retired = false // Protected by rpcLock.
         val handler = RaftRpcHandler(runtime)
     }
-}
-
-private suspend fun StorageEngineStateMachine.scanRange(bounds: KeyRange, limit: Int): List<ScanEntry> {
-    val revision = latestRevision()
-    val end = bounds.endExclusive
-    val entries = mutableListOf<ScanEntry>()
-    var after: ByteArray? = null
-    do {
-        val page = scanPrefixAt(byteArrayOf(), revision, after, 256)
-        check(page is MvccScanResult.Page) { "Applied scan revision $revision was compacted" }
-        for (entry in page.entries) {
-            val key = entry.key
-            if (end != null && KeyOrder.compare(key, end) >= 0) return entries
-            if (bounds.contains(key)) {
-                entries += ScanEntry(key, entry.value, entry.version)
-                if (entries.size == limit) return entries
-            }
-        }
-        after = page.entries.lastOrNull()?.key
-    } while (page.hasMore)
-    return entries
 }

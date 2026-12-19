@@ -5,6 +5,9 @@ import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
 import net.kigawa.fortis.raft.batch.MvccSnapshotMetadata
 import net.kigawa.fortis.raft.batch.RequestReceiptLedger
 import net.kigawa.fortis.raft.batch.StorageSnapshot
+import net.kigawa.fortis.raft.scan.ScanEntry
+import net.kigawa.fortis.raft.sharding.KeyOrder
+import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.LocalKvReader
 import net.kigawa.fortis.storage.engine.FortisStorageEngine
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
@@ -46,6 +49,32 @@ class StorageEngineStateMachine(
 
     /** Local read; call through RaftRuntime.linearizableRead for a quorum-confirmed read. */
     override suspend fun get(key: ByteArray): ByteArray? = storage.get(key)
+
+    /**
+     * [bounds] 内で [after] より大きいキーを、キー順に最大 [limit] 件返す。
+     * 線形化可能読み取りの中で呼ぶこと。
+     */
+    override suspend fun scanAfter(bounds: KeyRange, after: ByteArray?, limit: Int): List<ScanEntry> {
+        val revision = latestRevision()
+        val end = bounds.endExclusive
+        val entries = mutableListOf<ScanEntry>()
+        var cursor: ByteArray? = null
+        do {
+            val page = scanPrefixAt(byteArrayOf(), revision, cursor, 256)
+            check(page is MvccScanResult.Page) { "Applied scan revision $revision was compacted" }
+            for (entry in page.entries) {
+                val key = entry.key
+                if (end != null && KeyOrder.compare(key, end) >= 0) return entries
+                if (after != null && KeyOrder.compare(key, after) <= 0) continue
+                if (bounds.contains(key)) {
+                    entries += ScanEntry(key, entry.value, entry.version)
+                    if (entries.size == limit) return entries
+                }
+            }
+            cursor = page.entries.lastOrNull()?.key
+        } while (page.hasMore)
+        return entries
+    }
 
     /**
      * 値とそのキーの最終書き込み revision（Raft log index）を返す。未書き込みまたは削除済みは null。

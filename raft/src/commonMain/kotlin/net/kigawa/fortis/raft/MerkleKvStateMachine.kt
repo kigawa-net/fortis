@@ -4,6 +4,9 @@ import net.kigawa.fortis.kv.engine.KeyRef
 import net.kigawa.fortis.kv.engine.KvEngine
 import net.kigawa.fortis.kv.engine.KvRecord
 import net.kigawa.fortis.kv.engine.NamespaceId
+import net.kigawa.fortis.raft.scan.ScanEntry
+import net.kigawa.fortis.raft.sharding.KeyOrder
+import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.LocalKvReader
 
 /**
@@ -39,6 +42,27 @@ class MerkleKvStateMachine(
 
     /** 最新値。線形化可能読み取り（`RaftRuntime.linearizableRead`）の中で呼ぶこと。 */
     override suspend fun get(key: ByteArray): ByteArray? = kv.readValue(keyRef(key))
+
+    /**
+     * [bounds] 内で [after] より大きいキーを、キー順に最大 [limit] 件返す。
+     * tombstone は返さない。線形化可能読み取りの中で呼ぶこと。
+     *
+     * 全レコードをキー順に整列してから絞り込む（レコード台帳はキー順の索引を持たない）。
+     */
+    override suspend fun scanAfter(bounds: KeyRange, after: ByteArray?, limit: Int): List<ScanEntry> =
+        kv.allRecords()
+            .filter { !it.deleted && bounds.contains(it.key.key) }
+            .filter { after == null || KeyOrder.compare(it.key.key, after) > 0 }
+            .sortedWith(KeyRecordOrder)
+            .take(limit)
+            .mapNotNull { record ->
+                val value = kv.readValue(record.key) ?: return@mapNotNull null
+                ScanEntry(record.key.key, value, record.revision)
+            }
+
+    private object KeyRecordOrder : Comparator<KvRecord> {
+        override fun compare(a: KvRecord, b: KvRecord): Int = KeyOrder.compare(a.key.key, b.key.key)
+    }
 
     /**
      * 最新値とその revision（公開 API の GetWithRevision 用）。
