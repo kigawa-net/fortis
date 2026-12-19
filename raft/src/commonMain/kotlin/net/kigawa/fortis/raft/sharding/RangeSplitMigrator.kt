@@ -24,9 +24,18 @@ class SplitMigrationException(message: String) : IllegalStateException(message)
  * - revision は子レンジの Raft log index として振り直される（レンジごとにログは独立）
  * - 同じ Value は Content Hash で重複排除されるので、移行前後でノード数は増えない
  *
+ * プロセスをまたぐ fence は Meta の `beginSplit`（`MetaCommand.BeginSplit`）で配信する:
+ *
+ * ```
+ * meta.beginSplit(parent, epoch)            // 全レプリカへ SPLITTING 配信
+ * for (node in replicas) reconcile(...)     // snapshot を渡してローカル fence
+ * migrator.migrate(...)                     // データ移行（ローカル fence ループは冪等の保険）
+ * meta.splitRange(parent, epoch + 1, ...)   // 原子切替（expectedEpoch = SPLITTING の世代）
+ * for (node in replicas) reconcile(...)     // 親 retire + 子のルーティング確定
+ * ```
+ *
  * [managers] には親レプリカ全ノードのマネージャを渡すこと（単一プロセス内構成）。
- * プロセスをまたぐ環境で Meta 経由の fence 配信がない場合、他のノードの親グループが
- * SPLITTING を知らないままリーダー交代すると書き込みが通ってしまう。配信は残件。
+ * Meta fence + reconcile が済んでいればローカル fence ループは冪等で何もしない。
  */
 class RangeSplitMigrator(
     private val managers: Map<String, RaftGroupManager>,

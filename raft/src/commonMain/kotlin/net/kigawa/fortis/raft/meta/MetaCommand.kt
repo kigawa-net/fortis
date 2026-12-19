@@ -21,6 +21,9 @@ internal sealed interface MetaCommand {
         val left: RangeId,
         val right: RangeId,
     ) : MetaCommand
+
+    /** 親レンジを SPLITTING にして、全レプリカへの fence を配信する（split の 2 段階目の第 1 段）。 */
+    data class BeginSplit(val parent: RangeId, val expectedEpoch: Long) : MetaCommand
 }
 
 // The Meta group owns these keys. Put lets it reuse the log and RPC formats unchanged.
@@ -36,6 +39,7 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
         is MetaCommand.PutRange -> if (range.replicas.isEmpty()) "put-range" else "put-range-with-replicas"
         is MetaCommand.SetReplicas -> "set-replicas"
         is MetaCommand.Split -> "split"
+        is MetaCommand.BeginSplit -> "begin-split"
     }).encodeToByteArray(),
     MetaWriter().apply {
         when (val command = this@toRaftCommand) {
@@ -59,6 +63,10 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
                 string(command.left.value)
                 string(command.right.value)
             }
+            is MetaCommand.BeginSplit -> {
+                string(command.parent.value)
+                long(command.expectedEpoch)
+            }
         }
     }.encode(),
 )
@@ -81,6 +89,7 @@ internal fun RaftCommand.toMetaCommand(): MetaCommand {
                 "fortis/meta/1/split" -> MetaCommand.Split(
                     RangeId(string()), long(), checkNotNull(bytes()), RangeId(string()), RangeId(string()),
                 )
+                "fortis/meta/1/begin-split" -> MetaCommand.BeginSplit(RangeId(string()), long())
                 else -> error("Unknown Meta Raft command")
             }
         }

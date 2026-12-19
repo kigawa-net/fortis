@@ -171,6 +171,7 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
             is MetaCommand.PutRange -> putRange(command.range)
             is MetaCommand.SetReplicas -> setReplicas(command)
             is MetaCommand.Split -> split(command)
+            is MetaCommand.BeginSplit -> beginSplit(command)
         }
     }
 
@@ -199,6 +200,18 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
         ) return state
         require(command.expectedEpoch == range.epoch) { "Stale range epoch: ${range.epoch}" }
         return putRange(range.relocated(command.replicas))
+    }
+
+    /**
+     * 親レンジを SPLITTING に進める（世代 +1）。全レプリカがこの状態を snapshot 経由で
+     * 受け取ってローカル fence に使う。冪等: 既に次の世代で SPLITTING なら何もしない。
+     */
+    private fun beginSplit(command: MetaCommand.BeginSplit): MetaRaftSnapshot {
+        val parent = requireNotNull(state.ranges[command.parent]) { "Unknown parent range: ${command.parent.value}" }
+        if (parent.state == RangeState.SPLITTING && parent.epoch == command.expectedEpoch + 1) return state
+        require(parent.state == RangeState.ACTIVE) { "Range is not splittable: ${command.parent.value}" }
+        require(parent.epoch == command.expectedEpoch) { "Stale parent epoch: ${parent.epoch}" }
+        return putRange(parent.beginSplit())
     }
 
     private fun split(command: MetaCommand.Split): MetaRaftSnapshot {

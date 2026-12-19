@@ -60,6 +60,17 @@ class MetaRaft private constructor(
         timeout: Duration = 5.seconds,
     ) = submit(MetaCommand.SetReplicas(rangeId, expectedEpoch, replicas), timeout)
 
+    /**
+     * 親レンジを SPLITTING にして全レプリカへの fence を配信する。
+     * 受け取った各ノードは snapshot を `reconcile` に渡してローカルの親グループを SPLITTING にする。
+     * この後の [splitRange] は `expectedEpoch` にこの世代（親 epoch + 1）を渡す。
+     */
+    suspend fun beginSplit(
+        rangeId: RangeId,
+        expectedEpoch: Long,
+        timeout: Duration = 5.seconds,
+    ) = submit(MetaCommand.BeginSplit(rangeId, expectedEpoch), timeout)
+
     /** メタデータ上で親を廃止し、子の境界を確定する。データとグループの準備は呼び出し側が行う。 */
     suspend fun splitRange(
         parent: RangeId,

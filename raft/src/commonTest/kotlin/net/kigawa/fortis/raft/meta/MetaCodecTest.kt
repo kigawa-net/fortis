@@ -71,4 +71,19 @@ class MetaCodecTest {
         assertContentEquals(key, reencoded.key)
         assertContentEquals(left, reencoded.value)
     }
+
+    @Test
+    fun beginSplitLogRoundTrips() {
+        val command = MetaCommand.BeginSplit(RangeId("parent"), 7)
+        val raft = assertIs<RaftCommand.Put>(command.toRaftCommand())
+        assertContentEquals("fortis/meta/1/begin-split".encodeToByteArray(), raft.key)
+
+        val decoded = assertIs<MetaCommand.BeginSplit>(raft.toMetaCommand())
+        assertEquals(RangeId("parent"), decoded.parent)
+        assertEquals(7L, decoded.expectedEpoch)
+
+        val reencoded = assertIs<RaftCommand.Put>(decoded.toRaftCommand())
+        assertContentEquals(raft.key, reencoded.key)
+        assertContentEquals(raft.value, reencoded.value)
+    }
 }

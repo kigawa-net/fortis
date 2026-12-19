@@ -100,7 +100,11 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
   4. 呼び出し側が Meta `splitRange` を確定し、`reconcile` で親を retire
   - tombstone は移行しない（子レンジでは不在と同じ扱い）。revision は子の Raft log index として振り直される
   - 同じ Value は Content Hash で重複排除されるので、移行の前後でノード数は増えない（`RangeSplitMigratorTest` で検証）
-  - 残件: プロセスをまたぐ fence の Meta 経由配信、移行中のスループット制限
+  - プロセスをまたぐ fence は `MetaRaft.beginSplit`（`MetaCommand.BeginSplit`、冪等）で配信する:
+    beginSplit → 全ノードが snapshot を `reconcile` してローカル fence → migrate →
+    `splitRange`（expectedEpoch = SPLITTING の世代）→ reconcile（親 retire + 子確定）。
+    `RangeSplitMigratorTest.metaBeginSplitFencesEveryReplicaBeforeMigration` がこの手順を検証
+  - 残件: 移行中のスループット制限
 - 残件: 宣言的クエリ言語。
 
 ## Segment（物理 I/O）

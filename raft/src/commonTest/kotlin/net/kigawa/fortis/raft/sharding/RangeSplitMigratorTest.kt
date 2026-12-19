@@ -181,6 +181,92 @@ class RangeSplitMigratorTest {
         assertTrue(result.moved > 0)
     }
 
+    @Test
+    fun metaBeginSplitFencesEveryReplicaBeforeMigration() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val first = RaftGroupManager("n1", resolver)
+        val second = RaftGroupManager("n2", resolver)
+        channel.registerGroupManager(first)
+        channel.registerGroupManager(second)
+        val parentOnFirst = runtime(first, parent, channel, peers = setOf("n2"))
+        runtime(second, parent, channel, peers = setOf("n1"))
+        parentOnFirst.onElectionTimeout()
+
+        val meta = MetaRaft.open(
+            "n1", "n1", RpcRaftTransport(channel),
+            coroutineContext = backgroundScope.coroutineContext,
+        )
+        meta.bootstrap()
+        meta.putRange(parent)
+        val initial = meta.snapshot()
+        val parentMeta = initial.ranges.getValue(parent.rangeId)
+        val parentRoute = initial.toRouter().routeWithEpoch(key(1))
+
+        val shared = bytes(2048, seed = 11)
+        for (entry in listOf(key(1), key(2), key(128), key(200))) {
+            assertIs<RangeResponse.Success<*>>(first.put(parentRoute, entry, shared))
+        }
+
+        // Meta 経由で fence を配信し、全ノードが snapshot → reconcile でローカル fence する
+        // （migrator を動かす前。プロセスをまたいでもこの経路だけが効く）
+        meta.beginSplit(parentMeta.rangeId, parentMeta.epoch)
+        val fenced = meta.snapshot()
+        val splittingMeta = fenced.ranges.getValue(parentMeta.rangeId)
+        assertEquals(RangeState.SPLITTING, splittingMeta.state)
+        assertEquals(parentMeta.epoch + 1, splittingMeta.epoch)
+        val splittingRoute = fenced.toRouter().routeWithEpoch(key(1))
+        for (manager in listOf(first, second)) {
+            manager.reconcile(fenced.ranges.values) { error("no new ranges yet") }
+        }
+        // リーダーでもフォロワーでも、Meta 由来の fence だけで全 KV アクセスが拒否される
+        assertFailsWith<StaleRangeEpochException> { first.put(parentRoute, key(9), key(9)) }
+        assertFailsWith<RangeUnavailableException> { first.put(splittingRoute, key(9), key(9)) }
+        assertFailsWith<RangeUnavailableException> { second.put(splittingRoute, key(9), key(9)) }
+        assertFailsWith<RangeUnavailableException> { second.get(splittingRoute, key(1)) }
+
+        // 移行（ローカル fence ループは Meta fence に対して冪等）
+        val managers = mapOf("n1" to first, "n2" to second)
+        val result = RangeSplitMigrator(managers).migrate(
+            leaderNodeId = "n1",
+            parent = parentRoute,
+            splitKey = splitKey,
+            left = leftId,
+            right = rightId,
+        ) { leftMeta, rightMeta ->
+            val leftRuntimes = mutableMapOf<String, RaftRuntime>()
+            val rightRuntimes = mutableMapOf<String, RaftRuntime>()
+            for ((nodeId, manager) in managers) {
+                val peers = managers.keys - nodeId
+                leftRuntimes[nodeId] = runtime(manager, leftMeta, channel, peers)
+                rightRuntimes[nodeId] = runtime(manager, rightMeta, channel, peers)
+            }
+            leftRuntimes.getValue("n1").onElectionTimeout()
+            rightRuntimes.getValue("n2").onElectionTimeout()
+        }
+        assertEquals(4, result.moved)
+        assertEquals(splittingMeta.epoch, result.parent.epoch)
+
+        // Meta で原子 split（expectedEpoch = SPLITTING の世代）
+        meta.splitRange(parentMeta.rangeId, result.parent.epoch, splitKey, leftId, rightId)
+        val split = meta.snapshot()
+        assertEquals(RangeState.DELETED, split.ranges.getValue(parentMeta.rangeId).state)
+        for (manager in managers.values) {
+            manager.reconcile(split.ranges.values) { error("children were prepared by migrate") }
+        }
+
+        // ルーティングが子へ切り替わり、値が読める
+        val router = split.toRouter()
+        assertContentEquals(shared, assertIs<RangeResponse.Success<ByteArray?>>(
+            first.get(router.routeWithEpoch(key(1)), key(1))).value)
+        assertContentEquals(shared, assertIs<RangeResponse.Success<ByteArray?>>(
+            second.get(router.routeWithEpoch(key(200)), key(200))).value)
+        // 親は retire 済みでどの経路からも使えない
+        val deletedEpoch = split.ranges.getValue(parentMeta.rangeId).epoch
+        assertFailsWith<RangeUnavailableException> {
+            first.get(parentRoute.copy(epoch = deletedEpoch), key(1))
+        }
+    }
+
     private suspend fun TestScope.runtime(
         manager: RaftGroupManager,
         metadata: RangeMetadata,
