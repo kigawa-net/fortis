@@ -16,7 +16,7 @@ dependencies {
     implementation(project(":io"))
     implementation(project(":storage-engine"))
     implementation(project(":kv-engine"))
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
