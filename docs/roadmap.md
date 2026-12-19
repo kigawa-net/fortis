@@ -20,6 +20,7 @@
 | 8 | — | Merkle Storage Engine・KV Engine（全体設計 §3/§5） | コア・物理 I/O（segment）・GC・compaction 完了。Raft 配線は Phase 10 |
 | 9 | — | Graph Engine（全体設計 §4） | コア実装済み（メモリストア）。物理化・分割・クエリ言語は残件 |
 | 10 | — | Raft 統合（Merkle KV 状態機械、全体設計 §8） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
+| 11 | — | Graph Engine の Raft 統合（全体設計 §4） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
 
@@ -91,6 +92,13 @@
 - スナップショットは「レコード + 到達ノード」を `MerkleKvSnapshotCodec` で符号化。空状態への復元を要求し、ノードは内容ハッシュ検証つきで取り込む（[Merkle Storage Engine](merkle-storage.md) の Raft 統合節）。
 - 3 ノード統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワー追従、再起動復旧を検証。さらに `MerkleKvSegmentPersistenceTest` で、ノードの Segment 永続化（再起動時の再書き込みなし・InstallSnapshot での置き換えと flush）を検証。
 - 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化（履歴読み取りとの両立）。
+
+### Phase 11 — Graph Engine の Raft 統合: ランタイム配線まで実装済み
+
+- Edge を KV レコード（専用名前空間、key = graphId + edgeId の 16 バイト、value = Edge の内容）として格納する `GraphEdgeRecordCodec` と `MerkleGraphStateMachine`（`raft`）を新設。`RaftCommand.Put` / `Delete` がそのまま使えるため、KV と同じ配線・スナップショット・Segment 永続化を共有する。
+- 同一内容の Edge は Graph が違ってもペイロードが同一で Root を共有する（重複排除）。出力 / 入力 / 型の索引はメモリ上に保持し、復元時はレコードから再構築する。
+- 3 ノード統合テスト（`MerkleGraphReplicaIntegrationTest`）で、複製の収束、リーダー交代、スナップショットによる遅延フォロワー追従、追記の再開を検証。
+- 残件: サービスからの配線、Graph ID・Key による partition 分割と再配置、グラフクエリ言語。
 
 ## #20 本文との差分注記
 

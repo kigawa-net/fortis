@@ -68,16 +68,29 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 - `KvEngine.gc()` は格納済みレコードの全 Root を有効な Root として GC を実行する。
 - `MemoryMerkleNodeStore` は個別削除でスイープする。Segment（追記型）は `SegmentMerkleNodeStore.compact(roots)`（到達ノードの書き出し + 原子置換）で回収する。到達集合の計算はどちらも `MerkleReachability.mark` を共有する。
 
-## Raft 統合（`MerkleKvStateMachine`）
+## Raft 統合（`MerkleKvStateMachine` / `MerkleGraphStateMachine`）
 
-`raft` モジュールの `MerkleKvStateMachine` が `VersionedRaftStateMachine` として Merkle KV を複製する。
+`raft` モジュールの状態機械が Merkle KV / Graph を複製する。
+
+### MerkleKvStateMachine
+
+`VersionedRaftStateMachine` として Merkle KV を複製する。
 
 - `Put` / `Delete` を revision = Raft log index として `KvEngine` に適用する。Value 本体は Content Hash で保持されるため、コマンド列が同じなら各レプリカのノード集合は一致する（ノードのバイト列をログで複製しない）。
 - 読み取りは最新値（`get` / `getRecord`）。`getRecord` は Value を読まない。
 - スナップショットは「レコード + Root から到達するノード」を `MerkleKvSnapshotCodec` でエンコードする。復元は空の状態機械に対して行い、ノードは内容ハッシュを検証してから取り込む（`KvEngine.importRecordsAndNodes`）。
-- 削除は tombstone を持たない（最新値のみ）。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
 - ランタイム配線: 3 ノードの統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代後の追記、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワーの追従、再起動復旧を検証。`installSnapshot` は状態を置き換える（`KvEngine.clear` + 取り込み + ノードの flush）。
 - Segment 永続化: ノードストアに `SegmentMerkleNodeStore` を使うと、再起動時のログ再生でノードが再書き込みされず（重複排除）、InstallSnapshot では `MerkleNodeStore.clear` で置き換わって flush される（`MerkleKvSegmentPersistenceTest`）。`FlushableMerkleStore` で適用後の書き出しを行う。
+
+### MerkleGraphStateMachine
+
+Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecordCodec`）。
+
+- レコード: key = `graphId:i64(BE) | edgeId:i64(BE)` の 16 バイト（専用名前空間）、value = Edge の内容（source / target / type / attributeKey）。`RaftCommand.Put` / `RaftCommand.Delete` がそのままログに現れるため、KV と同じ配線・スナップショット・Segment 永続化を共有する。
+- 同一内容の Edge はペイロードが同一なので、Graph が違っても Root を共有する（重複排除）。
+- 出力 / 入力 / 型の索引はメモリ上に保持し、コマンド適用のたびに更新する。復元時（`restoreSnapshot` / `installSnapshot`）はレコードから索引を再構築する。
+- クエリ（`getEdge` / `outEdges` / `inEdges` / `neighbors` / `edgesByType`）は Value 本体を読まず、索引だけを参照する。
+- 削除は tombstone を持たない（最新値のみ）。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
 - 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化。
 
 ## Segment（物理 I/O）

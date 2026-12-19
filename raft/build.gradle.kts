@@ -19,6 +19,7 @@ kotlin {
             implementation(project(":io"))
             implementation(project(":storage-engine"))
             implementation(project(":kv-engine"))
+            implementation(project(":graph-engine"))
         }
 
         jvmMain.dependencies {

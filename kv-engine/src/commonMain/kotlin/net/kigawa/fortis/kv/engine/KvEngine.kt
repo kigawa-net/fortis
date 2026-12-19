@@ -81,6 +81,9 @@ class KvEngine(
     /** レコードが 1 件もなければ true（スナップショット復元前の状態確認に使う）。 */
     suspend fun isEmpty(): Boolean = records.allRecords().isEmpty()
 
+    /** 格納済みレコードの全件（スナップショットからの索引再構築などに使う）。 */
+    suspend fun allRecords(): List<KvRecord> = records.allRecords()
+
     /**
      * 全レコードと Merkle ノードを消す。InstallSnapshot による状態置き換えに使う。
      * 呼び出し側は適用と直列化すること。
