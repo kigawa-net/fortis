@@ -16,6 +16,7 @@ Fortis は、Raft・MVCC・Range Sharding・Transaction を備えた強整合な
 | `storage-engine` | ストレージエンジン。Memory / WAL / Disk 実装と MVCC（`mvcc`）、重複排除型 Merkle Storage Engine（`merkle`）、その物理 I/O（`segment`）と到達可能性 GC（`gc`）を持つ。`io` に依存 | jvm, linuxX64, macosArm64 |
 | `kv-engine` | KV Engine。Key → Root 参照のレコードを管理し、Value 本体を Merkle Storage に保持する（重複排除）。`storage-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `graph-engine` | Graph Engine。KV の Key を頂点とする有向グラフ（Edge・多重 Edge・自己ループ）を KV と独立に管理する。`kv-engine` に依存 | jvm, linuxX64, macosArm64 |
+| `query-engine` | グラフ探索クエリ（幅優先探索・最短経路）。`GraphReader` 経由で Graph Engine / Raft 複製の状態機械を直接読む。`graph-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `raft` | Raft 実装（選挙・ログ複製・スナップショット・永続化）と、sharding / meta / txn / scan / batch 等の上位機能。JVM では Netty QUIC をトランスポートに使う。`io` と `storage-engine` に依存 | jvm, linuxX64, macosArm64 |
 | `server` | 単一ノードの KV サーバ（Raft ＋ 公開 KV API ＋ health probe）とそのエントリポイント。`raft` に依存 | jvm |
 | `backup` | フルスキャンのダンプ（`backup`）と空サーバへの書き戻し（`restore`）を行う CLI。`raft` と `server`（テストのみ）に依存 | jvm |

@@ -20,6 +20,7 @@ kotlin {
             implementation(project(":storage-engine"))
             implementation(project(":kv-engine"))
             implementation(project(":graph-engine"))
+            implementation(project(":query-engine"))
         }
 
         jvmMain.dependencies {

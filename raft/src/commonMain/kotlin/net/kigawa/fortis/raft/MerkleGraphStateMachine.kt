@@ -23,7 +23,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
 class MerkleGraphStateMachine(
     internal val kv: KvEngine,
     private val namespace: NamespaceId = NamespaceId(DEFAULT_GRAPH_NAMESPACE),
-) : VersionedRaftStateMachine {
+) : VersionedRaftStateMachine, net.kigawa.fortis.graph.engine.GraphReader {
 
     private data class RecordKey(
         val graphId: Long,
@@ -58,17 +58,15 @@ class MerkleGraphStateMachine(
     }
 
     /** Edge を取得する（Value 本体を読まない）。線形化可能読み取りの中で呼ぶこと。 */
-    suspend fun getEdge(graphId: GraphId, edgeId: EdgeId): Edge? {
-        return byId[RecordKey(graphId.value, edgeId.value)]
-    }
+    override suspend fun getEdge(graphId: GraphId, edgeId: EdgeId): Edge? = byId[RecordKey(graphId.value, edgeId.value)]
 
     /** [vertex] から出ていく Edge。線形化可能読み取りの中で呼ぶこと。 */
-    suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
+    override suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
         return bySource[VertexKey(graphId.value, vertex)].orEmpty().mapNotNull { byId[it] }
     }
 
     /** [vertex] に入ってくる Edge。線形化可能読み取りの中で呼ぶこと。 */
-    suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
+    override suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
         return byTarget[VertexKey(graphId.value, vertex)].orEmpty().mapNotNull { byId[it] }
     }
 

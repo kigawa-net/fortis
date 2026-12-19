@@ -12,23 +12,23 @@ import net.kigawa.fortis.kv.engine.KeyRef
  */
 class GraphEngine(
     private val edges: EdgeStore,
-) {
+) : GraphReader {
     /** Edge を登録する（同じ ID への再 put は置き換え）。多重 Edge・自己ループを許可する。 */
     suspend fun putEdge(edge: Edge) {
         edges.put(edge)
     }
 
     /** Graph 内の Edge を取得する。存在しなければ null。 */
-    suspend fun getEdge(graphId: GraphId, id: EdgeId): Edge? = edges.get(graphId, id)
+    override suspend fun getEdge(graphId: GraphId, id: EdgeId): Edge? = edges.get(graphId, id)
 
     /** Graph 内の Edge を削除する。存在しなければ false。KV の Key は削除しない。 */
     suspend fun removeEdge(graphId: GraphId, id: EdgeId): Boolean = edges.delete(graphId, id)
 
     /** [vertex] から出ていく Edge。 */
-    suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> = edges.outEdges(graphId, vertex)
+    override suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> = edges.outEdges(graphId, vertex)
 
     /** [vertex] に入ってくる Edge。 */
-    suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> = edges.inEdges(graphId, vertex)
+    override suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> = edges.inEdges(graphId, vertex)
 
     /**
      * [vertex] に隣接する頂点（出力先と入力元の集合）。

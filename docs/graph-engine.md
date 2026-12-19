@@ -54,5 +54,5 @@ Edge(
   - EdgeStore の物理化（Raft 状態機械への載せ替え、Graph ID・Key による Partition 分割）
   - Graph の分割・再配置アルゴリズム
   - 孤立頂点（Edge を持たない Key）の所属情報の管理方式
-  - グラフクエリ言語（BFS / 型付きトラバーサルの上位 API）
+  - グラフクエリ言語（宣言的構文。BFS / 最短経路のプリミティブは `query-engine` の `GraphQuery` として実装済み。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）
   - 属性データのトランザクション（Edge と属性の原子的更新）
