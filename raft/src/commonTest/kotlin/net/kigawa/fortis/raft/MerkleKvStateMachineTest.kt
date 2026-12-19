@@ -5,6 +5,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import net.kigawa.fortis.kv.engine.KvEngine
 import net.kigawa.fortis.kv.engine.MemoryKvRecordStore
@@ -36,7 +37,10 @@ class MerkleKvStateMachineTest {
 
         sm.applyAt(delete("a"), 8)
         assertNull(sm.get(key("a")))
-        assertNull(sm.getRecord(key("a")))
+        // 削除は tombstone として記録される（削除時の revision が確認できる）
+        val tombstone = sm.getRecord(key("a"))!!
+        assertTrue(tombstone.deleted)
+        assertEquals(8L, tombstone.revision)
     }
 
     @Test

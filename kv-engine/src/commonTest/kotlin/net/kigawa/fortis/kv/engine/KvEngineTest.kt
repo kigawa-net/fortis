@@ -77,18 +77,23 @@ class KvEngineTest {
     }
 
     @Test
-    fun deleteRemovesRecordButKeepsMerkleNodes() = runTest {
+    fun deleteRecordsTombstoneAndKeepsMerkleNodes() = runTest {
         val (kv, merkle) = engine()
         val data = randomBytes(1024, seed = 40)
         val record = kv.put(key("a"), data, revision = 1)
 
-        assertEquals(true, kv.delete(key("a")))
-        assertNull(kv.readRecord(key("a")))
+        assertEquals(true, kv.delete(key("a"), revision = 2))
+        // tombstone が残り、削除の事実と revision を確認できる
+        val tombstone = kv.readRecord(key("a"))!!
+        assertTrue(tombstone.deleted)
+        assertEquals(2L, tombstone.revision)
         assertNull(kv.readValue(key("a")))
 
         // ノードは残り、Root 経由でまだ読める（GC は到達可能性で別途行う）
         assertTrue(data.contentEquals(MerkleReader(merkle).read(record.root)))
-        assertEquals(false, kv.delete(key("a")))
+        // 生存レコードが無いので 2 回目は false。tombstone の revision は更新される
+        assertEquals(false, kv.delete(key("a"), revision = 3))
+        assertEquals(3L, kv.readRecord(key("a"))!!.revision)
     }
 
     @Test
@@ -133,13 +138,14 @@ class KvEngineTest {
         assertEquals(5, merkle.nodes.size)
 
         // b を削除して gc → b 専用ノードが消え、共有 L0 と a のノードは残る
-        kv.delete(key("b"))
+        // （tombstone はデータを参照しないため、削除値のノードは回収される）
+        kv.delete(key("b"), revision = 3)
         kv.gc()
         assertEquals(3, merkle.nodes.size)
         assertTrue(dataA.contentEquals(kv.readValue(key("a"))))
 
         // a も削除して gc → 残ったノードも消える
-        kv.delete(key("a"))
+        kv.delete(key("a"), revision = 4)
         kv.gc()
         assertTrue(merkle.nodes.isEmpty())
     }
@@ -153,10 +159,55 @@ class KvEngineTest {
         assertEquals(3, merkle.nodes.size)
 
         // 同じ Value を参照するキーが 1 つでも残ればノードは全部残る
-        kv.delete(key("a"))
+        kv.delete(key("a"), revision = 2)
         kv.gc()
         assertEquals(3, merkle.nodes.size)
         assertTrue(data.contentEquals(kv.readValue(key("b"))))
+    }
+
+    @Test
+    fun deleteOnAbsentKeyStillRecordsTombstone() = runTest {
+        val (kv, merkle) = engine()
+
+        assertEquals(false, kv.delete(key("ghost"), revision = 5))
+        val tombstone = kv.readRecord(key("ghost"))!!
+        assertTrue(tombstone.deleted)
+        assertEquals(5L, tombstone.revision)
+        assertNull(kv.readValue(key("ghost")))
+        // マーカー root（空 Leaf）以外のノードは増えない
+        assertTrue(merkle.nodes.isEmpty() || merkle.nodes.size <= 1)
+    }
+
+    @Test
+    fun putAfterDeleteRevivesKey() = runTest {
+        val (kv, _) = engine()
+        kv.put(key("a"), randomBytes(16, seed = 130), revision = 1)
+        kv.delete(key("a"), revision = 2)
+
+        val revived = kv.put(key("a"), randomBytes(16, seed = 131), revision = 3)
+        assertTrue(!revived.deleted)
+        assertEquals(3L, kv.readRecord(key("a"))!!.revision)
+        assertTrue(kv.readValue(key("a")) != null)
+    }
+
+    @Test
+    fun exportImportPreservesTombstones() = runTest {
+        val (kv, _) = engine()
+        kv.put(key("a"), randomBytes(16, seed = 140), revision = 1)
+        kv.put(key("gone"), randomBytes(16, seed = 141), revision = 2)
+        kv.delete(key("gone"), revision = 3)
+        val (records, nodes) = kv.exportRecordsAndNodes()
+        assertEquals(2, records.size)
+        assertTrue(records.single { it.key.key.decodeToString() == "gone" }.deleted)
+
+        val (restored, _) = engine()
+        restored.importRecordsAndNodes(records, nodes)
+        val restoredTombstone = restored.readRecord(key("gone"))!!
+        assertTrue(restoredTombstone.deleted)
+        assertEquals(3L, restoredTombstone.revision)
+        assertNull(restored.readValue(key("gone")))
+        // tombstone の root はマーカーなので、到達ノードは生存分だけ
+        assertEquals(1, nodes.size)
     }
 
     @Test

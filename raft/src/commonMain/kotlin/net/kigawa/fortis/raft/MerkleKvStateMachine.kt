@@ -15,7 +15,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
  * 提供する読み取りは最新値（[get] / [getRecord]）とスナップショット
  * （レコード + 到達ノード、[snapshotData] / [restoreSnapshot] / [installSnapshot]）。
  * MVCC の履歴読み取り・条件付き batch は含まない（[StorageEngineStateMachine] の範囲）。
- * 削除はレコードごと消すため tombstone（削除の履歴）を持たない。
+ * 削除は tombstone（deleted = true + 削除時の revision）として記録する。
  *
  * versionless の [apply] は revision 0 として適用する。Raft からは [applyAt] 経由で呼ばれる。
  */
@@ -29,7 +29,7 @@ class MerkleKvStateMachine(
     override suspend fun applyAt(command: RaftCommand, version: Long) {
         when (command) {
             is RaftCommand.Put -> kv.put(keyRef(command.key), command.value, version)
-            is RaftCommand.Delete -> kv.delete(keyRef(command.key))
+            is RaftCommand.Delete -> kv.delete(keyRef(command.key), version)
             is RaftCommand.ConditionalBatch -> throw IllegalStateException(
                 "ConditionalBatch is not supported by MerkleKvStateMachine",
             )
@@ -41,7 +41,8 @@ class MerkleKvStateMachine(
 
     /**
      * Root 参照のレコード（Value 本体を読まない）。線形化可能読み取りの中で呼ぶこと。
-     * グラフ探索など Value を必要としない処理に使う。
+     * グラフ探索など Value を必要としない処理に使う。削除済みキーは tombstone
+     * （deleted = true、削除時の revision）を返す。
      */
     suspend fun getRecord(key: ByteArray): KvRecord? = kv.readRecord(keyRef(key))
 

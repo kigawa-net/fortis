@@ -13,9 +13,6 @@ interface KvRecordStore {
 
     suspend fun put(record: KvRecord)
 
-    /** レコードを削除する。Merkle ノードは削除しない（GC は Root からの到達可能性で別途行う）。 */
-    suspend fun delete(key: KeyRef): Boolean
-
     /** 格納済みレコードが参照する全 Root。到達可能性 GC の有効な Root 集合として使う。 */
     suspend fun allRoots(): Set<NodeHash>
 
@@ -38,10 +35,6 @@ class MemoryKvRecordStore : KvRecordStore {
 
     override suspend fun put(record: KvRecord) {
         records[NamespaceKey(record.key)] = record
-    }
-
-    override suspend fun delete(key: KeyRef): Boolean {
-        return records.remove(NamespaceKey(key)) != null
     }
 
     override suspend fun allRoots(): Set<NodeHash> {

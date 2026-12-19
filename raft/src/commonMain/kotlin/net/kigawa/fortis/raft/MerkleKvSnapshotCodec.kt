@@ -24,7 +24,7 @@ import net.kigawa.fortis.storage.engine.merkle.StorageNode
  * [KvEngine.importRecordsAndNodes] 側。
  */
 object MerkleKvSnapshotCodec {
-    private val MAGIC = "FTKVSNS1".encodeToByteArray()
+    private val MAGIC = "FTKVSNS2".encodeToByteArray()
 
     fun encode(
         records: List<KvRecord>,
@@ -39,6 +39,7 @@ object MerkleKvSnapshotCodec {
             writer.bytes(record.key.key)
             writer.i64(record.revision)
             writer.hash(record.root)
+            writer.u8(if (record.deleted) 1 else 0)
         }
         writer.i32(nodes.size)
         for ((hash, node) in nodes) {
@@ -78,7 +79,12 @@ object MerkleKvSnapshotCodec {
             val key = reader.bytes(keyLength)
             val revision = reader.i64()
             val root = reader.hash()
-            records.add(KvRecord(KeyRef(namespaceId, key), root, revision))
+            val deleted = when (reader.u8()) {
+                0 -> false
+                1 -> true
+                else -> throw IllegalArgumentException("Invalid deleted flag in record")
+            }
+            records.add(KvRecord(KeyRef(namespaceId, key), root, revision, deleted))
         }
         val nodeCount = reader.i32()
         if (nodeCount < 0) throw IllegalArgumentException("negative node count $nodeCount")

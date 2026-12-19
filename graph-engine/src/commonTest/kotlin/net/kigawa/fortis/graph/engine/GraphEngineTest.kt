@@ -151,13 +151,13 @@ class GraphEngineTest {
         kv.put(attribute, "weight=3".encodeToByteArray(), revision = 1)
         g.putEdge(edge(1L, a, b, type = "rel", attributeKey = attribute))
 
-        assertEquals(true, kv.delete(attribute))
+        assertEquals(true, kv.delete(attribute, revision = 2))
 
-        // KV 削除後も Edge は維持され、探索できる。属性の参照先は無効になっている
+        // KV 削除後も Edge は維持され、探索できる。属性の参照先は tombstone になっている
         val surviving = g.getEdge(graph, EdgeId(1L))!!
         assertEquals(attribute, surviving.attributeKey)
         assertEquals(setOf(b), g.neighbors(graph, a))
-        assertNull(kv.readRecord(attribute))
+        assertTrue(kv.readRecord(attribute)!!.deleted)
     }
 
     @Test

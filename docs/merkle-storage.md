@@ -47,7 +47,8 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 - `readRecord(key)`: Value 本体を読まずにレコードだけ取得（グラフ探索の前提）。
 - `readValue(key)`: Root から Value 本体を読む。ハッシュ検証つき。
 - `put(key, value, revision)`: Merkle ノードの格納 → レコードの確定、の順（全体設計 §8 の Root 参照確定の規律）。
-- `delete(key)`: レコード削除のみ。ノードは残す（他キーが共有している可能性があるため。回収は Root からの到達可能性に基づく GC で行う）。
+- `delete(key, revision)`: tombstone（`deleted = true`、削除時の revision）を記録する。生存レコードが無くても tombstone を記録し、false を返す。ノードは残す（他キーが共有している可能性があるため。tombstone の root はデータを参照しないので、削除値のノードは次の GC で回収される）。
+- tombstone の後も `readRecord` で削除の事実と revision を確認できる（履歴読み取り・競合検出の前提）。`put` で revive できる。
 - 同じ Value は同じ Root を共有する（Key A → Root X、Key C → Root X）。
 
 ## 現状の実装範囲と残件
@@ -90,7 +91,7 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
 - 同一内容の Edge はペイロードが同一なので、Graph が違っても Root を共有する（重複排除）。
 - 出力 / 入力 / 型の索引はメモリ上に保持し、コマンド適用のたびに更新する。復元時（`restoreSnapshot` / `installSnapshot`）はレコードから索引を再構築する。
 - クエリ（`getEdge` / `outEdges` / `inEdges` / `neighbors` / `edgesByType`）は Value 本体を読まず、索引だけを参照する。
-- 削除は tombstone を持たない（最新値のみ）。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
+- 削除は tombstone（deleted = true + 削除時の revision）として記録する。スナップショット形式（FTKVSNS2）もフラグを含む。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
 - 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化。
 
 ## Segment（物理 I/O）

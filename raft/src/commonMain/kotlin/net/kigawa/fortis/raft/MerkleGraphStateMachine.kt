@@ -50,7 +50,7 @@ class MerkleGraphStateMachine(
     override suspend fun applyAt(command: RaftCommand, version: Long) {
         when (command) {
             is RaftCommand.Put -> applyRecord(command.key, command.value, version)
-            is RaftCommand.Delete -> removeRecord(command.key)
+            is RaftCommand.Delete -> removeRecord(command.key, version)
             is RaftCommand.ConditionalBatch -> throw IllegalStateException(
                 "ConditionalBatch is not supported by MerkleGraphStateMachine",
             )
@@ -120,11 +120,11 @@ class MerkleGraphStateMachine(
         kv.put(KeyRef(namespace, key), value, version)
     }
 
-    private suspend fun removeRecord(key: ByteArray) {
+    private suspend fun removeRecord(key: ByteArray, version: Long) {
         val (graphIdValue, edgeIdValue) = decodeKey(key)
         val recordKey = RecordKey(graphIdValue, edgeIdValue)
         byId.remove(recordKey)?.let { old -> removeFromIndexes(recordKey, old) }
-        kv.delete(KeyRef(namespace, key))
+        kv.delete(KeyRef(namespace, key), version)
     }
 
     private suspend fun rebuildIndexes() {
@@ -133,6 +133,10 @@ class MerkleGraphStateMachine(
         byTarget.clear()
         byType.clear()
         for (record in kv.allRecords()) {
+            // tombstone になった Edge は索引から消えたままにする
+            if (record.deleted) {
+                continue
+            }
             val value = kv.readValue(record.key)
                 ?: throw IllegalStateException("edge record ${record.key} has no value while rebuilding indexes")
             val (graphIdValue, edgeIdValue) = decodeKey(record.key.key)

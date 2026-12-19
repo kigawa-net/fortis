@@ -43,6 +43,9 @@ class KvEngine(
      */
     suspend fun readValue(key: KeyRef): ByteArray? {
         val record = records.get(key) ?: return null
+        if (record.deleted) {
+            return null
+        }
         return reader.read(record.root)
     }
 
@@ -55,16 +58,27 @@ class KvEngine(
     suspend fun put(key: KeyRef, value: ByteArray, revision: Long): KvRecord {
         require(revision >= 0) { "revision must not be negative, but was $revision" }
         val root = writer.write(value)
-        val record = KvRecord(key, root, revision)
+        val record = KvRecord(key, root, revision, deleted = false)
         records.put(record)
         return record
     }
 
     /**
-     * レコードを削除する。Merkle ノードは削除しない（他のキーが共有している可能性があり、
-     * 回収は Root からの到達可能性に基づく GC で行う）。レコードが無ければ false。
+     * キーを削除し、tombstone（deleted = true のレコード）を記録する。
+     *
+     * 削除後もレコードは残るため、[readRecord] で削除の事実と revision を確認できる
+     * （履歴読み取り・競合検出の前提）。生存レコードがなかった場合も tombstone を記録し、
+     * false を返す。Merkle ノードは削除しない（他のキーが共有している可能性があり、
+     * 回収は Root からの到達可能性に基づく GC で行う。tombstone の root は追跡しない）。
      */
-    suspend fun delete(key: KeyRef): Boolean = records.delete(key)
+    suspend fun delete(key: KeyRef, revision: Long): Boolean {
+        require(revision >= 0) { "revision must not be negative, but was $revision" }
+        val existing = records.get(key)
+        val wasLive = existing != null && !existing.deleted
+        val marker = hasher.hashLeaf(ByteArray(0))
+        records.put(KvRecord(key, marker, revision, deleted = true))
+        return wasLive
+    }
 
     /**
      * Root から到達しないノードをすべて削除する。削除したハッシュを返す。
@@ -75,7 +89,9 @@ class KvEngine(
     suspend fun gc(): Set<NodeHash> {
         val sweepable = merkle as? SweepableMerkleStore
             ?: throw IllegalStateException("merkle store does not support sweeping")
-        return MerkleGc(sweepable).collect(records.allRoots())
+        // tombstone はデータを参照しないため、その root は追跡しない（削除値のノードを回収する）
+        val liveRoots = records.allRecords().filterNot { it.deleted }.mapTo(HashSet()) { it.root }
+        return MerkleGc(sweepable).collect(liveRoots)
     }
 
     /** レコードが 1 件もなければ true（スナップショット復元前の状態確認に使う）。 */
@@ -107,7 +123,10 @@ class KvEngine(
         val nodes = LinkedHashMap<NodeHash, StorageNode>()
         val queue = ArrayDeque<NodeHash>()
         for (record in allRecords) {
-            queue.addLast(record.root)
+            // tombstone はデータを参照しない（root はマーカー）ため、ノードを辿らない
+            if (!record.deleted) {
+                queue.addLast(record.root)
+            }
         }
         while (queue.isNotEmpty()) {
             val hash = queue.removeFirst()
