@@ -89,8 +89,8 @@
 
 - `raft` の `MerkleKvStateMachine`（`VersionedRaftStateMachine`）が `Put` / `Delete` を revision = Raft log index として `KvEngine` に適用する。Value 本体は Content Hash 保持なので、同じコマンド列なら各レプリカのノード集合が一致することをテストで担保。
 - スナップショットは「レコード + 到達ノード」を `MerkleKvSnapshotCodec` で符号化。空状態への復元を要求し、ノードは内容ハッシュ検証つきで取り込む（[Merkle Storage Engine](merkle-storage.md) の Raft 統合節）。
-- 3 ノード統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワー追従、再起動復旧を検証。
-- 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化（履歴読み取りとの両立）、Merkle ノードの Segment 永続化（再起動時のノード再構築を速くする）。
+- 3 ノード統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワー追従、再起動復旧を検証。さらに `MerkleKvSegmentPersistenceTest` で、ノードの Segment 永続化（再起動時の再書き込みなし・InstallSnapshot での置き換えと flush）を検証。
+- 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化（履歴読み取りとの両立）。
 
 ## #20 本文との差分注記
 

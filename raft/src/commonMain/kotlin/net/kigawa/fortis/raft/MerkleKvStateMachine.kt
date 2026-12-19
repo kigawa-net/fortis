@@ -60,12 +60,13 @@ class MerkleKvStateMachine(
 
     /**
      * Raft の InstallSnapshot で状態を置き換える。適用と直列化して呼ぶこと。
-     * 既存のレコードとノードはすべて失効する。
+     * 既存のレコードとノードはすべて失効し、取り込み後にノードを永続化する。
      */
     suspend fun installSnapshot(data: ByteArray) {
         val (records, nodes) = MerkleKvSnapshotCodec.decode(data)
         kv.clear()
         kv.importRecordsAndNodes(records, nodes)
+        kv.flushMerkleNodes()
     }
 
     private fun keyRef(key: ByteArray): KeyRef = KeyRef(namespace, key)

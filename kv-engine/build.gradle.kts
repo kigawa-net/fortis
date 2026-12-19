@@ -17,6 +17,8 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")
+            // Segment ストアを使うテストから io（FortisFile / Fs）を参照する
+            implementation(project(":io"))
         }
     }
 }

@@ -3,6 +3,7 @@ package net.kigawa.fortis.kv.engine
 import net.kigawa.fortis.storage.engine.gc.MerkleGc
 import net.kigawa.fortis.storage.engine.gc.SweepableMerkleStore
 import net.kigawa.fortis.storage.engine.merkle.BranchNode
+import net.kigawa.fortis.storage.engine.merkle.FlushableMerkleStore
 import net.kigawa.fortis.storage.engine.merkle.LeafNode
 import net.kigawa.fortis.storage.engine.merkle.MerkleHasher
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeStore
@@ -82,15 +83,16 @@ class KvEngine(
 
     /**
      * 全レコードと Merkle ノードを消す。InstallSnapshot による状態置き換えに使う。
-     * 呼び出し側は適用と直列化すること。Merkle ストアが掃除可能な場合のみ使える。
+     * 呼び出し側は適用と直列化すること。
      */
     suspend fun clear() {
         records.clear()
-        val sweepable = merkle as? SweepableMerkleStore
-            ?: throw IllegalStateException("merkle store does not support sweeping")
-        for (hash in sweepable.allHashes()) {
-            sweepable.remove(hash)
-        }
+        merkle.clear()
+    }
+
+    /** Merkle ノードの未永続分を書き出す（対応ストアのみ。メモリ実装では何もしない）。 */
+    suspend fun flushMerkleNodes() {
+        (merkle as? FlushableMerkleStore)?.flush()
     }
 
     /**

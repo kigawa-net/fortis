@@ -260,6 +260,35 @@ class SegmentMerkleNodeStoreTest {
     }
 
     @Test
+    fun clearTruncatesFileToHeader() = runTest {
+        val file = newSegmentFile()
+        try {
+            val store = SegmentMerkleNodeStore(file)
+            store.open()
+            val leaf = LeafNode(randomBytes(64, seed = 60))
+            store.put(hasher.hashLeaf(leaf.data), leaf)
+            store.flush()
+            assertEquals(1, store.entryCount())
+
+            store.clear()
+            assertEquals(0, store.entryCount())
+            assertNull(store.get(hasher.hashLeaf(leaf.data)))
+
+            // clear 後も追記できる
+            val leaf2 = LeafNode(randomBytes(64, seed = 61))
+            store.put(hasher.hashLeaf(leaf2.data), leaf2)
+            store.flush()
+
+            val reopened = SegmentMerkleNodeStore(file)
+            reopened.open()
+            assertEquals(1, reopened.entryCount())
+            assertEquals(leaf2, reopened.get(hasher.hashLeaf(leaf2.data)))
+        } finally {
+            file.deleteIfExists()
+        }
+    }
+
+    @Test
     fun worksWithMerkleWriterAndReader() = runTest {
         val file = newSegmentFile()
         try {

@@ -9,6 +9,7 @@ import net.kigawa.fortis.io.fs.openRead
 import net.kigawa.fortis.io.fs.openWrite
 import net.kigawa.fortis.io.fs.syncDirectory
 import net.kigawa.fortis.storage.engine.gc.MerkleReachability
+import net.kigawa.fortis.storage.engine.merkle.FlushableMerkleStore
 import net.kigawa.fortis.storage.engine.merkle.MerkleHasher
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeStore
 import net.kigawa.fortis.storage.engine.merkle.NodeHash
@@ -34,7 +35,7 @@ class SegmentMerkleNodeStore(
     private val file: FortisFile,
     private val hasher: MerkleHasher = Sha256MerkleHasher(),
     private val flushThresholdBytes: Int = DEFAULT_FLUSH_THRESHOLD_BYTES,
-) : MerkleNodeStore {
+) : MerkleNodeStore, FlushableMerkleStore {
     private class EntryLocation(
         val offset: Long,
         val length: Int,
@@ -103,7 +104,7 @@ class SegmentMerkleNodeStore(
     }
 
     /** 溜まっているエントリをファイルへ追記して sync する。これでノードが永続化される。 */
-    suspend fun flush() {
+    override suspend fun flush() {
         check(opened) { "segment is not opened" }
         if (pending.isEmpty()) {
             return
@@ -125,6 +126,15 @@ class SegmentMerkleNodeStore(
             index[hash] = location
         }
         appendOffset = offset
+        pending.clear()
+        pendingBytes = 0
+    }
+
+    /** ファイルをヘッダだけの状態に戻す（InstallSnapshot などによる状態置き換え用）。 */
+    override suspend fun clear() {
+        check(opened) { "segment is not opened" }
+        initializeHeader()
+        index.clear()
         pending.clear()
         pendingBytes = 0
     }

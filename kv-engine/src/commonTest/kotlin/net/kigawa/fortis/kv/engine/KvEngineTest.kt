@@ -8,10 +8,13 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import net.kigawa.fortis.io.fs.Fs
+import net.kigawa.fortis.io.fs.deleteIfExists
 import net.kigawa.fortis.storage.engine.merkle.LeafNode
 import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
 import net.kigawa.fortis.storage.engine.merkle.MerkleNodeNotFoundException
 import net.kigawa.fortis.storage.engine.merkle.MerkleReader
+import net.kigawa.fortis.storage.engine.segment.SegmentMerkleNodeStore
 
 class KvEngineTest {
     private fun randomBytes(size: Int, seed: Int = 1): ByteArray {
@@ -197,6 +200,36 @@ class KvEngineTest {
         val (restored, _) = engine()
         assertFailsWith<IllegalArgumentException> {
             restored.importRecordsAndNodes(records, corrupted)
+        }
+    }
+
+    @Test
+    fun segmentBackedEngineSurvivesClearAndFlush() = runTest {
+        val file = Fs.getPath("kv-engine-segment-test-${Random.nextLong()}.seg").toFile()
+        try {
+            val merkle = SegmentMerkleNodeStore(file)
+            merkle.open()
+            val kv = KvEngine(MemoryKvRecordStore(), merkle)
+            val data = randomBytes(2048, seed = 120)
+            val record = kv.put(key("a"), data, revision = 1)
+            kv.flushMerkleNodes()
+            assertEquals(3, merkle.entryCount())
+
+            // InstallSnapshot 相当の状態置き換え
+            kv.clear()
+            assertTrue(kv.isEmpty())
+            assertEquals(0, merkle.entryCount())
+
+            // 置き換え後の書き込みは flush で永続化される
+            kv.put(key("b"), data, revision = 2)
+            kv.flushMerkleNodes()
+
+            val reopened = SegmentMerkleNodeStore(file)
+            reopened.open()
+            assertEquals(3, reopened.entryCount())
+            assertTrue(reopened.get(record.root) != null)
+        } finally {
+            file.deleteIfExists()
         }
     }
 }

@@ -13,6 +13,12 @@ interface MerkleNodeStore {
     suspend fun get(hash: NodeHash): StorageNode?
 
     suspend fun put(hash: NodeHash, node: StorageNode)
+
+    /**
+     * 全ノードを消す（InstallSnapshot などによる状態置き換え用）。
+     * 呼び出し側は適用と直列化すること。
+     */
+    suspend fun clear()
 }
 
 /**
@@ -32,6 +38,10 @@ class MemoryMerkleNodeStore : MerkleNodeStore, SweepableMerkleStore {
 
     override suspend fun put(hash: NodeHash, node: StorageNode) {
         nodes[hash] = node
+    }
+
+    override suspend fun clear() {
+        nodes.clear()
     }
 
     override suspend fun allHashes(): Set<NodeHash> = nodes.keys.toSet()
