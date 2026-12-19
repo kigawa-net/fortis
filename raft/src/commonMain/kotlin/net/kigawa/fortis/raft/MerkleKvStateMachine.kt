@@ -13,7 +13,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
  * 各レプリカのノード集合はハッシュ単位で一致する（ノードのバイト列をログで複製しない）。
  *
  * 提供する読み取りは最新値（[get] / [getRecord]）とスナップショット
- * （レコード + 到達ノード、[snapshotData] / [restoreSnapshot]）。
+ * （レコード + 到達ノード、[snapshotData] / [restoreSnapshot] / [installSnapshot]）。
  * MVCC の履歴読み取り・条件付き batch は含まない（[StorageEngineStateMachine] の範囲）。
  * 削除はレコードごと消すため tombstone（削除の履歴）を持たない。
  *
@@ -55,6 +55,16 @@ class MerkleKvStateMachine(
     suspend fun restoreSnapshot(data: ByteArray) {
         check(kv.isEmpty()) { "Snapshot restore target must be empty" }
         val (records, nodes) = MerkleKvSnapshotCodec.decode(data)
+        kv.importRecordsAndNodes(records, nodes)
+    }
+
+    /**
+     * Raft の InstallSnapshot で状態を置き換える。適用と直列化して呼ぶこと。
+     * 既存のレコードとノードはすべて失効する。
+     */
+    suspend fun installSnapshot(data: ByteArray) {
+        val (records, nodes) = MerkleKvSnapshotCodec.decode(data)
+        kv.clear()
         kv.importRecordsAndNodes(records, nodes)
     }
 

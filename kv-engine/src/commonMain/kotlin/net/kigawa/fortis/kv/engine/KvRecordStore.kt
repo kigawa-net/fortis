@@ -21,6 +21,9 @@ interface KvRecordStore {
 
     /** 格納済みレコードの全件。スナップショット・複製に使う。 */
     suspend fun allRecords(): List<KvRecord>
+
+    /** 全レコードを消す。InstallSnapshot による状態置き換えに使う。 */
+    suspend fun clear()
 }
 
 /**
@@ -46,4 +49,8 @@ class MemoryKvRecordStore : KvRecordStore {
     }
 
     override suspend fun allRecords(): List<KvRecord> = records.values.toList()
+
+    override suspend fun clear() {
+        records.clear()
+    }
 }

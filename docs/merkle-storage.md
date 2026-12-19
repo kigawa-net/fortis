@@ -76,7 +76,8 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 - 読み取りは最新値（`get` / `getRecord`）。`getRecord` は Value を読まない。
 - スナップショットは「レコード + Root から到達するノード」を `MerkleKvSnapshotCodec` でエンコードする。復元は空の状態機械に対して行い、ノードは内容ハッシュを検証してから取り込む（`KvEngine.importRecordsAndNodes`）。
 - 削除は tombstone を持たない（最新値のみ）。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
-- 残件: `RaftRuntime` / サービスからの配線、InstallSnapshot との接続、複数 Range への partition 分散。
+- ランタイム配線: 3 ノードの統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代後の追記、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワーの追従、再起動復旧を検証。`installSnapshot` は状態を置き換える（`KvEngine.clear` + 取り込み）。
+- 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化、Segment 永続化との接続（スナップショット時点のノードはメモリ保持）。
 
 ## Segment（物理 I/O）
 

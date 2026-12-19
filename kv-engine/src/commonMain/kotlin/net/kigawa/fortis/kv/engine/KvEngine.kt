@@ -81,6 +81,19 @@ class KvEngine(
     suspend fun isEmpty(): Boolean = records.allRecords().isEmpty()
 
     /**
+     * 全レコードと Merkle ノードを消す。InstallSnapshot による状態置き換えに使う。
+     * 呼び出し側は適用と直列化すること。Merkle ストアが掃除可能な場合のみ使える。
+     */
+    suspend fun clear() {
+        records.clear()
+        val sweepable = merkle as? SweepableMerkleStore
+            ?: throw IllegalStateException("merkle store does not support sweeping")
+        for (hash in sweepable.allHashes()) {
+            sweepable.remove(hash)
+        }
+    }
+
+    /**
      * 全レコードと、各 Root から到達する Merkle ノード（重複排除済み）を返す。
      * スナップショット・複製に使う。到達経路上のノードが欠落している場合は例外。
      */
