@@ -5,6 +5,7 @@ import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
 import net.kigawa.fortis.raft.batch.MvccSnapshotMetadata
 import net.kigawa.fortis.raft.batch.RequestReceiptLedger
 import net.kigawa.fortis.raft.batch.StorageSnapshot
+import net.kigawa.fortis.raft.sharding.LocalKvReader
 import net.kigawa.fortis.storage.engine.FortisStorageEngine
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
 import net.kigawa.fortis.storage.engine.mvcc.MvccScanResult
@@ -12,7 +13,7 @@ import net.kigawa.fortis.storage.engine.mvcc.VersionedFortisStorageEngine
 
 class StorageEngineStateMachine(
     private val storage: FortisStorageEngine,
-): VersionedRaftStateMachine {
+): VersionedRaftStateMachine, LocalKvReader {
     /** 条件付き batch の受付記録。適用と同一の決定で更新される。 */
     val receipts = RequestReceiptLedger()
 
@@ -44,7 +45,7 @@ class StorageEngineStateMachine(
     }
 
     /** Local read; call through RaftRuntime.linearizableRead for a quorum-confirmed read. */
-    suspend fun get(key: ByteArray): ByteArray? = storage.get(key)
+    override suspend fun get(key: ByteArray): ByteArray? = storage.get(key)
 
     /**
      * 値とそのキーの最終書き込み revision（Raft log index）を返す。未書き込みまたは削除済みは null。

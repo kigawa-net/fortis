@@ -153,7 +153,7 @@ class RaftGroupManager(
         val target = key.copyOf()
         return withRange(route) { group ->
             group.metadata.requireKey(target)
-            responding(group) { group.runtime.linearizableRead { (it as StorageEngineStateMachine).get(target) } }
+            responding(group) { group.runtime.linearizableRead { (it as LocalKvReader).get(target) } }
         }
     }
 

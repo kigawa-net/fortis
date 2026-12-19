@@ -22,6 +22,7 @@
 | 10 | — | Raft 統合（Merkle KV 状態機械、全体設計 §8） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 | 11 | — | Graph Engine の Raft 統合（全体設計 §4） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 | 12 | — | クエリ層（`query-engine`、全体設計 §9） | 探索プリミティブ（BFS・最短経路）実装済み。宣言的クエリ言語は未着手 |
+| 13 | — | partition 分散（複数レンジ + Merkle KV、全体設計 §6/§7） | 複数レンジ構成の検証済み（LocalKvReader）。split の実データ移行は残件 |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
 
@@ -93,7 +94,8 @@
 - スナップショットは「レコード + 到達ノード」を `MerkleKvSnapshotCodec` で符号化。空状態への復元を要求し、ノードは内容ハッシュ検証つきで取り込む（[Merkle Storage Engine](merkle-storage.md) の Raft 統合節）。
 - 3 ノード統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワー追従、再起動復旧を検証。さらに `MerkleKvSegmentPersistenceTest` で、ノードの Segment 永続化（再起動時の再書き込みなし・InstallSnapshot での置き換えと flush）を検証。
 - tombstone: 削除を `deleted = true` + 削除時 revision のレコードとして記録し（スナップショット形式 FTKVSNS2 で永続化）、GC は tombstone の root を追跡しない。
-- 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散。
+- partition 分散: `LocalKvReader` 抽象（MVCC / Merkle 両状態機械が実装）により `RaftGroupManager` の quorum 読み取りが状態機械非依存に。`MerkleMultiRangeIntegrationTest` で、複数レンジの独立リーダー選出・レンジごとのリダイレクト・ノード共有ストア上の跨レンジ重複排除を検証。
+- 残件: サービス（`SingleGroupKvService`）からの配線、レンジ split 時の実データ移行（Meta 側の残件と統合）。
 
 ### Phase 11 — Graph Engine の Raft 統合: ランタイム配線まで実装済み
 

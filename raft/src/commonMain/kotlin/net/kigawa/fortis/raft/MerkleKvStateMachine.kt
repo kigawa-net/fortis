@@ -4,6 +4,7 @@ import net.kigawa.fortis.kv.engine.KeyRef
 import net.kigawa.fortis.kv.engine.KvEngine
 import net.kigawa.fortis.kv.engine.KvRecord
 import net.kigawa.fortis.kv.engine.NamespaceId
+import net.kigawa.fortis.raft.sharding.LocalKvReader
 
 /**
  * 重複排除型 Merkle KV を Raft の状態機械として複製する（全体設計 §8）。
@@ -22,7 +23,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
 class MerkleKvStateMachine(
     internal val kv: KvEngine,
     private val namespace: NamespaceId = NamespaceId(0),
-) : VersionedRaftStateMachine {
+) : VersionedRaftStateMachine, LocalKvReader {
 
     override suspend fun apply(command: RaftCommand) = applyAt(command, 0)
 
@@ -37,7 +38,7 @@ class MerkleKvStateMachine(
     }
 
     /** 最新値。線形化可能読み取り（`RaftRuntime.linearizableRead`）の中で呼ぶこと。 */
-    suspend fun get(key: ByteArray): ByteArray? = kv.readValue(keyRef(key))
+    override suspend fun get(key: ByteArray): ByteArray? = kv.readValue(keyRef(key))
 
     /**
      * Root 参照のレコード（Value 本体を読まない）。線形化可能読み取りの中で呼ぶこと。

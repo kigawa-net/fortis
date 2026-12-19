@@ -92,7 +92,8 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
 - 出力 / 入力 / 型の索引はメモリ上に保持し、コマンド適用のたびに更新する。復元時（`restoreSnapshot` / `installSnapshot`）はレコードから索引を再構築する。
 - クエリ（`getEdge` / `outEdges` / `inEdges` / `neighbors` / `edgesByType`）は Value 本体を読まず、索引だけを参照する。
 - 削除は tombstone（deleted = true + 削除時の revision）として記録する。スナップショット形式（FTKVSNS2）もフラグを含む。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
-- 残件: サービス（`SingleGroupKvService`）からの配線、複数 Range への partition 分散、削除の tombstone 化。
+- partition 分散: `LocalKvReader`（`RaftGroupManager` 用の状態機械非依存な quorum 読み取り抽象）を導入し、`MerkleMultiRangeIntegrationTest` で複数レンジ構成（独立リーダー選出・レンジごとのリダイレクト・ノード共有ストア上の跨レンジ重複排除）を検証。ノードごとに共有されるノードストアを使うため、異なるレンジの同じ Value は 1 回だけ書かれる。
+- 残件: サービス（`SingleGroupKvService`）からの配線、レンジ split 時の実データ移行。
 
 ## Segment（物理 I/O）
 
