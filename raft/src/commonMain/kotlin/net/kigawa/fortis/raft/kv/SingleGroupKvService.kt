@@ -39,8 +39,8 @@ class SingleGroupKvService(
     private val allowedPrincipals: Set<String>? = null,
     private val readTimeout: Duration = 5.seconds,
     private val maxScanPageBytes: Int = DEFAULT_MAX_SCAN_PAGE_BYTES,
-) {
-    suspend fun handle(principal: String, request: KvRequest): KvResponse {
+) : KvService {
+    override suspend fun handle(principal: String, request: KvRequest): KvResponse {
         if (principal.isEmpty()) {
             return KvResponse.Error(KvErrorCode.UNAUTHENTICATED, "client certificate carries no principal")
         }

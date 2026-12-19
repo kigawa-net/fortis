@@ -99,3 +99,18 @@ recl の `FortisKvPort`（同期）はこの API の 1:1 対応になる。
 
 リモート実装は `runBlocking` でこの API を呼び、`NOT_LEADER` を `Unavailable`（ヒントがあれば再送）、
 `UNKNOWN_OUTCOME` を `OutcomeUnknown` に写像する。in-process 実装と契約テストを共有する。
+
+## 10. Merkle KV プロファイル
+
+`FORTIS_VALUE_ENGINE=merkle`（[MerkleSingleGroupKvService]）は、重複排除型 Merkle Storage に Value を保持するサービスプロファイル。プロトコルは同じですが、提供する操作のサブセットが異なる。
+
+| 操作 | 状態 |
+| --- | --- |
+| `GetWithRevision` | 対応（最新値とその revision を返す） |
+| `Submit`（条件なし・1 mutation） | 対応。`Put` / `Delete` として提案され、Value は Content Hash で重複排除される。receipt は `Applied`（冪等なため再送しても同じ結果） |
+| `Submit`（条件付き / 複数 mutation） | `Unsupported`（条件付き batch 機構は MVCC の範囲） |
+| `Scan` | `Unsupported`（revision 固定スキャンは MVCC の範囲） |
+| `Lookup` | `Unsupported`（receipt 台帳を持たない。冪等性は Content Hash で担保） |
+
+- 削除は tombstone（削除時の revision を保持）として記録され、`GetWithRevision` は `Absent` を返す。
+- トランスポート・principal 認証・リーダーリダイレクト（`NOT_LEADER` + leaderHint）は MVCC プロファイルと同じ。

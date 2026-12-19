@@ -28,6 +28,8 @@ data class ServerConfig(
     val tlsPrivateKeyPath: String,
     val tlsCaPath: String,
     val allowedPrincipals: Set<String>,
+    /** Value を保持するエンジン: "mvcc"（既存）または "merkle"（重複排除型 Merkle Storage）。 */
+    val valueEngine: String = DEFAULT_VALUE_ENGINE,
     val snapshotInterval: Duration,
     val peers: Map<String, Pair<String, Int>>,
     val peerHost: String,
@@ -44,6 +46,8 @@ data class ServerConfig(
         const val DEFAULT_HEALTH_HOST = "0.0.0.0"
         const val DEFAULT_HEALTH_PORT = 8081
         val DEFAULT_SNAPSHOT_INTERVAL: Duration = 300.seconds
+        const val DEFAULT_VALUE_ENGINE: String = "mvcc"
+        val VALUE_ENGINES: Set<String> = setOf("mvcc", "merkle")
         const val DEFAULT_PEER_HOST = "0.0.0.0"
         const val DEFAULT_PEER_PORT = 7444
         val DEFAULT_RAFT_CONNECT_TIMEOUT: Duration = 5.seconds
@@ -62,6 +66,11 @@ data class ServerConfig(
             val electionMax = env.millis("FORTIS_ELECTION_TIMEOUT_MAX_MS", DEFAULT_ELECTION_TIMEOUT_MAX)
             require(electionMax >= electionMin) {
                 "FORTIS_ELECTION_TIMEOUT_MAX_MS must not be less than FORTIS_ELECTION_TIMEOUT_MIN_MS"
+            }
+            val valueEngine = env["FORTIS_VALUE_ENGINE"]?.takeIf { it.isNotBlank() }?.lowercase()
+                ?: DEFAULT_VALUE_ENGINE
+            require(valueEngine in VALUE_ENGINES) {
+                "FORTIS_VALUE_ENGINE must be one of ${VALUE_ENGINES.joinToString(", ")}"
             }
             val heartbeat = env.millis("FORTIS_HEARTBEAT_INTERVAL_MS", DEFAULT_HEARTBEAT_INTERVAL)
             if (peers.isNotEmpty()) {
@@ -87,6 +96,7 @@ data class ServerConfig(
                 tlsCaPath = env.required("FORTIS_TLS_CA") {
                     "FORTIS_TLS_CA is the PEM CA that signs the client certificates"
                 },
+                valueEngine = valueEngine,
                 allowedPrincipals = env.required("FORTIS_ALLOWED_PRINCIPALS") {
                     "FORTIS_ALLOWED_PRINCIPALS is the comma-separated allow-list of KV client principals"
                 }.split(',')

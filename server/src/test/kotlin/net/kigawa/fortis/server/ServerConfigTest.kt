@@ -32,6 +32,16 @@ class ServerConfigTest {
     }
 
     @Test
+    fun valueEngineDefaultsToMvccAndRejectsUnknown() {
+        assertEquals("mvcc", ServerConfig.fromEnv(env()).valueEngine)
+        assertEquals("merkle", ServerConfig.fromEnv(env("FORTIS_VALUE_ENGINE" to "MERKLE")).valueEngine)
+        val failure = assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_VALUE_ENGINE" to "unknown"))
+        }
+        assertContains(failure.message!!, "FORTIS_VALUE_ENGINE")
+    }
+
+    @Test
     fun explicitOverridesAreRead() {
         val config = ServerConfig.fromEnv(
             env(

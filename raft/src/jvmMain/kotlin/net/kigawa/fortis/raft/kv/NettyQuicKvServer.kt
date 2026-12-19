@@ -46,7 +46,7 @@ class NettyQuicKvServer private constructor(
     constructor(
         address: RaftPeerAddress,
         tlsConfig: NettyRaftTlsConfig,
-        service: SingleGroupKvService,
+        service: KvService,
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
         idleTimeoutMillis: Long = DEFAULT_IDLE_TIMEOUT_MILLIS,
     ) : this(address, tlsConfig, service::handle, dispatcher, idleTimeoutMillis)

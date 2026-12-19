@@ -41,6 +41,19 @@ class MerkleKvStateMachine(
     override suspend fun get(key: ByteArray): ByteArray? = kv.readValue(keyRef(key))
 
     /**
+     * 最新値とその revision（公開 API の GetWithRevision 用）。
+     * tombstone / 不在は null。線形化可能読み取りの中で呼ぶこと。
+     */
+    suspend fun getWithRevision(key: ByteArray): StoredValue? {
+        val record = kv.readRecord(keyRef(key)) ?: return null
+        if (record.deleted) {
+            return null
+        }
+        val value = kv.readValue(keyRef(key)) ?: return null
+        return StoredValue(value, record.revision)
+    }
+
+    /**
      * Root 参照のレコード（Value 本体を読まない）。線形化可能読み取りの中で呼ぶこと。
      * グラフ探索など Value を必要としない処理に使う。削除済みキーは tombstone
      * （deleted = true、削除時の revision）を返す。

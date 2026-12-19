@@ -15,7 +15,13 @@ import kotlinx.coroutines.withContext
 import net.kigawa.fortis.io.fs.Fs
 import net.kigawa.fortis.io.fs.JvmExclusiveFileOwner
 import net.kigawa.fortis.raft.FileRaftPersistentStateStore
+import net.kigawa.fortis.kv.engine.KvEngine
+import net.kigawa.fortis.kv.engine.MemoryKvRecordStore
+import net.kigawa.fortis.raft.MerkleKvStateMachine
+import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.StorageEngineStateMachine
+import net.kigawa.fortis.raft.kv.KvService
+import net.kigawa.fortis.raft.kv.MerkleSingleGroupKvService
 import net.kigawa.fortis.raft.kv.NettyQuicKvServer
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
 import net.kigawa.fortis.raft.leader.LeaderNode
@@ -38,6 +44,7 @@ import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcServer
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsMaterial
 import net.kigawa.fortis.raft.vote.RaftVolatileState
+import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -153,7 +160,20 @@ class FortisKvServer private constructor(
             var peerServer: NettyQuicRaftRpcServer? = null
             try {
                 val directory = owner.dataDirectory
-                val machine = StorageEngineStateMachine(MemoryMvccStorageEngine())
+                val machine: RaftStateMachine = when (config.valueEngine) {
+                    "merkle" -> MerkleKvStateMachine(KvEngine(MemoryKvRecordStore(), MemoryMerkleNodeStore()))
+                    else -> StorageEngineStateMachine(MemoryMvccStorageEngine())
+                }
+                val restoreSnapshot: suspend (ByteArray) -> Unit = when (machine) {
+                    is StorageEngineStateMachine -> { data -> machine.restoreSnapshot(data) }
+                    is MerkleKvStateMachine -> { data -> machine.restoreSnapshot(data) }
+                    else -> error("unsupported state machine: ${machine::class.simpleName}")
+                }
+                val installSnapshot: suspend (ByteArray) -> Unit = when (machine) {
+                    is StorageEngineStateMachine -> { data -> machine.installSnapshot(data) }
+                    is MerkleKvStateMachine -> { data -> machine.installSnapshot(data) }
+                    else -> error("unsupported state machine: ${machine::class.simpleName}")
+                }
                 val log = FileRaftLog.open(Fs.getPath(directory.resolve("log").toString()).toFile())
                 val state = FileRaftPersistentStateStore(Fs.getPath(directory.resolve("state").toString()).toFile())
                 val snapshots = FileRaftSnapshotStore.open(
@@ -193,7 +213,7 @@ class FortisKvServer private constructor(
                     log = log,
                     stateMachine = machine,
                     timer = timer,
-                ).build(snapshots, RaftSnapshotApplier { _, data -> machine.restoreSnapshot(data) })
+                ).build(snapshots, RaftSnapshotApplier { _, data -> restoreSnapshot(data) })
 
                 peerChannel = if (config.peers.isEmpty()) {
                     null
@@ -216,7 +236,7 @@ class FortisKvServer private constructor(
                     transport = transport,
                     snapshotStore = snapshots,
                     proposalCoroutineContext = Dispatchers.IO + job,
-                    snapshotApplier = RaftSnapshotApplier { _, data -> machine.installSnapshot(data) },
+                    snapshotApplier = RaftSnapshotApplier { _, data -> installSnapshot(data) },
                     logger = raftLogger,
                 )
                 runtimeRef = runtime
@@ -236,7 +256,11 @@ class FortisKvServer private constructor(
                     peerServer.start()
                 }
 
-                val service = SingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
+                val service: KvService = when (machine) {
+                    is StorageEngineStateMachine -> SingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
+                    is MerkleKvStateMachine -> MerkleSingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
+                    else -> error("unsupported state machine: ${machine::class.simpleName}")
+                }
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),
                     tls,
