@@ -86,8 +86,10 @@ class NettyQuicKvClient(
                 response.await()
             }
             if (result != null) return result
+            // タイムアウトした接続は破棄するが close の完了は待たない（イベントループ不調時に
+            // 返らないと、以降の KV 呼び出しが永久に詰まる）。次の呼び出しで新規接続を張る。
             evict(nodeId, activeConnection)
-            activeConnection.close().awaitCompletion()
+            activeConnection.close()
             throw KvApiTransportException("KV request to $nodeId timed out after $requestTimeout")
         } catch (cause: Throwable) {
             connection?.takeIf { !it.isActive }?.let { evict(nodeId, it) }
