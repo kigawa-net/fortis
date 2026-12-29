@@ -109,7 +109,7 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
   - 隣接する 2 レンジを `RangeState.MERGING` にして fence（`MetaCommand.BeginMerge`、冪等）→ 全ノードが `reconcile` でローカル fence → `prepareMerged` で統合先グループ作成 → 左右の全レコードを統合先へ移行 → Meta `merge`（左右の世代 + 1 を expectedEpoch、統合先の世代は `max(左右) + 2`）→ `reconcile` で左右を retire
   - 統合先のメタデータは `mergedRange`（`RangeMetadata.kt`）が世代・境界・replicas（左右の和集合、暫定決定）を決める。Meta と移行器が同じ入力から同じ値を計算できるので、原子切替の前にグループを先に作れる
   - キー区間は交わらないので衝突しない。tombstone は移行しない。Value は Content Hash で重複排除される（`RangeMergeMigratorTest` が Meta 経由 fence → 移行 → 原子 merge → 切替と、リーダーが別ノードの場合の追従・重複排除を検証）
-- 残件: 宣言的クエリ言語。
+- 宣言的クエリ言語は Phase 12 で実装済み（[query-language.md](query-language.md)）。
 
 ## Segment（物理 I/O）
 
