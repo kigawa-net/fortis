@@ -48,6 +48,24 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 ならない**。`OutcomeUnknown` を返されたクライアントは同じ `(principal, requestId, digest)` で再送し、
 それでも不明なら `Lookup` で照合する。
 
+### 4.1 サイズ・件数上限
+
+上限超過は形式不正と同様に `INVALID_ARGUMENT` とし、再試行しない。
+
+| 項目 | 上限 | 備考 |
+| --- | --- | --- |
+| キー（Get / Submit / Lookup） | 1..1024 バイト | 空キーは不可。`ConditionalBatchRequest.MAX_KEY_BYTES` |
+| Scan prefix | 0..1024 バイト | 空は全キー対象 |
+| Value（Put） | 0..1,048,576 バイト（1 MiB） | `ConditionalBatchRequest.MAX_VALUE_BYTES` |
+| requestId | 1..256 バイト（UTF-8） | 空は不可 |
+| principal | 1..256 文字 | mTLS 証明書から導出。空は `UNAUTHENTICATED` |
+| 条件・変更の件数 | 各 0..64 件 | Submit は変更が 1 件以上必要。キー重複不可 |
+| Scan pageSize | 1..1000 | `KvRequest.Scan.MAX_SCAN_PAGE_SIZE` |
+| Scan 1 ページの key+value 合計 | 6,291,456 バイト（6 MiB、既定） | 超過時は `INVALID_ARGUMENT`。pageSize を下げる |
+| Scan cursor | 8,192 バイト | 不透明カーソル |
+| KV API フレーム | 16,777,216 バイト（16 MiB） | 長さプレフィックス付きフレーム全体。`KvApiCodec.MAX_PAYLOAD_LENGTH` |
+| Error reason | 1024 バイト | `KvApiCodec.MAX_REASON_BYTES` |
+
 ## 5. エラー体系
 
 | コード | 意味 | クライアントの扱い |
