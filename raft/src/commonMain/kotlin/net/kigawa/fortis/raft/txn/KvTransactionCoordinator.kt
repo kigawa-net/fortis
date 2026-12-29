@@ -5,7 +5,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.batch.BatchMode
 import net.kigawa.fortis.raft.batch.ConditionalBatchClient
@@ -13,6 +12,8 @@ import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.batch.PREPARED_BATCH_SUFFIX
+import net.kigawa.fortis.raft.metrics.FortisMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RangeRoute
@@ -36,6 +37,7 @@ class KvTransactionCoordinator(
     private val router: MultiRaftRouter,
     ranges: Map<String, RaftRuntime>,
     journalRuntime: RaftRuntime,
+    private val metrics: FortisMetrics? = null,
 ) {
     private val ranges = ranges.toMap()
     private val clients = this.ranges.mapValues { (_, runtime) -> ConditionalBatchClient(runtime) }
@@ -135,7 +137,9 @@ class KvTransactionCoordinator(
             val phase = current.value?.phase ?: return null
             if (phase.complete) return phase.publicState
             if (phase == JournalPhase.OPEN) {
-                journal.update(id, current, JournalRecord(JournalPhase.ABORTED))
+                if (journal.update(id, current, JournalRecord(JournalPhase.ABORTED))) {
+                    metrics?.incrementCounter(RaftMetrics.TXN_ABORTED)
+                }
             } else {
                 recover()
             }
@@ -154,8 +158,21 @@ class KvTransactionCoordinator(
         private val accesses = mutableMapOf<RangeRoute, Accesses>()
         private var sealing = false
 
+        /** ロックを取得する。競合を検出した場合は `TXN_LOCK_WAITS` を加算する。 */
+        private suspend inline fun <T> withTxnLock(block: suspend () -> T): T {
+            if (!lock.tryLock()) {
+                metrics?.incrementCounter(RaftMetrics.TXN_LOCK_WAITS)
+                lock.lock()
+            }
+            try {
+                return block()
+            } finally {
+                lock.unlock()
+            }
+        }
+
         /** 開始時点の値を読む。自身の書き込みを優先する。 */
-        suspend fun read(key: ByteArray): ByteArray? = lock.withLock {
+        suspend fun read(key: ByteArray): ByteArray? = withTxnLock {
             check(!sealing) { "Transaction has finished accepting operations" }
             val target = checkedKey(key)
             val route = router.routeWithEpoch(target.bytes)
@@ -174,7 +191,7 @@ class KvTransactionCoordinator(
         }
 
         /** 書き込みを蓄える。value が null の場合は削除する。 */
-        suspend fun write(key: ByteArray, value: ByteArray?) = lock.withLock {
+        suspend fun write(key: ByteArray, value: ByteArray?) = withTxnLock {
             check(!sealing) { "Transaction has finished accepting operations" }
             require(value == null || value.size <= ConditionalBatchRequest.MAX_VALUE_BYTES)
             val target = checkedKey(key)
@@ -189,7 +206,7 @@ class KvTransactionCoordinator(
         }
 
         /** 版競合があれば false を返す。確定結果が不明な場合は同じ操作を再試行できる。 */
-        suspend fun commit(): Boolean = lock.withLock {
+        suspend fun commit(): Boolean = withTxnLock {
             sealing = true
             commitSealed()
         }
@@ -211,7 +228,15 @@ class KvTransactionCoordinator(
                         val batches = plan()
                         if (batches == null || batches.isEmpty()) {
                             val phase = if (batches == null) JournalPhase.ABORTED else JournalPhase.COMMITTED
-                            journal.update(id, current, JournalRecord(phase), gate)
+                            if (journal.update(id, current, JournalRecord(phase), gate)) {
+                                metrics?.incrementCounter(
+                                    if (phase == JournalPhase.ABORTED) {
+                                        RaftMetrics.TXN_ABORTED
+                                    } else {
+                                        RaftMetrics.TXN_COMMITTED
+                                    },
+                                )
+                            }
                         } else {
                             journal.update(id, current, JournalRecord(JournalPhase.EXECUTING, batches), gate)
                         }
@@ -222,7 +247,7 @@ class KvTransactionCoordinator(
         }
 
         /** 確定処理の開始前に破棄する。既に確定を開始していればその結果を返す。 */
-        suspend fun abort(): KvTransactionState = lock.withLock {
+        suspend fun abort(): KvTransactionState = withTxnLock {
             sealing = true
             checkNotNull(this@KvTransactionCoordinator.abort(id))
         }
@@ -280,7 +305,14 @@ class KvTransactionCoordinator(
             else -> error("Unexpected active transaction phase: ${record.phase}")
         }
         val nextRecord = if (next.complete) JournalRecord(next) else record.copy(phase = next)
-        journal.update(id, current, nextRecord, gate)
+        if (journal.update(id, current, nextRecord, gate)) {
+            when (next) {
+                JournalPhase.PREPARED -> metrics?.incrementCounter(RaftMetrics.TXN_PREPARED)
+                JournalPhase.COMMITTED -> metrics?.incrementCounter(RaftMetrics.TXN_COMMITTED)
+                JournalPhase.ABORTED -> metrics?.incrementCounter(RaftMetrics.TXN_ABORTED)
+                else -> Unit
+            }
+        }
     }
 
     /** 参加者への提案を並列に実行し、全件の完了を待ってから結果を返す。1件の失敗で他を打ち切らない。 */

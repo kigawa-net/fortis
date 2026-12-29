@@ -23,6 +23,9 @@ object RaftMetrics {
     /** presumed-abort で回復したトランザクション数（カウンタ）。 */
     const val TXN_RECOVERED = "raft.txn_recovered"
 
+    /** トランザクションロックの取得待ちが発生した回数（カウンタ）。 */
+    const val TXN_LOCK_WAITS = "raft.txn_lock_waits"
+
     /** 取得したスナップショット数（カウンタ）。 */
     const val SNAPSHOTS_TAKEN = "raft.snapshots_taken"
 

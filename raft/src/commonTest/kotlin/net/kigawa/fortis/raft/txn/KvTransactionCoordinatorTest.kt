@@ -2,10 +2,12 @@ package net.kigawa.fortis.raft.txn
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.io.fs.Fs
@@ -22,6 +24,9 @@ import net.kigawa.fortis.raft.log.FileRaftLog
 import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.log.RaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntry
+import net.kigawa.fortis.raft.metrics.FortisMetrics
+import net.kigawa.fortis.raft.metrics.InMemoryMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
 import net.kigawa.fortis.raft.runtime.RaftProposalNotLeaderException
 import net.kigawa.fortis.raft.runtime.RaftRuntime
@@ -55,6 +60,63 @@ class KvTransactionCoordinatorTest {
             RangeMetadata(KeyRange("right", byteArrayOf(10), null), epoch = 3),
         ),
     )
+
+    @Test
+    fun durableCoordinatorCountsPreparedCommitAndAbort() = runTest {
+        val cluster = cluster()
+        try {
+            val metrics = InMemoryMetrics()
+            val coordinator = cluster.coordinator(metrics)
+
+            val multi = coordinator.begin()
+            multi.write(first, old)
+            multi.write(remote, updated)
+            assertTrue(multi.commit())
+
+            val open = coordinator.begin()
+            open.write(first, updated)
+            assertEquals(KvTransactionState.ABORTED, open.abort())
+
+            val snapshot = metrics.snapshot()
+            assertEquals(1L, snapshot.counters[RaftMetrics.TXN_PREPARED])
+            assertEquals(1L, snapshot.counters[RaftMetrics.TXN_COMMITTED])
+            assertEquals(1L, snapshot.counters[RaftMetrics.TXN_ABORTED])
+        } finally {
+            cluster.stop()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun concurrentOperationCountsTransactionLockWait() = runTest {
+        val cluster = cluster()
+        try {
+            val metrics = InMemoryMetrics()
+            val coordinator = cluster.coordinator(metrics)
+            val txn = coordinator.begin()
+            txn.write(first, old)
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            cluster.journal.log.beforeAppend = { entry ->
+                if (entry.journalPhase() == JournalPhase.EXECUTING) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+            }
+
+            val commit = async { txn.commit() }
+            entered.await()
+            val contender = async { runCatching { txn.write(second, updated) } }
+            runCurrent()
+            release.complete(Unit)
+            assertTrue(commit.await())
+            contender.await()
+
+            assertEquals(1L, metrics.snapshot().counters[RaftMetrics.TXN_LOCK_WAITS])
+        } finally {
+            cluster.stop()
+        }
+    }
 
     @Test
     fun singleRangeWritesUseOneBatchAndOneVersion() = runTest {
@@ -670,8 +732,8 @@ class KvTransactionCoordinatorTest {
     }
 
     private inner class Cluster(val left: Node, val right: Node, val journal: Node) {
-        fun coordinator() = KvTransactionCoordinator(
-            table, mapOf("left" to left.runtime, "right" to right.runtime), journal.runtime,
+        fun coordinator(metrics: FortisMetrics? = null) = KvTransactionCoordinator(
+            table, mapOf("left" to left.runtime, "right" to right.runtime), journal.runtime, metrics,
         )
 
         suspend fun stop() {
