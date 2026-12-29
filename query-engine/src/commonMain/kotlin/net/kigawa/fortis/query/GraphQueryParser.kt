@@ -8,7 +8,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
  * 宣言的クエリ言語のパーサ（構文は docs/query-language.md）。
  *
  * - キーワードは大文字小文字を区別しない
- * - 文字列リテラルと Key の中身は区別する（UTF-8）
+ * - 文字列リテラルと Key の中身は区別する（UTF-8）。KEY と ATTR EQ では `\xNN` で任意の 1 バイトを書ける
  * - 節（DIRECTION / TYPE / MAXDEPTH / LIMIT / ATTR / WEIGHTED）は任意の順で書けるが、同じ節は 1 回だけ
  */
 object GraphQueryParser {
@@ -75,7 +75,7 @@ private class Parser(private val text: String) {
                     val predicatePos = peekPosition()
                     attribute = when (val predicate = readWord("attribute predicate").uppercase()) {
                         "EXISTS" -> AttributePredicate.Exists
-                        "EQ" -> AttributePredicate.Equals(readString().encodeToByteArray())
+                        "EQ" -> AttributePredicate.Equals(readBytes())
                         else -> throw QuerySyntaxException("unknown attribute predicate: $predicate", predicatePos)
                     }
                 }
@@ -104,8 +104,7 @@ private class Parser(private val text: String) {
             expectKeyword("NS")
             namespace = readInteger("namespace ID")
         }
-        val key = readString()
-        return KeyRef(NamespaceId(namespace), key.encodeToByteArray())
+        return KeyRef(NamespaceId(namespace), readBytes())
     }
 
     private fun expectKeyword(keyword: String) {
@@ -155,14 +154,10 @@ private class Parser(private val text: String) {
         return value.toInt()
     }
 
-    /** ダブルクォート文字列。エスケープは `\" \\ \n \r \t \uXXXX`。 */
+    /** ダブルクォート文字列（TYPE 用）。エスケープは `\" \\ \n \r \t \uXXXX`（`\xNN` は不可）。 */
     private fun readString(): String {
         skipWhitespace()
-        val start = offset
-        if (offset >= text.length || text[offset] != '"') {
-            throw QuerySyntaxException("expected string literal", start)
-        }
-        offset++
+        val start = requireQuoteStart()
         val result = StringBuilder()
         while (true) {
             if (offset >= text.length) {
@@ -171,32 +166,7 @@ private class Parser(private val text: String) {
             val char = text[offset++]
             when (char) {
                 '"' -> return result.toString()
-                '\\' -> {
-                    if (offset >= text.length) {
-                        throw QuerySyntaxException("unterminated escape sequence", offset)
-                    }
-                    val escapePos = offset - 1
-                    when (val escape = text[offset++]) {
-                        '"' -> result.append('"')
-                        '\\' -> result.append('\\')
-                        'n' -> result.append('\n')
-                        'r' -> result.append('\r')
-                        't' -> result.append('\t')
-                        'u' -> {
-                            if (offset + 4 > text.length) {
-                                throw QuerySyntaxException("incomplete \\u escape", escapePos)
-                            }
-                            var code = 0
-                            repeat(4) {
-                                val digit = text[offset++].digitToIntOrNull(16)
-                                    ?: throw QuerySyntaxException("invalid \\u escape", escapePos)
-                                code = code * 16 + digit
-                            }
-                            result.append(code.toChar())
-                        }
-                        else -> throw QuerySyntaxException("unknown escape: \\$escape", escapePos)
-                    }
-                }
+                '\\' -> readEscape(offset - 1, allowByteEscape = false, onChar = { result.append(it) }, onByte = { })
                 else -> {
                     if (char < ' ') {
                         throw QuerySyntaxException("control character in string literal", offset - 1)
@@ -204,6 +174,110 @@ private class Parser(private val text: String) {
                     result.append(char)
                 }
             }
+        }
+    }
+
+    /**
+     * ダブルクォートのバイトリテラル（KEY と ATTR EQ 用）。
+     * 通常文字・文字エスケープは UTF-8 バイト列に、`\xNN` はそのまま 1 バイトになる。
+     */
+    private fun readBytes(): ByteArray {
+        skipWhitespace()
+        val start = requireQuoteStart()
+        val bytes = ArrayList<Byte>()
+        val chars = StringBuilder()
+        fun flushChars() {
+            if (chars.isNotEmpty()) {
+                for (byte in chars.toString().encodeToByteArray()) bytes.add(byte)
+                chars.clear()
+            }
+        }
+        while (true) {
+            if (offset >= text.length) {
+                throw QuerySyntaxException("unterminated string literal", start)
+            }
+            val char = text[offset++]
+            when (char) {
+                '"' -> {
+                    flushChars()
+                    return bytes.toByteArray()
+                }
+                '\\' -> readEscape(
+                    escapePos = offset - 1,
+                    allowByteEscape = true,
+                    onChar = { chars.append(it) },
+                    onByte = {
+                        flushChars()
+                        bytes.add(it)
+                    },
+                )
+                else -> {
+                    if (char < ' ') {
+                        throw QuerySyntaxException("control character in string literal", offset - 1)
+                    }
+                    chars.append(char)
+                }
+            }
+        }
+    }
+
+    /** 開きダブルクォートを消費して、その位置を返す。 */
+    private fun requireQuoteStart(): Int {
+        val start = offset
+        if (offset >= text.length || text[offset] != '"') {
+            throw QuerySyntaxException("expected string literal", start)
+        }
+        offset++
+        return start
+    }
+
+    /**
+     * バックスラッシュの後のエスケープを読む。文字になるエスケープは [onChar]、
+     * `\xNN` は [onByte] へ渡す（[allowByteEscape] が false なら拒否）。
+     */
+    private fun readEscape(
+        escapePos: Int,
+        allowByteEscape: Boolean,
+        onChar: (Char) -> Unit,
+        onByte: (Byte) -> Unit,
+    ) {
+        if (offset >= text.length) {
+            throw QuerySyntaxException("unterminated escape sequence", escapePos)
+        }
+        when (val escape = text[offset++]) {
+            '"' -> onChar('"')
+            '\\' -> onChar('\\')
+            'n' -> onChar('\n')
+            'r' -> onChar('\r')
+            't' -> onChar('\t')
+            'u' -> {
+                if (offset + 4 > text.length) {
+                    throw QuerySyntaxException("incomplete \\u escape", escapePos)
+                }
+                var code = 0
+                repeat(4) {
+                    val digit = text[offset++].digitToIntOrNull(16)
+                        ?: throw QuerySyntaxException("invalid \\u escape", escapePos)
+                    code = code * 16 + digit
+                }
+                onChar(code.toChar())
+            }
+            'x' -> {
+                if (!allowByteEscape) {
+                    throw QuerySyntaxException("\\x escape is only valid for KEY and ATTR EQ", escapePos)
+                }
+                if (offset + 2 > text.length) {
+                    throw QuerySyntaxException("incomplete \\x escape", escapePos)
+                }
+                var value = 0
+                repeat(2) {
+                    val digit = text[offset++].digitToIntOrNull(16)
+                        ?: throw QuerySyntaxException("invalid \\x escape", escapePos)
+                    value = value * 16 + digit
+                }
+                onByte(value.toByte())
+            }
+            else -> throw QuerySyntaxException("unknown escape: \\$escape", escapePos)
         }
     }
 

@@ -121,7 +121,8 @@
 - ページング / ストリーミング: `GraphQuery.walkFlow`（BFS を 1 件ずつ流す `Flow`、打ち切りで残りをスキップ）と `breadthFirst` の共通化、`QueryExecutor.streamWalk`（LIMIT 適用）、`QueryExecutor.executePage` + `WalkCursor` / `WalkPage`（訪問順インデックスのステートレスなカーソル、LIMIT 尊重）。
 - 重み付き最短経路: `Edge.weight`（非負 `Long`、既定 1）を追加（`GraphEdgeRecordCodec` は既定 1 のとき従来と同じ payload、既定以外は末尾に 8 バイトを追加し後方互換で復号）。`GraphQuery.shortestPathWeighted`（Dijkstra、`MAXDEPTH` はホップ上限として深さごとに状態を分ける）と構文節 `WEIGHTED`（PATH のみ、`QueryResult.Path.totalWeight`）。
 - ページングセッション: `GraphQuery.walkSession` / `QueryExecutor.openWalk(plan)` → `WalkSession.nextPage(pageSize)`。訪問済み集合・キュー・発見済みバッファを保持してページごとに再走査しない（各頂点の展開は最大 1 回）。`WalkPage.next` は継続カーソル。
-- 残件: スナップショット一貫性のある読み取り（`GraphReader` 側で読み取り時点を固定する。探索状態は Session が保持済み）、集約・複合パターン、テキスト構文での任意バイナリ Key 表現（[query-language.md](query-language.md) §6）。
+- 任意バイナリ Key / 属性値リテラル: `KEY` と `ATTR EQ` のリテラルで `\xNN`（16 進 2 桁）エスケープを解釈する（通常文字は UTF-8、`\xNN` は生バイト。`TYPE` では不可）。
+- 残件: スナップショット一貫性のある読み取り（`GraphReader` 側で読み取り時点を固定する。探索状態は Session が保持済み）、集約・複合パターン（[query-language.md](query-language.md) §6）。
 
 ## #20 本文との差分注記
 

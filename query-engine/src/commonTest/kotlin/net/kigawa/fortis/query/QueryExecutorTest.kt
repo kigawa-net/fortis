@@ -388,6 +388,20 @@ class QueryExecutorTest {
     }
 
     @Test
+    fun hexEscapedKeysTraverseBinaryVertices() = runTest {
+        val engine = GraphEngine(MemoryEdgeStore())
+        val from = KeyRef(NamespaceId(0L), byteArrayOf(0xff.toByte(), 0x01))
+        val to = KeyRef(NamespaceId(0L), byteArrayOf(0x00, 0x7f))
+        engine.putEdge(Edge(EdgeId(1L), graph, from, to, "rel", null))
+
+        val result = assertIs<QueryResult.Walk>(
+            executor(engine).execute("GRAPH 1 WALK FROM KEY \"\\xff\\x01\" TYPE \"rel\""),
+        )
+        assertEquals(listOf(from, to), result.visits.map { it.vertex })
+        assertEquals(listOf(0, 1), result.visits.map { it.depth })
+    }
+
+    @Test
     fun runHelperExecutesAgainstGraphReader() = runTest {
         val result = assertIs<QueryResult.Walk>(
             QueryExecutor.run(chainGraph(), "GRAPH 1 WALK FROM KEY NS 1 \"a\" LIMIT 1"),

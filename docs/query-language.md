@@ -27,8 +27,10 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 - キーワードは大文字小文字を区別しない。文字列・Key の中身は区別する。
 - 空白・改行は自由。コメント構文はない。
 - `<string>` はダブルクォート。エスケープは `\"` `\\` `\n` `\r` `\t` `\uXXXX`。生の制御文字は不可。
-- `<key>` の中身は文字列の UTF-8 バイト列。`NS` は名前空間 ID（省略時 0）。
-  任意のバイナリ Key はテキスト構文では書けない（AST の `QueryPlan.Walk` / `QueryPlan.Path` を直接組み立てる）。
+  `KEY` と `ATTR EQ` のリテラルに限り `\xNN`（16 進 2 桁）で任意の 1 バイトを書ける
+  （`TYPE` では使えない）。
+- `<key>` の中身はリテラルのバイト列（通常文字は UTF-8、`\xNN` は生の 1 バイト）。`NS` は名前空間 ID（省略時 0）。
+  したがって任意のバイナリ Key をテキスト構文で書ける（例: `KEY "\xff\x01"`）。
 
 ## 3. セマンティクス
 
@@ -59,7 +61,7 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 - Edge の `attributeKey`（KV のキー参照）が指す値を `AttributeReader` で読み、
   条件を満たす Edge だけを辿る（WALK / PATH の両方に効く）。
 - `ATTR EXISTS`: `attributeKey` があり、KV に値が存在する（null でない）Edge。
-- `ATTR EQ "..."`: KV の値がリテラルの UTF-8 バイト列と完全一致する Edge。
+- `ATTR EQ "..."`: KV の値がリテラルのバイト列（UTF-8、`\xNN` で任意バイト）と完全一致する Edge。
   Value の形式は Fortis が強制しないため、条件は生バイト列の一致で定義する。
   JSON などの解釈は呼び出し側の `AttributeReader` の実装に委ねる。
 - `attributeKey` が無い Edge はどの条件にも一致しない。
@@ -127,8 +129,11 @@ GRAPH 1 WALK FROM KEY NS 7 "user/42" TYPE "follows" ATTR EQ "gold"
 GRAPH 1 PATH FROM KEY "a" TO KEY "d" WEIGHTED
 ```
 
+```text
+GRAPH 1 WALK FROM KEY "\xff\x01" TYPE "rel"
+```
+
 ## 6. 残件
 
 - スナップショット一貫性のある読み取り（Session / カーソルの探索状態は保持済み。残りは `GraphReader` 側で読み取り時点を固定すること）
 - 集約・複合パターン（SQL 非目標の方針と整合させる）
-- テキスト構文での任意バイナリ Key の表現

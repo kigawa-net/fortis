@@ -77,6 +77,9 @@ class GraphQueryParserTest {
             "GRAPH 1 WALK FROM KEY \"a\" ATTR EXISTS ATTR EQ \"x\"" to "duplicate clause",
             "GRAPH 1 WALK FROM KEY \"a\" WEIGHTED" to "WEIGHTED is only valid for PATH",
             "GRAPH 1 PATH FROM KEY \"a\" TO KEY \"b\" WEIGHTED WEIGHTED" to "duplicate clause",
+            "GRAPH 1 WALK FROM KEY \"\\xG1\"" to "invalid \\x escape",
+            "GRAPH 1 WALK FROM KEY \"\\x1" to "incomplete \\x escape",
+            "GRAPH 1 WALK FROM KEY \"a\" TYPE \"\\x41\"" to "\\x escape is only valid for KEY and ATTR EQ",
         )
         for ((text, expected) in cases) {
             val failure = assertFailsWith<QuerySyntaxException>(text) { GraphQueryParser.parse(text) }
@@ -119,6 +122,30 @@ class GraphQueryParserTest {
             GraphQueryParser.parse("GRAPH 1 PATH FROM KEY \"a\" TO KEY \"b\""),
         )
         assertFalse(plain.weighted)
+    }
+
+    @Test
+    fun hexEscapesProduceArbitraryKeyAndAttributeBytes() {
+        val plan = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 7 \"a\\x00\\xffb\" ATTR EQ \"\\xde\\xad\""),
+        )
+        assertContentEquals(
+            byteArrayOf('a'.code.toByte(), 0x00, 0xff.toByte(), 'b'.code.toByte()),
+            plan.start.key,
+        )
+        assertEquals(
+            AttributePredicate.Equals(byteArrayOf(0xde.toByte(), 0xad.toByte())),
+            plan.attribute,
+        )
+
+        // 文字と混在しても UTF-8 バイト列 + 生バイトになる
+        val mixed = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY \"あ\\x01い\""),
+        )
+        assertContentEquals(
+            "あ".encodeToByteArray() + byteArrayOf(0x01) + "い".encodeToByteArray(),
+            mixed.start.key,
+        )
     }
 
     @Test
