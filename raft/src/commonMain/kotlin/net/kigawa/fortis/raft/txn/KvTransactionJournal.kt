@@ -12,6 +12,7 @@ import net.kigawa.fortis.raft.batch.ConditionalBatchResponse
 import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.runtime.RaftRuntime
+import net.kigawa.fortis.storage.engine.mvcc.MvccScanResult
 
 internal class KvTransactionJournal(private val runtime: RaftRuntime) {
     private val client = ConditionalBatchClient(runtime)
@@ -24,6 +25,40 @@ internal class KvTransactionJournal(private val runtime: RaftRuntime) {
         val gate = gateOf(machine)
         val id = gate.value
         gate to if (id == null) Versioned(null, 0) else recordOf(machine, id)
+    }
+
+    /**
+     * ジャーナル内の全記録を、状態と最終 revision とともに返す。
+     * revision は GC 削除時の条件付き batch に使う。
+     */
+    suspend fun entries(): List<JournalRecordEntry> = read { machine ->
+        val revision = machine.latestRevision()
+        val entries = mutableListOf<JournalRecordEntry>()
+        var after: ByteArray? = null
+        while (true) {
+            val page = machine.scanPrefixAt(RECORD_PREFIX, revision, after, 256)
+            check(page is MvccScanResult.Page) { "Transaction journal revision $revision was compacted" }
+            for (entry in page.entries) {
+                val phase = JournalRecord.decode(entry.value).phase
+                val id = TxnId(entry.key.decodeToString().removePrefix(RECORD_PREFIX_TEXT))
+                entries += JournalRecordEntry(id, phase, entry.version)
+            }
+            if (!page.hasMore) break
+            after = page.entries.lastOrNull()?.key ?: break
+        }
+        entries
+    }
+
+    /** 記録を revision 条件付きで削除する。既に削除済みなら再送の受付記録を Applied として返す。 */
+    suspend fun deleteRecord(record: JournalRecordEntry): Boolean {
+        val key = recordKey(record.id)
+        val request = ConditionalBatchRequest(
+            JOURNAL_PRINCIPAL,
+            "journal-gc/${record.id.value}/${record.revision}",
+            listOf(KvCondition.RevisionEquals(key, record.revision)),
+            listOf(KvMutation.Delete(key)),
+        )
+        return client.submitFor(record.id, request)
     }
 
     suspend fun update(
@@ -66,10 +101,15 @@ internal class KvTransactionJournal(private val runtime: RaftRuntime) {
     private fun recordKey(id: TxnId) = "record/${id.value}".encodeToByteArray()
 
     private companion object {
+        const val RECORD_PREFIX_TEXT = "record/"
+        val RECORD_PREFIX = RECORD_PREFIX_TEXT.encodeToByteArray()
         val GATE = "active".encodeToByteArray()
         const val JOURNAL_PRINCIPAL = "fortis/kv-transaction-journal"
     }
 }
+
+/** GC 候補のトランザクション記録（状態と最終 revision）。 */
+internal data class JournalRecordEntry(val id: TxnId, val phase: JournalPhase, val revision: Long)
 
 internal data class Versioned<out T>(val value: T, val revision: Long)
 

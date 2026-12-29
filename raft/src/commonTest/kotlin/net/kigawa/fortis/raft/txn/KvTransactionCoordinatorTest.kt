@@ -1,8 +1,10 @@
 package net.kigawa.fortis.raft.txn
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -27,6 +29,7 @@ import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RangeMetadata
 import net.kigawa.fortis.raft.transport.LocalRaftTransport
 import net.kigawa.fortis.raft.vote.RaftVolatileState
+import net.kigawa.fortis.storage.engine.ByteArrayKey
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -321,6 +324,278 @@ class KvTransactionCoordinatorTest {
             assertEquals(KvTransactionRecord(txn.id, KvTransactionState.COMMITTED, true), recovery.record(txn.id))
             restarted.stop()
         }
+    }
+
+    @Test
+    fun collectGarbageRemovesOnlyCompletedRecordsAndKeepsRetention() = runTest {
+        val cluster = cluster()
+        val service = cluster.coordinator()
+        val committed = service.begin()
+        committed.write(first, old)
+        assertTrue(committed.commit())
+        val aborted = service.begin()
+        aborted.write(second, updated)
+        assertEquals(KvTransactionState.ABORTED, aborted.abort())
+        val inFlight = service.begin()
+        inFlight.write(remote, updated)
+
+        // 新しい完了済み 1 件だけ残し、古い完了済み記録を削除する。実行中は削除しない。
+        assertEquals(1, service.collectGarbage(retainCompleted = 1))
+        assertNull(service.record(committed.id))
+        assertEquals(KvTransactionRecord(aborted.id, KvTransactionState.ABORTED, true), service.record(aborted.id))
+        assertEquals(KvTransactionRecord(inFlight.id, KvTransactionState.IN_FLIGHT, false), service.record(inFlight.id))
+        assertContentEquals(old, cluster.left.machine.get(first))
+        assertNull(cluster.left.machine.get(second))
+        assertEquals(KvTransactionState.ABORTED, inFlight.abort())
+
+        // retainCompleted=0 で残りの完了済み記録も削除でき、再実行は無操作になる。
+        assertEquals(2, service.collectGarbage())
+        assertNull(service.record(aborted.id))
+        assertNull(service.record(inFlight.id))
+        assertEquals(0, service.collectGarbage())
+        assertNull(cluster.right.machine.get(remote))
+    }
+
+    @Test
+    fun collectedHandleFailsClosedWhileNewTransactionsStillWork() = runTest {
+        val cluster = cluster()
+        val service = cluster.coordinator()
+        val seed = service.begin()
+        seed.write(first, old)
+        assertTrue(seed.commit())
+        val done = service.begin()
+        done.write(first, updated)
+        assertTrue(done.commit())
+
+        assertEquals(2, service.collectGarbage())
+        assertNull(service.record(seed.id))
+        assertNull(service.record(done.id))
+        assertFailsWith<KvTransactionOutcomeUnknownException> { done.commit() }
+        assertNull(cluster.left.machine.get(second))
+
+        val next = service.begin()
+        assertContentEquals(updated, next.read(first))
+        next.write(second, updated)
+        assertTrue(next.commit())
+        assertContentEquals(updated, cluster.left.machine.get(second))
+        assertEquals(KvTransactionRecord(next.id, KvTransactionState.COMMITTED, true), service.record(next.id))
+    }
+
+    @Test
+    fun crossRangePrepareAndCommitRunInParallel() = runTest {
+        val cluster = cluster()
+        val txn = cluster.coordinator().begin()
+        txn.write(first, old)
+        txn.write(remote, old)
+
+        val leftPreparing = CompletableDeferred<Unit>()
+        val rightPrepared = CompletableDeferred<Unit>()
+        val releaseLeftPrepare = CompletableDeferred<Unit>()
+        val leftCommitting = CompletableDeferred<Unit>()
+        val rightCommitted = CompletableDeferred<Unit>()
+        val releaseLeftCommit = CompletableDeferred<Unit>()
+        cluster.left.log.beforeAppend = { entry ->
+            val request = (entry.command as? RaftCommand.ConditionalBatch)?.request
+            when (request?.mode) {
+                BatchMode.PREPARE -> {
+                    leftPreparing.complete(Unit)
+                    releaseLeftPrepare.await()
+                }
+                BatchMode.COMMIT_PREPARED -> {
+                    leftCommitting.complete(Unit)
+                    releaseLeftCommit.await()
+                }
+                else -> Unit
+            }
+        }
+        cluster.right.log.beforeAppend = { entry ->
+            val request = (entry.command as? RaftCommand.ConditionalBatch)?.request
+            when (request?.mode) {
+                BatchMode.PREPARE -> rightPrepared.complete(Unit)
+                BatchMode.COMMIT_PREPARED -> rightCommitted.complete(Unit)
+                else -> Unit
+            }
+        }
+
+        val committing = async { txn.commit() }
+        leftPreparing.await()
+        // 左の prepare がブロック中でも右の prepare が提案される。
+        rightPrepared.await()
+        releaseLeftPrepare.complete(Unit)
+        // 左の commit がブロック中でも右の commit が提案される。
+        leftCommitting.await()
+        rightCommitted.await()
+        releaseLeftCommit.complete(Unit)
+        assertTrue(committing.await())
+        assertContentEquals(old, cluster.left.machine.get(first))
+        assertContentEquals(old, cluster.right.machine.get(remote))
+    }
+
+    @Test
+    fun concurrentHistoryIsStrictSerializable() = runTest {
+        val cluster = cluster()
+        val service = cluster.coordinator()
+        val seed = service.begin()
+        seed.write(first, old)
+        seed.write(remote, old)
+        assertTrue(seed.commit())
+
+        val observations = mutableListOf<ObservedTxn>()
+        var order = 0L
+        suspend fun increment(key: ByteArray, writeOther: Boolean) {
+            val txn = service.begin()
+            val beginOrder = order++
+            val reads = mutableMapOf<ByteArrayKey, ByteArray?>()
+            val writes = mutableMapOf<ByteArrayKey, ByteArray?>()
+            val keyRef = ByteArrayKey(key.copyOf())
+            val observed = txn.read(key)?.copyOf()
+            reads[keyRef] = observed
+            val next = byteArrayOf(((observed?.single() ?: 0) + 1).toByte())
+            writes[keyRef] = next
+            txn.write(key, next)
+            if (writeOther) {
+                val other = if (key.contentEquals(first)) remote else first
+                val otherRef = ByteArrayKey(other.copyOf())
+                val otherObserved = txn.read(other)?.copyOf()
+                reads[otherRef] = otherObserved
+                val otherNext = byteArrayOf(((otherObserved?.single() ?: 0) + 1).toByte())
+                writes[otherRef] = otherNext
+                txn.write(other, otherNext)
+            }
+            val committed = txn.commit()
+            val endOrder = order++
+            if (committed) {
+                observations += ObservedTxn(txn.id.value, beginOrder, endOrder, reads, writes)
+            }
+        }
+
+        List(6) { index ->
+            async { increment(if (index % 2 == 0) first else remote, index >= 4) }
+        }.awaitAll()
+        assertTrue(observations.isNotEmpty())
+        val checker = TransactionHistoryChecker(
+            mapOf(
+                ByteArrayKey(first.copyOf()) to old,
+                ByteArrayKey(remote.copyOf()) to old,
+            ),
+        )
+        assertTrue(checker.isStrictSerializable(observations))
+
+        // 存在しないキーの読み取りを捏造した履歴は拒否される。
+        val tampered = observations.map { txn ->
+            if (txn === observations.first()) {
+                ObservedTxn(
+                    txn.id,
+                    txn.beginOrder,
+                    txn.endOrder,
+                    txn.reads + (ByteArrayKey(second.copyOf()) to updated),
+                    txn.writes,
+                )
+            } else {
+                txn
+            }
+        }
+        assertFalse(checker.isStrictSerializable(tampered))
+    }
+
+    @Test
+    fun collectGarbageCanReclaimAbandonedOpenRecordsWithRevisionCutoff() = runTest {
+        val cluster = cluster()
+        val service = cluster.coordinator()
+        val abandoned = service.begin()
+        abandoned.write(first, old)
+        val keep = service.begin()
+        val abandonedRevision = cluster.journal.machine.versionOf(
+            "record/${abandoned.id.value}".encodeToByteArray(),
+        )
+        val keepRevision = cluster.journal.machine.versionOf(
+            "record/${keep.id.value}".encodeToByteArray(),
+        )
+        assertEquals(0, service.collectGarbage(openBeforeRevision = abandonedRevision - 1))
+        assertEquals(KvTransactionRecord(abandoned.id, KvTransactionState.IN_FLIGHT, false), service.record(abandoned.id))
+
+        assertEquals(1, service.collectGarbage(openBeforeRevision = abandonedRevision))
+        assertNull(service.record(abandoned.id))
+        assertEquals(KvTransactionRecord(keep.id, KvTransactionState.IN_FLIGHT, false), service.record(keep.id))
+        assertFailsWith<KvTransactionOutcomeUnknownException> { abandoned.commit() }
+        assertNull(cluster.left.machine.get(first))
+        assertEquals(KvTransactionState.ABORTED, keep.abort())
+        assertTrue(abandonedRevision < keepRevision)
+    }
+
+    @Test
+    fun collectedRecordsStayRemovedAfterRestart() {
+        runTest {
+            withRaftFiles { prefix ->
+                val original = cluster(prefix)
+                val service = original.coordinator()
+                val txn = service.begin()
+                txn.write(first, updated)
+                txn.write(remote, updated)
+                assertTrue(txn.commit())
+                assertEquals(1, service.collectGarbage())
+                assertNull(service.record(txn.id))
+                original.stop()
+
+                val restarted = cluster(prefix)
+                val recovery = restarted.coordinator()
+                assertNull(recovery.record(txn.id))
+                assertContentEquals(updated, restarted.left.machine.get(first))
+                assertContentEquals(updated, restarted.right.machine.get(remote))
+                val next = recovery.begin()
+                assertContentEquals(updated, next.read(first))
+                next.write(second, old)
+                assertTrue(next.commit())
+                assertContentEquals(old, restarted.left.machine.get(second))
+                restarted.stop()
+            }
+        }
+    }
+
+    @Test
+    fun collectGarbageKeepsExecutingTransactionAndActiveRecordReportsIt() = runTest {
+        val cluster = cluster()
+        val service = cluster.coordinator()
+        val txn = service.begin()
+        txn.write(first, old)
+        txn.write(remote, old)
+
+        val leftPreparing = CompletableDeferred<Unit>()
+        val releaseLeft = CompletableDeferred<Unit>()
+        cluster.left.log.beforeAppend = { entry ->
+            val request = (entry.command as? RaftCommand.ConditionalBatch)?.request
+            if (request?.mode == BatchMode.PREPARE) {
+                leftPreparing.complete(Unit)
+                releaseLeft.await()
+            }
+        }
+        val committing = async { txn.commit() }
+        leftPreparing.await()
+        val executing = service.activeRecord()
+        assertEquals(txn.id, executing?.id)
+        assertEquals(KvTransactionState.IN_FLIGHT, executing?.state)
+        assertEquals(0, service.collectGarbage())
+        assertEquals(executing, service.activeRecord())
+        releaseLeft.complete(Unit)
+        assertTrue(committing.await())
+        assertNull(service.activeRecord())
+        assertEquals(KvTransactionRecord(txn.id, KvTransactionState.COMMITTED, true), service.record(txn.id))
+        assertEquals(1, service.collectGarbage())
+        assertNull(service.record(txn.id))
+    }
+
+    @Test
+    fun perRangeAccessedKeyLimitIsEnforcedBeforeCommit() = runTest {
+        val cluster = cluster()
+        val txn = cluster.coordinator().begin()
+        for (index in 0 until 64) {
+            txn.write(byteArrayOf(1, index.toByte()), old)
+        }
+        val overflow = byteArrayOf(1, 64.toByte())
+        assertFailsWith<IllegalArgumentException> { txn.write(overflow, old) }
+        assertFailsWith<IllegalArgumentException> { txn.read(overflow) }
+        assertTrue(txn.commit())
+        assertContentEquals(old, cluster.left.machine.get(byteArrayOf(1, 63.toByte())))
     }
 
     private fun RaftLogEntry.journalPhase(): JournalPhase? {

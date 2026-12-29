@@ -1,5 +1,9 @@
 package net.kigawa.fortis.raft.txn
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.raft.StorageEngineStateMachine
@@ -61,8 +65,57 @@ class KvTransactionCoordinator(
         }
     }
 
-    /** Raft の記録から状態を照会する。 */
+    /**
+     * Raft の記録から状態を照会する。
+     * GC で削除された完了済みの記録は null になる（結果不明として扱うこと）。
+     */
     suspend fun record(id: TxnId): KvTransactionRecord? = journal.record(id).value?.view(id)
+
+    /** 現在確定処理中（gate が指す）トランザクションの状態。処理中がなければ null。 */
+    suspend fun activeRecord(): KvTransactionRecord? {
+        val (gate, record) = journal.active()
+        val id = gate.value ?: return null
+        return record.value?.view(id)
+    }
+
+    /**
+     * トランザクション記録を GC する。
+     *
+     * - 完了済み（COMMITTED / ABORTED）は新しい順に [retainCompleted] 件を状態照会用に残す。
+     * - [openBeforeRevision] を指定すると、その journal revision 以前の OPEN 記録も削除する
+     *   （クライアントが応答不能になった未着手トランザクションの回収用。既定は残す）。
+     * - EXECUTING / PREPARED と gate が指す記録は削除しない。
+     * - 削除は revision 条件付きなので、同時に状態が進んだ記録は削除されない。
+     * - 参加グループ側の受付記録は冪等性のため削除しない。
+     * - 削除済み ID に対する [record] は null、[Transaction.commit] は
+     *   [KvTransactionOutcomeUnknownException] を返す。
+     *
+     * @return この呼び出しで削除した記録数。
+     */
+    suspend fun collectGarbage(
+        retainCompleted: Int = 0,
+        openBeforeRevision: Long? = null,
+    ): Int {
+        require(retainCompleted >= 0) { "retainCompleted must not be negative" }
+        require(openBeforeRevision == null || openBeforeRevision >= 0) {
+            "openBeforeRevision must not be negative"
+        }
+        val entries = journal.entries()
+        val completed = entries
+            .filter { it.phase.complete }
+            .sortedByDescending { it.revision }
+            .drop(retainCompleted)
+        val staleOpen = if (openBeforeRevision == null) {
+            emptyList()
+        } else {
+            entries.filter { it.phase == JournalPhase.OPEN && it.revision <= openBeforeRevision }
+        }
+        var removed = 0
+        for (record in completed + staleOpen) {
+            if (journal.deleteRecord(record)) removed += 1
+        }
+        return removed
+    }
 
     /** 中断した確定処理を再開し、全参加者への適用まで進める。 */
     suspend fun recover(): KvTransactionRecord? {
@@ -108,10 +161,15 @@ class KvTransactionCoordinator(
             val route = router.routeWithEpoch(target.bytes)
             val access = accesses.getOrPut(route, ::Accesses)
             if (target in access.writes) return access.writes.getValue(target)?.copyOf()
+            if (target !in access.keys) {
+                require(access.keys.size < ConditionalBatchRequest.MAX_ITEMS) {
+                    "Too many accessed keys in range ${route.rangeId.value}: limit ${ConditionalBatchRequest.MAX_ITEMS}"
+                }
+                access.keys += target
+            }
             val value = ranges.getValue(route.rangeId.value).linearizableRead { machine ->
                 (machine as StorageEngineStateMachine).getAt(target.bytes, snapshots.getValue(route.rangeId.value))
             }
-            access.keys += target
             value?.copyOf()
         }
 
@@ -121,7 +179,12 @@ class KvTransactionCoordinator(
             require(value == null || value.size <= ConditionalBatchRequest.MAX_VALUE_BYTES)
             val target = checkedKey(key)
             val access = accesses.getOrPut(router.routeWithEpoch(target.bytes), ::Accesses)
-            access.keys += target
+            if (target !in access.writes && target !in access.keys) {
+                require(access.keys.size < ConditionalBatchRequest.MAX_ITEMS) {
+                    "Too many accessed keys in a range: limit ${ConditionalBatchRequest.MAX_ITEMS}"
+                }
+                access.keys += target
+            }
             access.writes[target] = value?.copyOf()
         }
 
@@ -134,7 +197,8 @@ class KvTransactionCoordinator(
         private suspend fun commitSealed(): Boolean {
             while (true) {
                 val current = journal.record(id)
-                when (checkNotNull(current.value).phase) {
+                val stored = current.value ?: throw KvTransactionOutcomeUnknownException(id)
+                when (stored.phase) {
                     JournalPhase.COMMITTED -> return true
                     JournalPhase.ABORTED -> return false
                     JournalPhase.OPEN -> {
@@ -198,13 +262,19 @@ class KvTransactionCoordinator(
             JournalPhase.EXECUTING -> execute(id, record.batches)
             JournalPhase.PREPARED -> JournalPhase.COMMIT_DECIDED
             JournalPhase.COMMIT_DECIDED -> {
-                for (batch in record.batches) {
-                    if (batch.request.mutations.isEmpty()) continue
-                    val commit = batch.request.withMode(id.value, BatchMode.COMMIT_PREPARED)
-                    check(clients.getValue(batch.rangeId).submitFor(id, commit)) {
-                        "A prepared transaction must accept its commit decision"
-                    }
-                }
+                val results = fanOut(
+                    record.batches
+                        .filter { it.request.mutations.isNotEmpty() }
+                        .map { batch ->
+                            {
+                                val commit = batch.request.withMode(id.value, BatchMode.COMMIT_PREPARED)
+                                check(clients.getValue(batch.rangeId).submitFor(id, commit)) {
+                                    "A prepared transaction must accept its commit decision"
+                                }
+                            }
+                        },
+                )
+                results.firstOrNull { it.isFailure }?.getOrThrow()
                 JournalPhase.COMMITTED
             }
             else -> error("Unexpected active transaction phase: ${record.phase}")
@@ -213,17 +283,37 @@ class KvTransactionCoordinator(
         journal.update(id, current, nextRecord, gate)
     }
 
+    /** 参加者への提案を並列に実行し、全件の完了を待ってから結果を返す。1件の失敗で他を打ち切らない。 */
+    private suspend fun <T> fanOut(tasks: List<suspend () -> T>): List<Result<T>> = supervisorScope {
+        tasks.map { task ->
+            async {
+                try {
+                    Result.success(task())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    Result.failure(failure)
+                }
+            }
+        }.awaitAll()
+    }
+
     private suspend fun execute(id: TxnId, batches: List<RangeBatch>): JournalPhase {
         if (batches.size == 1) {
             val batch = batches.single()
             val applied = clients.getValue(batch.rangeId).submitFor(id, batch.request)
             return if (applied) JournalPhase.COMMITTED else JournalPhase.ABORTED
         }
-        for (batch in batches) {
-            val prepare = batch.request.withMode(id.value + PREPARED_BATCH_SUFFIX, BatchMode.PREPARE)
-            if (!clients.getValue(batch.rangeId).submitFor(id, prepare)) return JournalPhase.ABORTED
-        }
-        return JournalPhase.PREPARED
+        val results = fanOut(
+            batches.map { batch ->
+                {
+                    val prepare = batch.request.withMode(id.value + PREPARED_BATCH_SUFFIX, BatchMode.PREPARE)
+                    clients.getValue(batch.rangeId).submitFor(id, prepare)
+                }
+            },
+        )
+        results.firstOrNull { it.isFailure }?.getOrThrow()
+        return if (results.all { it.getOrThrow() }) JournalPhase.PREPARED else JournalPhase.ABORTED
     }
 
     private fun checkRoute(batch: RangeBatch) {
