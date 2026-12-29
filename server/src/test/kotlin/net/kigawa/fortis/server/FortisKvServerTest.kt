@@ -20,6 +20,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -108,6 +109,51 @@ class FortisKvServerTest {
                 client.call(NODE_ID, KvRequest.GetWithRevision("g1", key)),
             )
             assertEquals(KvErrorCode.PERMISSION_DENIED, error.code)
+        } finally {
+            client.close()
+            server.close()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rangeScanIsAvailableOverPublicApi() = runBlocking {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        val server = start(directory, ca, cert, privateKey)
+        val client = client(server, certificates)
+        try {
+            val secondKey = "recl/v1/t/tenant-a/c/2".encodeToByteArray()
+            val batch = KvConditionalBatch(
+                conditions = emptyList(),
+                mutations = listOf(
+                    KvMutation.Put(key, value),
+                    KvMutation.Put(secondKey, "payload2".encodeToByteArray()),
+                ),
+            )
+            assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.Submit("s1", batch)))
+
+            val first = assertIs<KvResponse.RangeScanPage>(
+                client.call(
+                    NODE_ID,
+                    KvRequest.RangeScan("r1", null, null, byteArrayOf(), null, null, 1),
+                ),
+            )
+            assertEquals(1, first.entries.size)
+            assertEquals("default", first.entries.single().rangeId)
+            assertContentEquals(key, first.entries.single().key)
+            val cursor = assertNotNull(first.nextCursor)
+
+            val second = assertIs<KvResponse.RangeScanPage>(
+                client.call(
+                    NODE_ID,
+                    KvRequest.RangeScan("r2", null, null, byteArrayOf(), null, cursor, 1),
+                ),
+            )
+            assertEquals(1, second.entries.size)
+            assertContentEquals(secondKey, second.entries.single().key)
+            assertEquals(null, second.nextCursor)
         } finally {
             client.close()
             server.close()

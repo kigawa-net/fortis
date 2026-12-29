@@ -55,7 +55,7 @@
 - split のデータ複製とルーティング切替は `RangeSplitMigrator`（Meta split 前の移行 + 切替 + retire）で実装済み。プロセスをまたぐ fence は `MetaRaft.beginSplit` で配信済み。
 - merge（split の逆）は `RangeMergeMigrator` と `MetaRaft.beginMerge` / `merge` で実装済み（MERGING で fence → 移行 → 原子 merge → 左右を retire）。
 - Node・レンジごとの永続ストレージ名前空間（`RaftStorageNamespace` / `GroupStorageNamespace`）を追加し、複数レンジの独立状態が再起動後にスナップショット＋ログ再生で復元されることを `MultiRangePersistenceRestartTest` で検証。
-- 複数 Range 横断 scan（`MultiRangeScanClient`）を MVP 実装。グループ別固定 revision のカーソルでページングし、compact 失効・epoch 変更・不正カーソルは fail closed（[multi-range-scan-contract.md](multi-range-scan-contract.md)）。公開 KV API は `RangeScan` 型・codec・`MultiRangeKvService` を実装済みで、`FortisKvServer` への配線は未実装。
+- 複数 Range 横断 scan（`MultiRangeScanClient`）を MVP 実装。グループ別固定 revision のカーソルでページングし、compact 失効・epoch 変更・不正カーソルは fail closed（[multi-range-scan-contract.md](multi-range-scan-contract.md)）。公開 KV API は `RangeScan` 型・codec・`MultiRangeKvService` を実装し、`FortisKvServer` では単一 Group を既定レンジ `default` として応答可能。複数レンジ構成のサーバ配線は未実装。
 
 ### Phase 5 — Meta Raft (#23): 完了
 

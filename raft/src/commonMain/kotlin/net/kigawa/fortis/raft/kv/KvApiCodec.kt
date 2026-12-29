@@ -17,11 +17,13 @@ object KvApiCodec {
     const val MAX_PAYLOAD_LENGTH: Int = 16 * 1024 * 1024
     const val MAX_REASON_BYTES: Int = 1024
     private const val MAX_CURSOR_BYTES: Int = 8 * 1024
+    private const val MAX_RANGE_REVISIONS: Int = 4096
 
     private const val REQUEST_GET_WITH_REVISION: Byte = 1
     private const val REQUEST_SUBMIT: Byte = 2
     private const val REQUEST_LOOKUP: Byte = 3
     private const val REQUEST_SCAN: Byte = 4
+    private const val REQUEST_RANGE_SCAN: Byte = 5
 
     private const val RESPONSE_VALUE: Byte = 16
     private const val RESPONSE_ABSENT: Byte = 17
@@ -36,6 +38,11 @@ object KvApiCodec {
     private const val RESPONSE_UNSUPPORTED: Byte = 26
     private const val RESPONSE_UNAVAILABLE: Byte = 27
     private const val RESPONSE_ERROR: Byte = 28
+    private const val RESPONSE_RANGE_SCAN_PAGE: Byte = 29
+    private const val RESPONSE_RANGE_REVISION_COMPACTED: Byte = 30
+    private const val RESPONSE_RANGE_REVISION_UNAVAILABLE: Byte = 31
+    private const val RESPONSE_RANGE_UNAVAILABLE: Byte = 32
+    private const val RESPONSE_INVALID_RANGE_CHANGE: Byte = 33
 
     private const val OUTCOME_APPLIED: Byte = 1
     private const val OUTCOME_REJECTED: Byte = 2
@@ -81,6 +88,39 @@ object KvApiCodec {
                 }
                 writer.int(request.pageSize)
             }
+
+            is KvRequest.RangeScan -> {
+                writer.byte(REQUEST_RANGE_SCAN)
+                writeNullableBytes(writer, request.startInclusive)
+                writeNullableBytes(writer, request.endExclusive)
+                writer.bytes(request.prefix)
+                val revisions = request.readRevisions
+                if (revisions == null) {
+                    writer.int(-1)
+                } else {
+                    require(revisions.size <= MAX_RANGE_REVISIONS) {
+                        "too many readRevisions: ${revisions.size}"
+                    }
+                    writer.int(revisions.size)
+                    for ((rangeId, revision) in revisions) {
+                        require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                        require(revision >= 0) { "readRevision must not be negative" }
+                        writer.string(rangeId)
+                        writer.long(revision)
+                    }
+                }
+                val cursor = request.cursor
+                if (cursor == null) {
+                    writer.byte(0)
+                } else {
+                    require(cursor.size <= KvRequest.RangeScan.MAX_RANGE_SCAN_CURSOR_BYTES) {
+                        "range scan cursor is too large"
+                    }
+                    writer.byte(1)
+                    writer.bytes(cursor)
+                }
+                writer.int(request.pageSize)
+            }
         }
         return checked(writer)
     }
@@ -119,6 +159,45 @@ object KvApiCodec {
                     "pageSize must be in 1..${KvRequest.Scan.MAX_SCAN_PAGE_SIZE}"
                 }
                 KvRequest.Scan(requestId, prefix, readRevision, cursor, pageSize)
+            }
+
+            REQUEST_RANGE_SCAN -> {
+                val startInclusive = readNullableBytes(reader)
+                val endExclusive = readNullableBytes(reader)
+                val prefix = reader.bytes()
+                require(prefix.size <= ConditionalBatchRequest.MAX_KEY_BYTES) {
+                    "prefix exceeds ${ConditionalBatchRequest.MAX_KEY_BYTES} bytes"
+                }
+                val revisionCount = reader.int()
+                val readRevisions: Map<String, Long>? = when {
+                    revisionCount == -1 -> null
+                    revisionCount in 0..MAX_RANGE_REVISIONS -> buildMap {
+                        repeat(revisionCount) {
+                            val rangeId = reader.string()
+                            require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                            val revision = reader.long()
+                            require(revision >= 0) { "readRevision must not be negative" }
+                            require(put(rangeId, revision) == null) { "duplicate rangeId in readRevisions: $rangeId" }
+                        }
+                    }
+
+                    else -> throw IllegalArgumentException("Invalid readRevisions count: $revisionCount")
+                }
+                val cursor = when (reader.byte()) {
+                    0.toByte() -> null
+                    1.toByte() -> reader.bytes().also {
+                        require(it.size <= KvRequest.RangeScan.MAX_RANGE_SCAN_CURSOR_BYTES) {
+                            "range scan cursor is too large"
+                        }
+                    }
+
+                    else -> throw IllegalArgumentException("Invalid cursor presence flag")
+                }
+                val pageSize = reader.int()
+                require(pageSize in 1..KvRequest.RangeScan.MAX_SCAN_PAGE_SIZE) {
+                    "pageSize must be in 1..${KvRequest.RangeScan.MAX_SCAN_PAGE_SIZE}"
+                }
+                KvRequest.RangeScan(requestId, startInclusive, endExclusive, prefix, readRevisions, cursor, pageSize)
             }
 
             else -> throw IllegalArgumentException("Unknown KV request kind: $tag")
@@ -173,6 +252,56 @@ object KvApiCodec {
             is KvResponse.RevisionCompacted -> {
                 writer.byte(RESPONSE_REVISION_COMPACTED)
                 writer.long(response.floor)
+            }
+
+            is KvResponse.RangeScanPage -> {
+                writer.byte(RESPONSE_RANGE_SCAN_PAGE)
+                writer.int(response.entries.size)
+                for (entry in response.entries) {
+                    writer.string(entry.rangeId)
+                    writer.bytes(entry.key)
+                    writer.bytes(entry.value)
+                    writer.long(entry.revision)
+                }
+                writer.int(response.revisions.size)
+                for ((rangeId, revision) in response.revisions) {
+                    writer.string(rangeId)
+                    writer.long(revision)
+                }
+                val cursor = response.nextCursor
+                if (cursor == null) {
+                    writer.byte(0)
+                } else {
+                    require(cursor.size <= KvRequest.RangeScan.MAX_RANGE_SCAN_CURSOR_BYTES) {
+                        "range scan cursor is too large"
+                    }
+                    writer.byte(1)
+                    writer.bytes(cursor)
+                }
+            }
+
+            is KvResponse.RangeRevisionCompacted -> {
+                writer.byte(RESPONSE_RANGE_REVISION_COMPACTED)
+                writer.string(response.rangeId)
+                writer.long(response.floor)
+            }
+
+            is KvResponse.RangeRevisionUnavailable -> {
+                writer.byte(RESPONSE_RANGE_REVISION_UNAVAILABLE)
+                writer.string(response.rangeId)
+                writer.long(response.revision)
+                writer.long(response.latest)
+            }
+
+            is KvResponse.RangeUnavailable -> {
+                writer.byte(RESPONSE_RANGE_UNAVAILABLE)
+                writer.string(response.rangeId)
+                writer.string(requireReason(response.reason))
+            }
+
+            is KvResponse.InvalidRangeChange -> {
+                writer.byte(RESPONSE_INVALID_RANGE_CHANGE)
+                writer.string(response.rangeId)
             }
 
             is KvResponse.InvalidCursor -> {
@@ -244,6 +373,76 @@ object KvApiCodec {
             }
 
             RESPONSE_REVISION_COMPACTED -> KvResponse.RevisionCompacted(reader.long())
+            RESPONSE_RANGE_SCAN_PAGE -> {
+                val count = reader.int()
+                require(count in 0..KvRequest.RangeScan.MAX_SCAN_PAGE_SIZE) {
+                    "Invalid range scan entry count: $count"
+                }
+                val entries = List(count) {
+                    val rangeId = reader.string()
+                    require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                    val key = reader.bytes().also(::requireKey)
+                    val value = reader.bytes()
+                    require(value.size <= ConditionalBatchRequest.MAX_VALUE_BYTES) {
+                        "value exceeds ${ConditionalBatchRequest.MAX_VALUE_BYTES} bytes"
+                    }
+                    val revision = reader.long()
+                    require(revision >= 0) { "entry revision must not be negative" }
+                    KvRangeScanEntry(key, value, revision, rangeId)
+                }
+                val revisionCount = reader.int()
+                require(revisionCount in 0..MAX_RANGE_REVISIONS) {
+                    "Invalid range revisions count: $revisionCount"
+                }
+                val revisions = buildMap {
+                    repeat(revisionCount) {
+                        val rangeId = reader.string()
+                        require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                        val revision = reader.long()
+                        require(revision >= 0) { "range revision must not be negative" }
+                        require(put(rangeId, revision) == null) { "duplicate rangeId in revisions: $rangeId" }
+                    }
+                }
+                val cursor = when (reader.byte()) {
+                    0.toByte() -> null
+                    1.toByte() -> reader.bytes().also {
+                        require(it.size <= KvRequest.RangeScan.MAX_RANGE_SCAN_CURSOR_BYTES) {
+                            "range scan cursor is too large"
+                        }
+                    }
+
+                    else -> throw IllegalArgumentException("Invalid cursor presence flag")
+                }
+                KvResponse.RangeScanPage(entries, revisions, cursor)
+            }
+
+            RESPONSE_RANGE_REVISION_COMPACTED -> {
+                val rangeId = reader.string()
+                require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                KvResponse.RangeRevisionCompacted(rangeId, reader.long())
+            }
+
+            RESPONSE_RANGE_REVISION_UNAVAILABLE -> {
+                val rangeId = reader.string()
+                require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                val revision = reader.long()
+                val latest = reader.long()
+                require(revision >= 0 && latest >= 0) { "revision must not be negative" }
+                KvResponse.RangeRevisionUnavailable(rangeId, revision, latest)
+            }
+
+            RESPONSE_RANGE_UNAVAILABLE -> {
+                val rangeId = reader.string()
+                require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                KvResponse.RangeUnavailable(rangeId, reader.string().also(::requireReason))
+            }
+
+            RESPONSE_INVALID_RANGE_CHANGE -> {
+                val rangeId = reader.string()
+                require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                KvResponse.InvalidRangeChange(rangeId)
+            }
+
             RESPONSE_INVALID_CURSOR -> KvResponse.InvalidCursor(reader.string().also(::requireReason))
             RESPONSE_UNSUPPORTED -> KvResponse.Unsupported(reader.string().also(::requireReason))
             RESPONSE_UNAVAILABLE -> KvResponse.Unavailable(reader.string().also(::requireReason))
@@ -299,6 +498,21 @@ object KvApiCodec {
             else -> throw IllegalArgumentException("Unknown receipt outcome tag: $tag")
         }
         return KvReceipt(logIndex, outcome)
+    }
+
+    private fun writeNullableBytes(writer: BinaryWriter, value: ByteArray?) {
+        if (value == null) {
+            writer.byte(0)
+        } else {
+            writer.byte(1)
+            writer.bytes(value)
+        }
+    }
+
+    private fun readNullableBytes(reader: BinaryReader): ByteArray? = when (reader.byte()) {
+        0.toByte() -> null
+        1.toByte() -> reader.bytes()
+        else -> throw IllegalArgumentException("Invalid nullable bytes presence flag")
     }
 
     private fun requireIdentity(value: String) {

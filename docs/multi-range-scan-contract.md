@@ -111,11 +111,12 @@
 - Snapshot lease（#80）導入後の pin / renew / close と本 API の関係。
 - 複数グループの一貫した時間断面を提供する上位 API（#24 トランザクションとの統合）。
 
-## 9. 公開 KV API への接続案（未実装）
+## 9. 公開 KV API への接続（プロトコル型・サービス MVP 実装済み）
 
-現状の公開プロトコル（[kv-api-protocol.md](kv-api-protocol.md)）は単一 Group 前提で、
+公開プロトコル（[kv-api-protocol.md](kv-api-protocol.md)）は単一 Group 前提で、
 `KvRequest.Scan` は単一 Group の `RevisionScanClient` に接続している。
-複数 Range 横断 scan を公開する場合の最小案は次のとおり。
+複数 Range 横断 scan は `KvRequest.RangeScan` / `KvResponse.RangeScanPage` として
+型・バイナリ codec・`MultiRangeKvService` を実装した。`FortisKvServer` への配線は未実装。
 
 - リクエスト kind を追加する: `RangeScan`（request tag 5）。
   - `startInclusive?` / `endExclusive?` / `prefix` / `readRevisions?` / `cursor?` / `pageSize` を
@@ -124,12 +125,14 @@
 - レスポンス kind を追加する: `RangeScanPage`（response tag 29）。
   - `entries`（`key` / `value` / `revision` / `rangeId`）、グループ別 `revisions` map、
     `nextCursor?` を返す。
-  - 失敗は既存の `InvalidCursor` / `RevisionCompacted` / `Unavailable` / `Unsupported` に
-    加え、レンジ単位の情報を運ぶ `RangeRevisionCompacted` / `RangeRevisionUnavailable` /
-    `InvalidRangeChange` を追加する。
-- サーバ側は `RaftGroupManager` と、Meta snapshot から構築した現在の `MultiRaftRouter` を
-  保持し、`MultiRangeScanClient.scan(router, request)` に委譲する。現在の `FortisKvServer` は
-  単一 Group の Runtime しか保持しないため、複数 Group サーバ構成の導入後に接続する。
+  - 失敗は既存の `InvalidCursor` / `Unsupported` に加え、レンジ単位の情報を運ぶ
+    `RangeRevisionCompacted` / `RangeRevisionUnavailable` / `RangeUnavailable` /
+    `InvalidRangeChange` を追加した。
+- `MultiRangeKvService` が `RaftGroupManager` と渡された `MultiRaftRouter` を保持し、
+  `KvRequest.RangeScan` を `MultiRangeScanClient.scan(router, request)` に委譲する。
+  `FortisKvServer` は現在の単一 Group Runtime を既定レンジ `default`（全キー範囲）として
+  `RaftGroupManager` に登録し、`RangeScan` のみ `MultiRangeKvService` へ振り分ける。
+  複数レンジ構成のサーバ設定・配線は別段階。
 - 認可は既存 principal allow-list を適用する。サイズ上限は
   [kv-api-protocol.md](kv-api-protocol.md) 4.1 節に従うが、複数 Range カーソルは
   現行内部実装で最大 64 KiB のため、公開 API の cursor 上限（8 KiB）との整合を実装時に決める。

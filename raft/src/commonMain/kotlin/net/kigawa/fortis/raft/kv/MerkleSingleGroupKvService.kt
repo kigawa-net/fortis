@@ -52,6 +52,7 @@ class MerkleSingleGroupKvService(
                 is KvRequest.Submit -> submit(request)
                 is KvRequest.Lookup -> KvResponse.Unsupported("lookup is not supported by the merkle engine")
                 is KvRequest.Scan -> KvResponse.Unsupported("scan is not supported by the merkle engine")
+                is KvRequest.RangeScan -> KvResponse.Unsupported("range scan is not supported by the merkle engine")
             }
         } catch (cause: TimeoutCancellationException) {
             unavailable("TIMEOUT")

@@ -53,6 +53,7 @@ class SingleGroupKvService(
                 is KvRequest.Submit -> submit(principal, request)
                 is KvRequest.Lookup -> lookup(principal, request)
                 is KvRequest.Scan -> scan(request)
+                is KvRequest.RangeScan -> KvResponse.Unsupported("range scan requires a multi-range service")
             }
         } catch (cause: TimeoutCancellationException) {
             if (request is KvRequest.Submit) KvResponse.OutcomeUnknown else unavailable("TIMEOUT")

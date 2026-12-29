@@ -1,8 +1,10 @@
 package net.kigawa.fortis.raft.kv
 
 import net.kigawa.fortis.raft.batch.BatchOutcome
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
+import net.kigawa.fortis.raft.sharding.KeyOrder
 
 /**
  * クライアント向け KV API（unary）の要求。
@@ -62,6 +64,82 @@ sealed interface KvRequest {
 
         companion object {
             const val MAX_SCAN_PAGE_SIZE = 1000
+        }
+    }
+
+    /**
+     * 複数 Range 横断の scan を 1 ページ返す（docs/multi-range-scan-contract.md）。
+     *
+     * 初回は [readRevisions] を省略でき、対象レンジごとに線形化可能読み取りで revision を固定する。
+     * [cursor] と併用する場合は初回と同じ範囲・prefix を渡す。
+     */
+    class RangeScan(
+        override val requestId: String,
+        startInclusive: ByteArray?,
+        endExclusive: ByteArray?,
+        prefix: ByteArray,
+        readRevisions: Map<String, Long>?,
+        cursor: ByteArray?,
+        val pageSize: Int,
+    ) : KvRequest {
+        val startInclusive: ByteArray? = startInclusive?.copyOf()
+        val endExclusive: ByteArray? = endExclusive?.copyOf()
+        val prefix: ByteArray = prefix.copyOf()
+        val readRevisions: Map<String, Long>? = readRevisions?.toMap()
+        val cursor: ByteArray? = cursor?.copyOf()
+
+        init {
+            require(this.prefix.size <= ConditionalBatchRequest.MAX_KEY_BYTES) {
+                "prefix exceeds ${ConditionalBatchRequest.MAX_KEY_BYTES} bytes"
+            }
+            require(pageSize in 1..MAX_SCAN_PAGE_SIZE) {
+                "pageSize must be in 1..$MAX_SCAN_PAGE_SIZE"
+            }
+            if (this.startInclusive != null && this.endExclusive != null) {
+                require(KeyOrder.compare(this.startInclusive, this.endExclusive) <= 0) {
+                    "scan start must not exceed end"
+                }
+            }
+            this.readRevisions?.forEach { (rangeId, revision) ->
+                require(rangeId.isNotEmpty()) { "rangeId must not be empty" }
+                require(revision >= 0) { "readRevision must not be negative" }
+            }
+            require(this.cursor == null || this.cursor.size <= MAX_RANGE_SCAN_CURSOR_BYTES) {
+                "cursor exceeds $MAX_RANGE_SCAN_CURSOR_BYTES bytes"
+            }
+        }
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is RangeScan) return false
+            return requestId == other.requestId &&
+                startInclusive.sameAs(other.startInclusive) &&
+                endExclusive.sameAs(other.endExclusive) &&
+                prefix.contentEquals(other.prefix) &&
+                readRevisions == other.readRevisions &&
+                cursor.sameAs(other.cursor) &&
+                pageSize == other.pageSize
+        }
+
+        override fun hashCode(): Int {
+            var result = requestId.hashCode()
+            result = 31 * result + (startInclusive?.contentHashCode() ?: 0)
+            result = 31 * result + (endExclusive?.contentHashCode() ?: 0)
+            result = 31 * result + prefix.contentHashCode()
+            result = 31 * result + (readRevisions?.hashCode() ?: 0)
+            result = 31 * result + (cursor?.contentHashCode() ?: 0)
+            return 31 * result + pageSize
+        }
+
+        override fun toString(): String =
+            "RangeScan(requestId=$requestId, prefix=${prefix.size} bytes, pageSize=$pageSize)"
+
+        companion object {
+            const val MAX_SCAN_PAGE_SIZE = 1000
+            const val MAX_RANGE_SCAN_CURSOR_BYTES = 64 * 1024
+
+            private fun ByteArray?.sameAs(other: ByteArray?): Boolean =
+                if (this == null || other == null) this == null && other == null else contentEquals(other)
         }
     }
 }
@@ -132,6 +210,48 @@ sealed interface KvResponse {
     /** 指定 revision の版が GC で失われている。部分結果は返さない。 */
     data class RevisionCompacted(val floor: Long) : KvResponse
 
+    /** 複数 Range 横断 scan の 1 ページ。revisions はグループ別の固定 revision。 */
+    class RangeScanPage(
+        entries: List<KvRangeScanEntry>,
+        revisions: Map<String, Long>,
+        nextCursor: ByteArray?,
+    ) : KvResponse {
+        val entries: List<KvRangeScanEntry> = entries.toList()
+        val revisions: Map<String, Long> = revisions.toMap()
+        val nextCursor: ByteArray? = nextCursor?.copyOf()
+
+        override fun equals(other: Any?): Boolean = other is RangeScanPage &&
+            entries == other.entries &&
+            revisions == other.revisions &&
+            (nextCursor == null && other.nextCursor == null ||
+                nextCursor != null && other.nextCursor != null && nextCursor.contentEquals(other.nextCursor))
+
+        override fun hashCode(): Int {
+            var result = entries.hashCode()
+            result = 31 * result + revisions.hashCode()
+            return 31 * result + (nextCursor?.contentHashCode() ?: 0)
+        }
+
+        override fun toString(): String =
+            "RangeScanPage(entries=${entries.size}, revisions=$revisions, hasNext=${nextCursor != null})"
+    }
+
+    /** 指定レンジの固定 revision が GC で失われている。部分結果は返さない。 */
+    data class RangeRevisionCompacted(val rangeId: String, val floor: Long) : KvResponse
+
+    /** 指定レンジの固定 revision がまだ適用されていない。 */
+    data class RangeRevisionUnavailable(
+        val rangeId: String,
+        val revision: Long,
+        val latest: Long,
+    ) : KvResponse
+
+    /** 指定レンジの読み取りを確定できない。再試行可能。 */
+    data class RangeUnavailable(val rangeId: String, val reason: String) : KvResponse
+
+    /** カーソル取得後にレンジ構成または配置 epoch が変化した。 */
+    data class InvalidRangeChange(val rangeId: String) : KvResponse
+
     data class InvalidCursor(val reason: String) : KvResponse
 
     data class Unsupported(val reason: String) : KvResponse
@@ -188,6 +308,30 @@ data class KvScanEntry(val key: ByteArray, val value: ByteArray, val revision: L
     }
 
     override fun toString(): String = "KvScanEntry(key=${key.size} bytes, value=${value.size} bytes, revision=$revision)"
+}
+
+/** 複数 Range 横断 scan の 1 件。[revision] は [rangeId] グループの Raft log index。 */
+data class KvRangeScanEntry(
+    val key: ByteArray,
+    val value: ByteArray,
+    val revision: Long,
+    val rangeId: String,
+) {
+    override fun equals(other: Any?): Boolean = other is KvRangeScanEntry &&
+        key.contentEquals(other.key) &&
+        value.contentEquals(other.value) &&
+        revision == other.revision &&
+        rangeId == other.rangeId
+
+    override fun hashCode(): Int {
+        var result = key.contentHashCode()
+        result = 31 * result + value.contentHashCode()
+        result = 31 * result + revision.hashCode()
+        return 31 * result + rangeId.hashCode()
+    }
+
+    override fun toString(): String =
+        "KvRangeScanEntry(rangeId='$rangeId', revision=$revision, key=${key.size} bytes, value=${value.size} bytes)"
 }
 
 /** [BatchOutcome] から [KvOutcome] へ（ワイヤは BatchOutcome の再利用）。 */

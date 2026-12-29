@@ -20,10 +20,17 @@ import net.kigawa.fortis.kv.engine.MemoryKvRecordStore
 import net.kigawa.fortis.raft.MerkleKvStateMachine
 import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.StorageEngineStateMachine
+import net.kigawa.fortis.raft.kv.KvRequest
+import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.kv.KvService
 import net.kigawa.fortis.raft.kv.MerkleSingleGroupKvService
+import net.kigawa.fortis.raft.kv.MultiRangeKvService
 import net.kigawa.fortis.raft.kv.NettyQuicKvServer
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
+import net.kigawa.fortis.raft.sharding.KeyRange
+import net.kigawa.fortis.raft.sharding.MultiRaftRouter
+import net.kigawa.fortis.raft.sharding.RaftGroupManager
+import net.kigawa.fortis.raft.sharding.RangeMetadata
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.FileRaftLog
 import net.kigawa.fortis.raft.node.CoroutineRaftTimer
@@ -35,6 +42,7 @@ import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.snapshot.FileRaftSnapshotStore
 import net.kigawa.fortis.raft.snapshot.RaftSnapshotApplier
 import net.kigawa.fortis.raft.transport.RaftPeerAddress
+import net.kigawa.fortis.raft.transport.RaftPeerResolver
 import net.kigawa.fortis.raft.transport.RaftRpcChannel
 import net.kigawa.fortis.raft.transport.RaftRpcHandler
 import net.kigawa.fortis.raft.transport.RaftTransport
@@ -256,10 +264,32 @@ class FortisKvServer private constructor(
                     peerServer.start()
                 }
 
-                val service: KvService = when (machine) {
+                val baseService: KvService = when (machine) {
                     is StorageEngineStateMachine -> SingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
                     is MerkleKvStateMachine -> MerkleSingleGroupKvService(runtime, allowedPrincipals = config.allowedPrincipals)
                     else -> error("unsupported state machine: ${machine::class.simpleName}")
+                }
+                // 現在の単一 Group サーバを既定レンジ "default" の 1 レンジ構成として登録し、
+                // 公開 API の RangeScan を利用できるようにする（複数レンジ構成は別段階）。
+                val service: KvService = if (machine is StorageEngineStateMachine) {
+                    val metadata = RangeMetadata(KeyRange(DEFAULT_RANGE_ID, null, null))
+                    val manager = RaftGroupManager(
+                        config.nodeId,
+                        RaftPeerResolver { error("single-range server has no peer resolver") },
+                    )
+                    manager.create(metadata, runtime)
+                    val router = MultiRaftRouter.fromMetadata(listOf(metadata))
+                    val rangeScanService = MultiRangeKvService(manager, router, config.allowedPrincipals)
+                    object : KvService {
+                        override suspend fun handle(principal: String, request: KvRequest): KvResponse =
+                            if (request is KvRequest.RangeScan) {
+                                rangeScanService.handle(principal, request)
+                            } else {
+                                baseService.handle(principal, request)
+                            }
+                    }
+                } else {
+                    baseService
                 }
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),
@@ -292,6 +322,8 @@ class FortisKvServer private constructor(
         }
 
         private fun isLeaderReady(runtime: RaftRuntime): Boolean = runtime.currentNode is LeaderNode
+
+        private const val DEFAULT_RANGE_ID = "default"
 
         /** 単一ノードなので peer RPC は使わない。 */
         private object NoPeers : RaftRpcChannel {
