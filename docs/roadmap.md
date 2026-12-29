@@ -75,7 +75,7 @@
 - PR #73 で単一レンジの atomic batch と、複数レンジの 2PC・永続トランザクション記録・クラッシュ復旧を実装。読み取りだけの参加者も prepare し、全参加者の同意を記録してから commit を適用する。記録用グループが確定処理を直列化し、各レンジの版を検証する。
 - `commit()` が `false` を返した取引は新しく開始できる。結果不明時は同じハンドルで再試行するか、Leader を解決して `recover()` と `record(id)` を呼ぶ。準備が完了した取引は復旧で commit し、適用済みバッチは再適用しない。確定処理の開始前に失われたハンドルは `abort(id)` で破棄できる。
 - Strict Serializability の運用範囲は、同じ記録用グループを共有し、固定レンジ構成で全クライアント操作をこの API に通す場合。古い読み取り版を MVCC GC が回収した場合は、取引を破棄して再試行する。開始時に全レンジの quorum が必要で、確定中の参加者が応答不能なら復旧可能になるまで新規開始を待つ。
-- 完了済みトランザクション記録は `KvTransactionCoordinator.collectGarbage(retainCompleted, openBeforeRevision)` で明示的に GC できる（条件付き batch で Raft に記録し、EXECUTING/PREPARED と gate の記録は残す。指定 revision 以前の未着手 OPEN 記録も回収可能。GC 後も再起動・ログ再生で削除状態と確定データが維持されること、確定処理中の記録が GC 対象にならないことをテスト済み）。確定処理中の状態は `activeRecord()` で観測できる。参加者側の受付記録は冪等性のため退役しない。複数参加者への 2PC prepare / commit は並列に提案する。小規模な並行履歴の Strict Serializability を総当たりで確認するテスト用チェッカーを追加（網羅的な履歴検証は残件）。残件はレンジ再構成との連携、トランザクション間の並列確定、参加者受付記録の GC/retention。
+- 完了済みトランザクション記録は `KvTransactionCoordinator.collectGarbage(retainCompleted, openBeforeRevision)` で明示的に GC できる（条件付き batch で Raft に記録し、EXECUTING/PREPARED と gate の記録は残す。指定 revision 以前の未着手 OPEN 記録も回収可能。GC 後も再起動・ログ再生で削除状態と確定データが維持されること、確定処理中の記録が GC 対象にならないことをテスト済み）。確定処理中の状態は `activeRecord()` で観測できる。参加者側の受付記録は冪等性のため退役しない。複数参加者への 2PC prepare / commit は並列に提案する。小規模な並行履歴の Strict Serializability を総当たりで確認するテスト用チェッカーを追加（網羅的な履歴検証は残件）。結果不明（`KvTransactionOutcomeUnknownException`）後の同じハンドル再試行が一度だけ確定することをテスト済み。3 voter の journal グループで旧リーダー切り離し後に新リーダーが PREPARED 取引を commit まで復旧するテスト、3 voter のレンジグループでリーダー交代後も確定済み取引の読み取りと新規取引が継続するテストを追加。残件はレンジ再構成との連携、トランザクション間の並列確定、参加者受付記録の GC/retention。
 
 ### Phase 7 — Hardening (#25): 第一歩＋第二歩完了
 

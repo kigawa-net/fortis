@@ -23,6 +23,7 @@ import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.log.RaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
+import net.kigawa.fortis.raft.runtime.RaftProposalNotLeaderException
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
@@ -596,6 +597,35 @@ class KvTransactionCoordinatorTest {
         assertFailsWith<IllegalArgumentException> { txn.read(overflow) }
         assertTrue(txn.commit())
         assertContentEquals(old, cluster.left.machine.get(byteArrayOf(1, 63.toByte())))
+    }
+
+    @Test
+    fun retryAfterUnknownCommitOutcomeCompletesOnce() = runTest {
+        val cluster = cluster()
+        val txn = cluster.coordinator().begin()
+        txn.write(first, updated)
+        txn.write(remote, updated)
+        var injected = false
+        cluster.journal.log.beforeAppend = { entry ->
+            if (!injected && entry.journalPhase() == JournalPhase.COMMIT_DECIDED) {
+                injected = true
+                throw RaftProposalNotLeaderException()
+            }
+        }
+
+        assertFailsWith<KvTransactionOutcomeUnknownException> { txn.commit() }
+        assertNull(cluster.left.machine.get(first))
+        assertNull(cluster.right.machine.get(remote))
+        assertEquals(KvTransactionState.PREPARED, cluster.coordinator().record(txn.id)?.state)
+
+        assertTrue(txn.commit())
+        assertContentEquals(updated, cluster.left.machine.get(first))
+        assertContentEquals(updated, cluster.right.machine.get(remote))
+        val leftVersion = cluster.left.machine.versionOf(first)
+        val rightVersion = cluster.right.machine.versionOf(remote)
+        assertTrue(txn.commit())
+        assertEquals(leftVersion, cluster.left.machine.versionOf(first))
+        assertEquals(rightVersion, cluster.right.machine.versionOf(remote))
     }
 
     private fun RaftLogEntry.journalPhase(): JournalPhase? {
