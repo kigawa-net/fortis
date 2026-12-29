@@ -9,6 +9,7 @@ import net.kigawa.fortis.raft.MemoryRaftPersistentStateStore
 import net.kigawa.fortis.raft.RaftPersistentStateStore
 import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.log.RaftLog
+import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
 import net.kigawa.fortis.raft.node.RaftTimer
 import net.kigawa.fortis.raft.runtime.RaftRuntime
@@ -24,6 +25,7 @@ class MetaRaft private constructor(
     val runtime: RaftRuntime,
     private val initialVoterId: String,
     private val stateMachine: MetaRaftStateMachine,
+    private val snapshotStore: FileRaftSnapshotStore?,
 ) {
     /** 最初の voter を選出し、初期構成をコミットする。 */
     suspend fun bootstrap(timeout: Duration = 5.seconds) {
@@ -166,6 +168,29 @@ class MetaRaft private constructor(
     /** 適用済み状態を永続化し、その境界までログを圧縮する。 */
     suspend fun saveSnapshot(): SnapshotMetadata = runtime.saveAppliedSnapshot { stateMachine.encodeSnapshot() }
 
+    /**
+     * スナップショットとログ末尾をまとめたバックアップを取得する。
+     *
+     * スナップショットストアが必要。スナップショット保存とログ圧縮を伴う。
+     */
+    suspend fun createBackup(): MetaBackup {
+        val store = requireNotNull(snapshotStore) { "Snapshot store is required for Meta backup" }
+        val metadata = saveSnapshot()
+        val (savedMetadata, data) = requireNotNull(store.load()) { "Meta snapshot was not saved" }
+        check(savedMetadata == metadata) { "Meta snapshot metadata mismatch" }
+        val log = runtime.currentNode.log
+        val entries = ArrayList<RaftLogEntry>()
+        var index = metadata.lastIncludedIndex + 1
+        val lastIndex = log.lastIndex()
+        while (index <= lastIndex) {
+            val entry = checkNotNull(log.get(index)) { "Meta log is missing entry at index $index" }
+            entries.add(entry)
+            index++
+        }
+        val state = runtime.currentNode.persistentState
+        return MetaBackup(state.currentTerm, state.votedFor, metadata, data, entries)
+    }
+
     private suspend fun submit(command: MetaCommand, timeout: Duration) {
         runtime.propose(command.toRaftCommand(), timeout)
     }
@@ -191,7 +216,7 @@ class MetaRaft private constructor(
                 node, transport, snapshotStore, proposalCoroutineContext = coroutineContext,
                 snapshotApplier = machine.snapshotApplier,
             )
-            return MetaRaft(runtime, initialVoterId, machine)
+            return MetaRaft(runtime, initialVoterId, machine, snapshotStore)
         }
     }
 }

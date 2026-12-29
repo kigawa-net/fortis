@@ -14,7 +14,7 @@
 | 2 | #18 / #17 / #26 | Raft 基盤 / Snapshot 回復 / CI | ほぼ完了（#17 完了） |
 | 3 | #21 | MVCC・版付き KV・snapshot read | 単一ノードで完了、複数レプリカは一部実装済み |
 | 4 | #22 | Range Sharding・Multi-Raft・Routing | 複数レンジの操作と Meta snapshot からのルーティング更新を実装済み |
-| 5 | #23 | Meta Raft・Membership・配置・Rebalance | Meta Raft・昇格・レプリカ配置更新・ローカル反映・移動計画を実装済み |
+| 5 | #23 | Meta Raft・Membership・配置・Rebalance | 完了（Meta Raft、membership 再構成、配置・操作ジャーナル、実データ移行、Leader Transfer、バックアップ復元） |
 | 6 | #24 | KV Transaction・Cross-Shard 2PC・Recovery | 固定レンジ構成で 2PC・クラッシュ復旧まで実装済み |
 | 7 | #25 | LSM・可観測性・セキュリティ・運用 | 第一歩＋第二歩完了 |
 | 8 | — | Merkle Storage Engine・KV Engine（全体設計 §3/§5） | コア・物理 I/O（segment）・GC・compaction 完了。Raft 配線は Phase 10 |
@@ -55,9 +55,9 @@
 - split のデータ複製とルーティング切替は `RangeSplitMigrator`（Meta split 前の移行 + 切替 + retire）で実装済み。プロセスをまたぐ fence は `MetaRaft.beginSplit` で配信済み。
 - merge（split の逆）は `RangeMergeMigrator` と `MetaRaft.beginMerge` / `merge` で実装済み（MERGING で fence → 移行 → 原子 merge → 左右を retire）。
 - Node・レンジごとの永続ストレージ名前空間（`RaftStorageNamespace` / `GroupStorageNamespace`）を追加し、複数レンジの独立状態が再起動後にスナップショット＋ログ再生で復元されることを `MultiRangePersistenceRestartTest` で検証。
-- 複数 Range 横断 scan（`MultiRangeScanClient`）を MVP 実装。グループ別固定 revision のカーソルでページングし、compact 失効・epoch 変更・不正カーソルは fail closed（[multi-range-scan-contract.md](multi-range-scan-contract.md)）。公開 KV API への接続は未実装。
+- 複数 Range 横断 scan（`MultiRangeScanClient`）を MVP 実装。グループ別固定 revision のカーソルでページングし、compact 失効・epoch 変更・不正カーソルは fail closed（[multi-range-scan-contract.md](multi-range-scan-contract.md)）。公開 KV API は `RangeScan` 型・codec・`MultiRangeKvService` を実装済みで、`FortisKvServer` への配線は未実装。
 
-### Phase 5 — Meta Raft (#23): メタデータ複製・昇格・移動計画を実装済み
+### Phase 5 — Meta Raft (#23): 完了
 
 - PR #72 で専用 Raft Group の bootstrap、node registry と range map の複製、メタデータ上の原子的な split を実装。
 - Meta Raft の Learner 追加・catch-up・voter 昇格・旧 voter の除外（joint 構成の Begin/Finish）と、負荷に基づくレプリカ移動計画の算出を実装。
@@ -66,7 +66,7 @@
 - 障害ドメインと容量を考慮した配置計画（`NodePlacement` と `RebalancePlanner` の overload）を追加し、同一ドメイン重複の解消と容量超過の回避に対応。
 - Leader Transfer を Replica Migration と別操作として実装（`RaftRuntime.transferLeadership` / `RaftGroupManager.transferLeadership`、TimeoutNow RPC）。対象が投票者でログ末尾まで追いついていることを要求する。
 - Meta Raft の bootstrap / quorum 配置 / disaster recovery を [Meta Raft の運用設計](meta-raft.md) に整理し、`MetaQuorumPlacement` の配置計画・検証と多数派喪失時の動作テストを追加。
-- 残件はバックアップ復元の運用自動化。
+- `MetaRaft.createBackup()` / `MetaBackupCodec` / `MetaBackupProcedures.restore` による Meta のスナップショット + ログ末尾バックアップと復元、および復旧後の継続動作テストを追加。
 
 ### Phase 6 — Transaction (#24): 固定レンジ構成で実装済み
 

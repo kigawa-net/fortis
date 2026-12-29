@@ -54,3 +54,8 @@ Meta Raft の状態は永続ログ（`RaftLog`）とスナップショット（`
 5. **操作ジャーナルの復旧**: Meta snapshot に含まれる `MetaOperation` のうち終端でないものは、
    `RebalanceController.resume` で現在 Phase から再開する。Meta の配置切替前の失敗は旧レプリカが
    残っているため `RangeReplicaMigrator` の冪等な再実行でやり直せる。
+6. **バックアップと復元の自動化**: `MetaRaft.createBackup()` が適用済みスナップショットと
+   その直後のログ末尾・term/votedFor を `MetaBackup` として取得する。`MetaBackupCodec` で
+   符号化・検証（破損や非連続ログは `RaftBackupCorruptionException`）し、
+   `MetaBackupProcedures.restore` が空のログ・スナップショットストアへ復元する。
+   復元後は同じノード ID・`initialVoterId` で `MetaRaft.open` し、選挙でリーダーを復帰させる。
