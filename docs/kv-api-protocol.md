@@ -100,6 +100,7 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 
 - Watch / Session / Lease / Election / Lock（#28〜#32、ストリーミング RPC）
 - マルチレンジのルーティングとクライアント側の range 分割（サーバが `RaftGroupManager` で受け持つのは次の段階）
+- 複数 Range 横断 scan は内部 API（`MultiRangeScanClient`）で MVP 実装済みだが、公開プロトコルへの接続は未対応。接続案は [multi-range-scan-contract.md](multi-range-scan-contract.md) 9 節を参照
 - サーバ側 RBAC、証明書ローテーション、監査ログ（#34）
 - クライアント SDK のリトライポリシー・接続プール（#33 の SDK モジュール）
 - gRPC / Protocol Buffers への移行（現状は独自バイナリ。理由: 依存を増やさず既存 codec を再利用するため）
