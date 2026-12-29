@@ -49,6 +49,14 @@ class QueryExecutor(
     }
 
     /**
+     * 状態を保持する `WALK` セッションを開く。ページごとに先頭から再走査しない。
+     * 訪問順は [streamWalk] / [execute] と同じで、`LIMIT` も尊重する。
+     * `ATTR` 節があり [attributes] が無い場合は [IllegalArgumentException]。
+     */
+    fun openWalk(plan: QueryPlan.Walk): WalkSession =
+        query.walkSession(plan.graph, plan.start, plan.options, edgeFilter(plan.attribute), plan.limit)
+
+    /**
      * `WALK` の 1 ページを取得する。[cursor]（null なら先頭）の位置から最大 [pageSize] 件返し、
      * 続きがあれば [WalkPage.next] を返す。`LIMIT` も尊重する。
      *

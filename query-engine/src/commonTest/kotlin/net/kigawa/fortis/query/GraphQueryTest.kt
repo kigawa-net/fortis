@@ -214,4 +214,48 @@ class GraphQueryTest {
         assertEquals(WeightedPath(emptyList(), 0), query.shortestPathWeighted(graph, vertex("a"), vertex("a")))
         assertNull(query.shortestPathWeighted(graph, vertex("c"), vertex("a")))
     }
+
+    @Test
+    fun walkSessionYieldsSameOrderAsWalkFlowAcrossPages() = runTest {
+        val query = GraphQuery(chainGraph())
+        val session = query.walkSession(graph, vertex("a"))
+        val first = session.nextPage(2)
+        assertEquals(listOf("a", "b"), first.visits.map { it.vertex.key.decodeToString() })
+        assertEquals(WalkCursor(2), first.next)
+        val second = session.nextPage(2)
+        assertEquals(listOf("c", "d"), second.visits.map { it.vertex.key.decodeToString() })
+        assertEquals(null, second.next)
+        // 使い切ったら空ページ
+        assertEquals(WalkPage(emptyList(), null), session.nextPage(2))
+    }
+
+    @Test
+    fun walkSessionDoesNotRescanFromStart() = runTest {
+        val engine = chainGraph()
+        var reads = 0
+        val counting = object : GraphReader {
+            override suspend fun getEdge(graphId: GraphId, edgeId: EdgeId): Edge? =
+                engine.getEdge(graphId, edgeId)
+
+            override suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
+                reads++
+                return engine.outEdges(graphId, vertex)
+            }
+
+            override suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
+                reads++
+                return engine.inEdges(graphId, vertex)
+            }
+        }
+        val session = GraphQuery(counting).walkSession(graph, vertex("a"))
+        val visits = ArrayList<String>()
+        while (true) {
+            val page = session.nextPage(1)
+            visits += page.visits.map { it.vertex.key.decodeToString() }
+            if (page.next == null) break
+        }
+        assertEquals(listOf("a", "b", "c", "d"), visits)
+        // 1 件ずつ 4 ページに分けても、各頂点の展開は 1 回だけ（a, b, c, d の 4 回）
+        assertEquals(4, reads)
+    }
 }

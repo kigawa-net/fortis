@@ -342,6 +342,52 @@ class QueryExecutorTest {
     }
 
     @Test
+    fun openWalkPagesWithSessionStateAndLimit() = runTest {
+        val executor = executor(chainGraph())
+        val plan = assertIs<QueryPlan.Walk>(GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\""))
+        val session = executor.openWalk(plan)
+        val first = session.nextPage(3)
+        assertEquals(listOf("a", "b", "c"), names(first.visits))
+        assertEquals(WalkCursor(3), first.next)
+        val second = session.nextPage(3)
+        assertEquals(listOf("d"), names(second.visits))
+        assertEquals(null, second.next)
+        assertEquals(WalkPage(emptyList(), null), session.nextPage(3))
+
+        // LIMIT はセッション全体に効く
+        val limited = executor.openWalk(
+            assertIs<QueryPlan.Walk>(GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" LIMIT 3")),
+        )
+        val limitedFirst = limited.nextPage(2)
+        assertEquals(listOf("a", "b"), names(limitedFirst.visits))
+        assertEquals(WalkCursor(2), limitedFirst.next)
+        val limitedSecond = limited.nextPage(2)
+        assertEquals(listOf("c"), names(limitedSecond.visits))
+        assertEquals(null, limitedSecond.next)
+    }
+
+    @Test
+    fun openWalkAppliesAttributeFilterAndRequiresReader() = runTest {
+        val attributes = attributeReader(mapOf("k1" to "gold", "k2" to "gold", "k3" to "silver"))
+        val executor = QueryExecutor(GraphQuery(attributedGraph()), attributes)
+        val plan = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EQ \"gold\""),
+        )
+        val session = executor.openWalk(plan)
+        val first = session.nextPage(2)
+        assertEquals(listOf("a", "b"), names(first.visits))
+        assertEquals(WalkCursor(2), first.next)
+        val second = session.nextPage(2)
+        assertEquals(listOf("c"), names(second.visits))
+        assertEquals(null, second.next)
+
+        val attrPlan = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EXISTS"),
+        )
+        assertFailsWith<IllegalArgumentException> { executor(attributedGraph()).openWalk(attrPlan) }
+    }
+
+    @Test
     fun runHelperExecutesAgainstGraphReader() = runTest {
         val result = assertIs<QueryResult.Walk>(
             QueryExecutor.run(chainGraph(), "GRAPH 1 WALK FROM KEY NS 1 \"a\" LIMIT 1"),

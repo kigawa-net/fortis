@@ -78,6 +78,14 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 - カーソルは探索状態を保存しない（ページ取得のたびに先頭から再走査する）。
   ページ間でグラフが変わると境界がずれ得る。一貫したスナップショットが必要なら
   あらかじめ全件を取得するか、呼び出し側で読み取り時点を固定すること。
+- `GraphQuery.walkSession(graph, start, options?, edgeFilter?, limit?)` /
+  `QueryExecutor.openWalk(plan)` は状態保持型の `WalkSession` を開く。訪問済み集合・
+  展開待ちキュー・発見済みバッファを保持し、`nextPage(pageSize)` はページごとに
+  先頭から再走査しない（各頂点の展開は最大 1 回）。ページは 1 回の走査を順に区切ったもので、
+  訪問順・循環抑止・フィルタ・`LIMIT` の規則は `streamWalk` と同じ。
+  `WalkPage.next` は続きがあればこれまでに返した件数の [WalkCursor]、無ければ null。
+  ページ間にグラフが変わると、まだ展開していない部分の探索にはその変更が反映される
+  （読み取り時点の固定は `GraphReader` 側の責務で、未提供）。
 
 ## 4. API
 
@@ -95,7 +103,9 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 | `QueryResult.Path(edges, totalWeight?)` | 経路の Edge 列（到達不能は null）。`totalWeight` は `WEIGHTED` のときだけ |
 | `GraphQuery.walkFlow(graph, start, options?, edgeFilter?)` | BFS を訪問順に流す `Flow<VertexVisit>`（遅延・全件保持しない） |
 | `QueryExecutor.streamWalk(plan)` | `WALK` のストリーミング（`LIMIT` 適用、`ATTR` は `attributes` 必須） |
-| `QueryExecutor.executePage(plan, pageSize, cursor?)` | `WALK` の 1 ページ → `WalkPage(visits, next)` |
+| `QueryExecutor.executePage(plan, pageSize, cursor?)` | `WALK` の 1 ページ → `WalkPage(visits, next)`（ステートレスなカーソル） |
+| `GraphQuery.walkSession(...)` / `QueryExecutor.openWalk(plan)` | 状態保持型の走査セッション `WalkSession` を開く（再走査しない） |
+| `WalkSession.nextPage(pageSize)` | セッションの次のページ → `WalkPage(visits, next)` |
 | `WalkCursor(index)` / `WalkPage(visits, next)` | ページングのカーソル（訪問順インデックス）と結果 |
 
 ## 5. 例
@@ -119,6 +129,6 @@ GRAPH 1 PATH FROM KEY "a" TO KEY "d" WEIGHTED
 
 ## 6. 残件
 
-- スナップショット一貫性のあるページング（カーソルに探索状態や読み取り時点を保存する）
+- スナップショット一貫性のある読み取り（Session / カーソルの探索状態は保持済み。残りは `GraphReader` 側で読み取り時点を固定すること）
 - 集約・複合パターン（SQL 非目標の方針と整合させる）
 - テキスト構文での任意バイナリ Key の表現

@@ -211,7 +211,23 @@ class GraphQuery(
     /** Dijkstra の探索状態。maxDepth 指定時だけ深さで状態を分ける（省略時は常に 0）。 */
     private data class PathState(val vertex: KeyRef, val depth: Int)
 
-    private suspend fun nextEdges(
+    /**
+     * [walkFlow] と同じ規則の走査を、ページごとに再開できるセッションとして開く。
+     * 探索状態を保持するのでページごとに先頭から再走査しない。
+     * [limit] を指定すると合計件数で打ち切る（`LIMIT` 相当）。
+     */
+    fun walkSession(
+        graphId: GraphId,
+        start: KeyRef,
+        options: TraversalOptions = TraversalOptions(),
+        edgeFilter: (suspend (Edge) -> Boolean)? = null,
+        limit: Int? = null,
+    ): WalkSession {
+        require(limit == null || limit > 0) { "limit must be positive, but was $limit" }
+        return WalkSession(this, graphId, start, options, edgeFilter, limit)
+    }
+
+    internal suspend fun nextEdges(
         graphId: GraphId,
         vertex: KeyRef,
         options: TraversalOptions,
@@ -235,7 +251,7 @@ class GraphQuery(
     }
 
     /** [vertex] から見て [edge] の反対側の頂点（source / target のどちらか）。 */
-    private fun neighborOf(vertex: KeyRef, edge: Edge): KeyRef {
+    internal fun neighborOf(vertex: KeyRef, edge: Edge): KeyRef {
         return if (edge.source == vertex) edge.target else edge.source
     }
 
