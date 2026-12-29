@@ -12,6 +12,8 @@ import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotResponse
 import net.kigawa.fortis.raft.snapshot.SnapshotMetadata
+import net.kigawa.fortis.raft.transfer.TimeoutNowRequest
+import net.kigawa.fortis.raft.transfer.TimeoutNowResponse
 import net.kigawa.fortis.raft.transport.RaftTransportException
 import net.kigawa.fortis.raft.vote.RequestVoteRequest
 import kotlin.text.CharacterCodingException
@@ -81,6 +83,16 @@ class RaftRpcCodec(
             is RaftRpcMessage.InstallSnapshotResult -> {
                 type = RaftRpcMessageType.INSTALL_SNAPSHOT_RESPONSE
                 encodeInstallSnapshotResponse(message.response)
+            }
+
+            is RaftRpcMessage.TimeoutNow -> {
+                type = RaftRpcMessageType.TIMEOUT_NOW_REQUEST
+                encodeTimeoutNow(message.request)
+            }
+
+            is RaftRpcMessage.TimeoutNowResult -> {
+                type = RaftRpcMessageType.TIMEOUT_NOW_RESPONSE
+                encodeTimeoutNowResponse(message.response)
             }
         }
         require(payload.size <= maxPayloadLength) {
@@ -215,6 +227,25 @@ class RaftRpcCodec(
         writeLong(payload, 12 + candidateId.size, request.lastLogIndex)
         writeLong(payload, 20 + candidateId.size, request.lastLogTerm)
         return payload
+    }
+
+    private fun encodeTimeoutNow(request: TimeoutNowRequest): ByteArray {
+        requireTerm(request.term)
+        val leaderId = request.leaderId.encodeToByteArray()
+        require(leaderId.size <= Int.MAX_VALUE - 12) { "Leader ID is too large" }
+        val payload = ByteArray(requirePayloadSize(12 + leaderId.size))
+        writeLong(payload, 0, request.term)
+        writeInt(payload, 8, leaderId.size)
+        leaderId.copyInto(payload, 12)
+        return payload
+    }
+
+    private fun encodeTimeoutNowResponse(response: TimeoutNowResponse): ByteArray {
+        requireTerm(response.term)
+        return ByteArray(requirePayloadSize(9)).also { payload ->
+            writeLong(payload, 0, response.term)
+            writeBoolean(payload, 8, response.accepted)
+        }
     }
 
     private fun encodeRequestVoteResponse(response: RequestVoteResponse): ByteArray {
@@ -386,7 +417,30 @@ class RaftRpcCodec(
         RaftRpcMessageType.APPEND_ENTRIES_RESPONSE -> decodeAppendEntriesResponse(data, start, end)
         RaftRpcMessageType.INSTALL_SNAPSHOT_REQUEST -> decodeInstallSnapshot(data, start, end)
         RaftRpcMessageType.INSTALL_SNAPSHOT_RESPONSE -> decodeInstallSnapshotResponse(data, start, end)
+        RaftRpcMessageType.TIMEOUT_NOW_REQUEST -> decodeTimeoutNow(data, start, end)
+        RaftRpcMessageType.TIMEOUT_NOW_RESPONSE -> decodeTimeoutNowResponse(data, start, end)
         else -> corrupted("Unknown Raft RPC message type: $type")
+    }
+
+    private fun decodeTimeoutNow(data: ByteArray, start: Int, end: Int): PayloadResult {
+        if (end - start < 12) return corrupted("Truncated TimeoutNow payload")
+        val term = readLong(data, start)
+        if (term < 0) return corrupted("Invalid TimeoutNow term: $term")
+        val leaderLength = readInt(data, start + 8)
+        if (leaderLength <= 0) return corrupted("Invalid TimeoutNow leader ID length: $leaderLength")
+        val expectedSize = 12L + leaderLength
+        if (expectedSize != end.toLong() - start) return corrupted("Invalid TimeoutNow payload length")
+        val leaderId = decodeString(data, start + 12, start + 12 + leaderLength)
+            ?: return corrupted("Leader ID is not valid UTF-8")
+        return PayloadResult.Success(RaftRpcMessage.TimeoutNow(TimeoutNowRequest(term, leaderId)))
+    }
+
+    private fun decodeTimeoutNowResponse(data: ByteArray, start: Int, end: Int): PayloadResult {
+        if (end - start != 9) return corrupted("Invalid TimeoutNow response length")
+        val term = readLong(data, start)
+        val accepted = readBoolean(data[start + 8])
+        if (term < 0 || accepted == null) return corrupted("Invalid TimeoutNow response")
+        return PayloadResult.Success(RaftRpcMessage.TimeoutNowResult(TimeoutNowResponse(term, accepted)))
     }
 
     private fun decodeSnapshotChunk(data: ByteArray, start: Int, end: Int): PayloadResult {
@@ -740,6 +794,8 @@ class RaftRpcCodec(
             RaftRpcMessageType.APPEND_ENTRIES_RESPONSE,
             RaftRpcMessageType.INSTALL_SNAPSHOT_REQUEST,
             RaftRpcMessageType.INSTALL_SNAPSHOT_RESPONSE,
+            RaftRpcMessageType.TIMEOUT_NOW_REQUEST,
+            RaftRpcMessageType.TIMEOUT_NOW_RESPONSE,
         )
     }
 }

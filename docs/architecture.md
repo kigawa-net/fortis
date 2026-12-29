@@ -47,8 +47,8 @@ Operations / Performance
 | Snapshot / Recovery | `raft/.../snapshot`（`InstallSnapshotHandler`、`RaftSnapshotApplier`）、`log` / `persistence`（crash-safe な term・vote・log） | 遅延 follower の catch-up、スナップショットの原子的永続化、チャンク分割RPC、base-index前方圧縮、再起動復旧 |
 | MVCC | `storage-engine/.../mvcc`（`VersionedFortisStorageEngine`、`MemoryMvccStorageEngine`、`MvccSnapshot`） | 版付き KV、スナップショット読み、tombstone、版ベース競合検証（`versionOf`）、pin（`retain` / `retainLatest` / `release`）、GC（`compact`） |
 | Range Sharding | `raft/.../sharding`（`RangeMetadata`、`MultiRaftRouter`、`RaftGroupManager`） | Router は不変のレンジ構成から epoch 付きの経路と scan 区間を計算する。Manager はグループごとに Raft Runtime を管理し、KV 要求の epoch 検証、Leader redirect、Raft RPC の振り分けを行う |
-| Meta | `raft/.../meta`（`MetaRaft`、`ClusterMembership`、`MetaRaftSnapshot`） | 専用 Raft Group が node registry、membership、境界・epoch・replica 集合を含む range map を複製する。永続ログとスナップショットを構成できる |
-| Migration / Rebalance | `RebalancePlanner`（`diff` / `planEvenDistribution` / `planReplicaMigrations`） | 配置差分や負荷に基づく移動計画を算出する。実データ移動と旧 voter 除外は残件 |
+| Meta | `raft/.../meta`（`MetaRaft`、`ClusterMembership`、`MetaRaftSnapshot`、`MetaQuorumPlacement`） | 専用 Raft Group が node registry、membership、境界・epoch・replica 集合を含む range map を複製する。永続ログとスナップショットを構成でき、bootstrap・quorum 配置・disaster recovery は [Meta Raft の運用設計](meta-raft.md) を参照 |
+| Migration / Rebalance | `RebalancePlanner`、`NodePlacement`、`RebalanceController`、`MetaOperation`、`RangeReplicaMigrator`、`RaftRuntime.transferLeadership` | 配置差分・負荷・障害ドメイン・容量に基づく移動計画を算出し、操作ジャーナル（Operation ID / Phase）で移動・配置切替・再開を管理する。レプリカ移行は旧レプリカを freeze して新レプリカ構成へデータをコピーする。Leader Transfer は別操作として TimeoutNow で対象を即時選挙させる |
 | Transaction | `raft/.../txn`（`TxnCoordinator`） | 下記 §7 の方針。現状は非本番シミュレーション（§7 参照） |
 | Operations | `raft/.../metrics`（`FortisMetrics`、`RaftMetrics`、`InMemoryMetrics`、`NoOpMetrics`） | §8 の要点 |
 
@@ -59,6 +59,8 @@ Operations / Performance
 - 呼び出し側はコミット済みの `MetaRaftSnapshot` から `toRouter()` で Router を作り直す。半開区間と epoch を引き継ぎ、`DELETED` のレンジを除外する。Router の責務は経路計算に限り、KV とストレージ I/O は各グループが担う。
 - `RaftGroupManager.reconcile` は同じ snapshot の range map からローカルグループへ Meta の絶対 epoch と状態を適用する。古い Meta epoch を拒否し、`DELETED` のグループを停止する。新しい `ACTIVE` レンジのうちローカルで起動する分は、呼び出し側が準備済みの Runtime をファクトリで渡す。
 - `SetReplicas` は登録済みの node ID 集合を `ACTIVE` なレンジに記録し、epoch を進める。直前の同一更新の再送は同じ epoch に収束する。Meta snapshot の v1 を読み込む場合、replica 集合は空になる。
+- 再配置は `BeginOperation` で `PLANNED` として Meta Raft に記録し、`AdvanceOperation` で `COPYING` → `READY` → `COMPLETED`（または `ABORTED`）と Phase を CAS で進める。同じ ID・同じ計画の再送は冪等。操作は Meta snapshot に含まれ、`RebalanceController.resume` が途中 Phase から再開する。実データ移動は `ReplicaMigrationExecutor` に委譲し、`RangeReplicaMigrator` が全旧レプリカを freeze して移動元の状態から新レプリカ構成の新グループへレコードをコピーする。旧レプリカは Meta の配置切替後の `reconcile` で破棄され、`replicas` に含まれないノードではグループを起動しない。
+- Leader Transfer はレプリカ移行と別操作で、`RaftRuntime.transferLeadership` が対象投票者の追いつきを確認して TimeoutNow RPC を送る。対象は即時選挙を開始し、リーダーはフォロワーへ降格する。古い任期の TimeoutNow や投票権のない対象は拒否する。
 - 分割準備中は親を `SPLITTING` にして KV アクセスを停止できる。Meta の `Split` は親の廃止と子の境界をメタデータ上で確定する。実データを使った切り替えには、子へのデータ複製、グループの準備、公開順序の制御が必要になる。
 
 ### スナップショットと復旧（#17）

@@ -15,6 +15,7 @@ import net.kigawa.fortis.raft.append.AppendEntriesResponse
 import net.kigawa.fortis.raft.follower.FollowerNode
 import net.kigawa.fortis.raft.log.RaftLog
 import net.kigawa.fortis.raft.meta.MetaRaftStateMachine
+import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.raft.vote.RaftVotingConfiguration
 import net.kigawa.fortis.raft.vote.RequestVoteHandler
@@ -30,6 +31,7 @@ abstract class RaftNode(
     val log: RaftLog,
     val stateMachine: RaftStateMachine,
     val timer: RaftTimer,
+    val metrics: FortisMetrics? = null,
 ) {
     internal val metaStateMachine = stateMachine as? MetaRaftStateMachine
 
@@ -56,7 +58,7 @@ abstract class RaftNode(
         }
 
     private val mutex = Mutex()
-    private val applier = RaftApplier(volatileState, log, stateMachine)
+    private val applier = RaftApplier(volatileState, log, stateMachine, metrics)
     private val requestVoteHandler = RequestVoteHandler(
         persistentState,
         persistentStateStore,
@@ -131,5 +133,6 @@ abstract class RaftNode(
         log,
         stateMachine,
         timer,
+        metrics,
     )
 }

@@ -6,6 +6,7 @@ import net.kigawa.fortis.raft.RaftPersistentStateStore
 import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.RaftLog
+import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.node.RaftNode
 import net.kigawa.fortis.raft.node.RaftNodeResult
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
@@ -24,6 +25,7 @@ class CandidateNode(
     stateMachine: RaftStateMachine,
     timer: RaftTimer,
     private val votesGranted: MutableSet<String>,
+    metrics: FortisMetrics? = null,
 ) : RaftNode(
     nodeId,
     peerIds,
@@ -33,6 +35,7 @@ class CandidateNode(
     log,
     stateMachine,
     timer,
+    metrics,
 ) {
     suspend fun createRequestVote(): RequestVoteRequest {
         val lastLogIndex = log.lastIndex()
@@ -103,6 +106,7 @@ class CandidateNode(
             stateMachine,
             timer,
             replicationPeers().associateWith { RaftPeerProgress(nextIndex = nextIndex) },
+            metrics,
         ).also {
             it.updateSnapshotMetadata(log.snapshotMetadata())
             it.initializeLeadership()

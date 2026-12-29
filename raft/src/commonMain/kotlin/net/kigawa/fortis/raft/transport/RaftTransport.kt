@@ -6,6 +6,8 @@ import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotResponse
+import net.kigawa.fortis.raft.transfer.TimeoutNowRequest
+import net.kigawa.fortis.raft.transfer.TimeoutNowResponse
 import net.kigawa.fortis.raft.vote.RequestVoteRequest
 import net.kigawa.fortis.raft.vote.RequestVoteResponse
 
@@ -38,5 +40,13 @@ interface RaftTransport {
         request: InstallSnapshotRequest,
     ): InstallSnapshotResponse {
         throw RaftTransportException("InstallSnapshot is not supported for peer: $peerId")
+    }
+
+    /** リーダー移行のため対象フォロワーへ即時選挙を促す。未対応の実装は例外にする。 */
+    suspend fun timeoutNow(
+        peerId: String,
+        request: TimeoutNowRequest,
+    ): TimeoutNowResponse {
+        throw RaftTransportException("TimeoutNow is not supported for peer: $peerId")
     }
 }

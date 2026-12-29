@@ -366,6 +366,108 @@ class MetaRaftTest {
     }
 
     @Test
+    fun removeVoterRequiresJointQuorumAndCanResume() = runTest {
+        val cluster = Cluster(backgroundScope.coroutineContext)
+        val first = cluster.open("first")
+        val second = cluster.open("second")
+        val third = cluster.open("third")
+        first.bootstrap()
+        first.addLearner("second")
+        assertTrue(first.catchUpLearner("second"))
+        first.addLearner("third")
+        assertTrue(first.catchUpLearner("third"))
+        first.promoteLearner("second")
+        first.promoteLearner("third")
+        first.runtime.replicate()
+        first.runtime.replicate()
+        val version = first.localSnapshot().membership?.version
+        assertEquals(setOf("first", "second", "third"), first.localSnapshot().membership?.voters())
+
+        // 新構成 {first, second} の多数派が欠けると joint 構成の完了は進まない。
+        cluster.blocked.add("second")
+        assertFailsWith<TimeoutCancellationException> { first.removeVoter("third", 100.milliseconds) }
+        assertEquals(setOf("first", "second", "third"), first.localSnapshot().membership?.voters())
+
+        cluster.blocked.remove("second")
+        first.runtime.replicate()
+        first.runtime.replicate()
+        assertEquals("third", first.localSnapshot().pendingRemoval)
+        first.removeVoter("third")
+        first.runtime.replicate()
+        first.runtime.replicate()
+        for (replica in listOf(first, second)) {
+            val snapshot = replica.localSnapshot()
+            assertEquals(setOf("first", "second"), snapshot.membership?.voters())
+            assertEquals(version?.plus(1), snapshot.membership?.version)
+            assertNull(snapshot.pendingRemoval)
+        }
+    }
+
+    @Test
+    fun removeVoterRejectsLastVoterAndLearner() = runTest {
+        val cluster = Cluster(backgroundScope.coroutineContext)
+        val first = cluster.open("first")
+        cluster.open("second")
+        first.bootstrap()
+        assertFailsWith<IllegalArgumentException> { first.removeVoter("first") }
+
+        first.addLearner("second")
+        assertTrue(first.catchUpLearner("second"))
+        assertFailsWith<IllegalArgumentException> { first.removeVoter("second") }
+        assertEquals(setOf("first"), first.snapshot().membership?.voters())
+    }
+
+    @Test
+    fun metaMajorityLossStopsMetadataChangesButKeepsExistingSnapshotAndRouter() = runTest {
+        val cluster = Cluster(backgroundScope.coroutineContext)
+        val first = cluster.open("first")
+        val second = cluster.open("second")
+        val third = cluster.open("third")
+        first.bootstrap()
+        first.addLearner("second")
+        assertTrue(first.catchUpLearner("second"))
+        first.addLearner("third")
+        assertTrue(first.catchUpLearner("third"))
+        first.promoteLearner("second")
+        first.promoteLearner("third")
+        first.runtime.replicate()
+        first.runtime.replicate()
+        first.registerNode(node)
+        val range = RangeMetadata(KeyRange("all", null, null), replicas = setOf("first", "second", "third"))
+        first.putRange(range)
+        first.runtime.replicate()
+        first.runtime.replicate()
+        val before = first.snapshot()
+        val router = before.toRouter()
+        val route = router.routeWithEpoch(byteArrayOf(1))
+        assertEquals(setOf("first", "second", "third"), before.membership?.voters())
+
+        // Meta 多数派を失うと新しい metadata 更新と quorum 読み取りは止まる
+        cluster.blocked.add("second")
+        cluster.blocked.add("third")
+        assertFailsWith<TimeoutCancellationException> {
+            first.updateNode(node.copy(lastHeartbeat = 11), 100.milliseconds)
+        }
+        assertFailsWith<TimeoutCancellationException> { first.snapshot(100.milliseconds) }
+
+        // 既存データグループのルーティングに使うスナップショットと router はそのまま使える
+        assertEquals(before.ranges.keys, first.localSnapshot().ranges.keys)
+        assertEquals(before.ranges, first.localSnapshot().ranges)
+        assertEquals(range.rangeId, route.rangeId)
+
+        // 多数派が戻れば metadata 更新を再開できる
+        cluster.blocked.remove("second")
+        cluster.blocked.remove("third")
+        first.runtime.replicate()
+        first.runtime.replicate()
+        first.updateNode(node.copy(lastHeartbeat = 11))
+        first.runtime.replicate()
+        first.runtime.replicate()
+        assertEquals(11, first.snapshot().nodes.getValue("first").lastHeartbeat)
+        assertEquals(11, second.localSnapshot().nodes.getValue("first").lastHeartbeat)
+    }
+
+    @Test
     fun seedReplaysBootstrapAndRegistryAfterRestart() = runTest {
         val firstCluster = Cluster(backgroundScope.coroutineContext)
         val log = MemoryRaftLog()

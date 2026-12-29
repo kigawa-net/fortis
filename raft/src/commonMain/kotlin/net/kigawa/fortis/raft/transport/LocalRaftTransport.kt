@@ -7,6 +7,8 @@ import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotResponse
+import net.kigawa.fortis.raft.transfer.TimeoutNowRequest
+import net.kigawa.fortis.raft.transfer.TimeoutNowResponse
 import net.kigawa.fortis.raft.vote.RequestVoteRequest
 import net.kigawa.fortis.raft.vote.RequestVoteResponse
 
@@ -35,6 +37,9 @@ class LocalRaftTransport : RaftTransport {
 
     override suspend fun installSnapshotChunk(peerId: String, chunk: InstallSnapshotChunk): InstallSnapshotChunkResponse =
         runtime(peerId).handleInstallSnapshotChunk(chunk)
+
+    override suspend fun timeoutNow(peerId: String, request: TimeoutNowRequest): TimeoutNowResponse =
+        runtime(peerId).handleTimeoutNow(request)
 
     private fun runtime(peerId: String): RaftRuntime =
         runtimes[peerId] ?: throw RaftPeerUnavailableException(peerId)

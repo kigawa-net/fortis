@@ -54,13 +54,19 @@
 - Meta Raft の snapshot から Router を再構築し、レンジ境界と epoch を反映できる。
 - split のデータ複製とルーティング切替は `RangeSplitMigrator`（Meta split 前の移行 + 切替 + retire）で実装済み。プロセスをまたぐ fence は `MetaRaft.beginSplit` で配信済み。
 - merge（split の逆）は `RangeMergeMigrator` と `MetaRaft.beginMerge` / `merge` で実装済み（MERGING で fence → 移行 → 原子 merge → 左右を retire）。
+- Node・レンジごとの永続ストレージ名前空間（`RaftStorageNamespace` / `GroupStorageNamespace`）を追加し、複数レンジの独立状態が再起動後にスナップショット＋ログ再生で復元されることを `MultiRangePersistenceRestartTest` で検証。
+- 複数 Range 横断 scan（`MultiRangeScanClient`）を MVP 実装。グループ別固定 revision のカーソルでページングし、compact 失効・epoch 変更・不正カーソルは fail closed（[multi-range-scan-contract.md](multi-range-scan-contract.md)）。公開 KV API への接続は未実装。
 
 ### Phase 5 — Meta Raft (#23): メタデータ複製・昇格・移動計画を実装済み
 
 - PR #72 で専用 Raft Group の bootstrap、node registry と range map の複製、メタデータ上の原子的な split を実装。
-- Meta Raft の Learner 追加・catch-up・voter 昇格と、負荷に基づくレプリカ移動計画の算出を実装。
+- Meta Raft の Learner 追加・catch-up・voter 昇格・旧 voter の除外（joint 構成の Begin/Finish）と、負荷に基づくレプリカ移動計画の算出を実装。
 - Meta Raft のレプリカ配置を epoch 付きで更新し、`RaftGroupManager.reconcile` でローカルグループの epoch 更新・生成・停止を行える。
-- 残件はレプリカの実データ移動、旧 voter の除外。（split / merge のデータ複製と安全な切り替えは Phase 13 で実装済み）
+- 再配置の操作ジャーナル（Operation ID / Phase）を Meta Raft に複製し、`RebalanceController` から移動実行・配置切替・クラッシュ後の再開を行える。`RangeReplicaMigrator` が旧レプリカを freeze して新レプリカ構成へ実データをコピーし、Meta 切替前に失敗しても再開できる。（split / merge のデータ複製と安全な切り替えは Phase 13 で実装済み）
+- 障害ドメインと容量を考慮した配置計画（`NodePlacement` と `RebalancePlanner` の overload）を追加し、同一ドメイン重複の解消と容量超過の回避に対応。
+- Leader Transfer を Replica Migration と別操作として実装（`RaftRuntime.transferLeadership` / `RaftGroupManager.transferLeadership`、TimeoutNow RPC）。対象が投票者でログ末尾まで追いついていることを要求する。
+- Meta Raft の bootstrap / quorum 配置 / disaster recovery を [Meta Raft の運用設計](meta-raft.md) に整理し、`MetaQuorumPlacement` の配置計画・検証と多数派喪失時の動作テストを追加。
+- 残件はバックアップ復元の運用自動化。
 
 ### Phase 6 — Transaction (#24): 固定レンジ構成で実装済み
 

@@ -43,6 +43,9 @@ object RaftLogEvents {
     /** InstallSnapshot 受信。 */
     const val INSTALL_SNAPSHOT_RECEIVED = "install_snapshot.received"
 
+    /** トランザクション prepare 完了。 */
+    const val TXN_PREPARED = "txn.prepared"
+
     /** トランザクション commit 成功。 */
     const val TXN_COMMITTED = "txn.committed"
 

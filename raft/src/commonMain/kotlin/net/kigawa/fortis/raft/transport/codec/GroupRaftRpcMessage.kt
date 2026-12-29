@@ -14,5 +14,6 @@ internal fun RaftRpcMessage.senderId(): String = when (this) {
     is RaftRpcMessage.AppendEntries -> request.leaderId
     is RaftRpcMessage.SnapshotChunk -> chunk.leaderId
     is RaftRpcMessage.InstallSnapshot -> request.leaderId
+    is RaftRpcMessage.TimeoutNow -> request.leaderId
     else -> throw RaftTransportException("Raft RPC server received a response message")
 }

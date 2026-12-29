@@ -8,6 +8,7 @@ import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.txn.TxnCoordinator
 import net.kigawa.fortis.raft.txn.TxnParticipant
+import net.kigawa.fortis.raft.txn.TxnState
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
 import kotlin.test.Test
@@ -67,7 +68,27 @@ class MetricsHookTest {
         assertFalse(aborted.commit())
 
         val snapshot = metrics.snapshot()
+        assertEquals(1L, snapshot.counters[RaftMetrics.TXN_PREPARED])
         assertEquals(1L, snapshot.counters[RaftMetrics.TXN_COMMITTED])
+        assertEquals(1L, snapshot.counters[RaftMetrics.TXN_ABORTED])
+    }
+
+    @Test
+    fun coordinatorCountsRecoveredTransactions() = runTest {
+        val engine = MemoryMvccStorageEngine()
+        engine.putAt(byteArrayOf(1), byteArrayOf(10), 1)
+        val participant = TxnParticipant("g1", engine)
+        val metrics = InMemoryMetrics()
+        val coordinator = TxnCoordinator(mapOf("g1" to participant), metrics = metrics)
+
+        val txn = coordinator.begin()
+        txn.put("g1", byteArrayOf(1), byteArrayOf(20))
+        assertTrue(participant.prepare(txn.record))
+        txn.record.state = TxnState.PREPARED
+
+        assertEquals(1, coordinator.recover())
+        val snapshot = metrics.snapshot()
+        assertEquals(1L, snapshot.counters[RaftMetrics.TXN_RECOVERED])
         assertEquals(1L, snapshot.counters[RaftMetrics.TXN_ABORTED])
     }
 

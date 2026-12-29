@@ -19,8 +19,9 @@ import net.kigawa.fortis.storage.engine.ByteArrayKey
  * presumed-abort も適用済みグループを巻き戻せない。本番利用には耐久化された
  * 確定判断（Raft ログ経由）、冪等な参加者回復、原子可視性の実装が必要。
  *
- * @param metrics 非 null なら commit/abort の確定時に
- * [RaftMetrics.TXN_COMMITTED]/[RaftMetrics.TXN_ABORTED] を加算する。
+ * @param metrics 非 null なら prepare 完了・commit/abort 確定・回復時に
+ * [RaftMetrics.TXN_PREPARED]/[RaftMetrics.TXN_COMMITTED]/[RaftMetrics.TXN_ABORTED]/
+ * [RaftMetrics.TXN_RECOVERED] を加算する。
  * @param logger 非 null なら commit/abort 時に構造化ログを出力する。
  */
 class TxnCoordinator(
@@ -136,6 +137,12 @@ class TxnCoordinator(
                 prepared.add(participant)
             }
             record.state = TxnState.PREPARED
+            metrics?.incrementCounter(RaftMetrics.TXN_PREPARED)
+            logger?.info(
+                RaftLogEvents.COMPONENT_TXN,
+                RaftLogEvents.TXN_PREPARED,
+                mapOf("txnId" to record.id.toString()),
+            )
             val committed = mutableListOf<TxnParticipant>()
             try {
                 for (participant in prepared) {
@@ -201,6 +208,7 @@ class TxnCoordinator(
                 }
                 record.state = TxnState.ABORTED
                 metrics?.incrementCounter(RaftMetrics.TXN_ABORTED)
+                metrics?.incrementCounter(RaftMetrics.TXN_RECOVERED)
                 count += 1
                 logger?.warn(
                     RaftLogEvents.COMPONENT_TXN,

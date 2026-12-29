@@ -5,6 +5,8 @@ import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.raft.RaftPersistentState
 import net.kigawa.fortis.raft.RaftPersistentStateStore
 import net.kigawa.fortis.raft.log.RaftLog
+import net.kigawa.fortis.raft.metrics.FortisMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
 import net.kigawa.fortis.raft.node.RaftTimer
 import net.kigawa.fortis.raft.vote.RaftVolatileState
@@ -19,6 +21,7 @@ class InstallSnapshotHandler(
     private val snapshotApplier: RaftSnapshotApplier = RaftSnapshotApplier.NoOp,
     initialLastIncludedIndex: Long = 0,
     private val snapshotStore: FileRaftSnapshotStore? = null,
+    private val metrics: FortisMetrics? = null,
 ) {
     private val mutex = Mutex()
     private val reassembler = SnapshotReassembler()
@@ -88,5 +91,6 @@ class InstallSnapshotHandler(
         volatileState.lastApplied = maxOf(volatileState.lastApplied, metadata.lastIncludedIndex)
         log.compactThrough(metadata, volatileState.lastApplied)
         lastIncludedIndex = metadata.lastIncludedIndex
+        metrics?.incrementCounter(RaftMetrics.SNAPSHOTS_INSTALLED)
     }
 }

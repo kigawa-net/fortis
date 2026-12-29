@@ -128,6 +128,69 @@ object RebalancePlanner {
         }
     }
 
+    /**
+     * 障害ドメインと容量を考慮して、偏り・同一ドメイン重複を減らす移動を算出する。
+     *
+     * 既存の [planReplicaMigrations] と同じく、各レンジにつき最大 1 件、負荷の大きい
+     * レンジから処理する。追加の制約:
+     * - 移動先は容量 ([NodePlacement.capacity]) を超えない（未指定なら無制限）
+     * - 移動先の障害ドメインは、移動後に同じレンジのレプリカが残るドメインと重ならない
+     * - 同一ドメインに重複したレプリカがあるレンジは、負荷改善が小さくても重複を解消する移動を選ぶ
+     */
+    fun planReplicaMigrations(
+        nodeLoads: Map<String, Long>,
+        ranges: Collection<RangeReplicaLoad>,
+        nodePlacements: Map<String, NodePlacement>,
+        eligibleTargets: Set<String> = nodeLoads.keys,
+    ): List<ReplicaMigration> {
+        require(nodeLoads.values.all { it >= 0 } && nodeLoads.keys.containsAll(eligibleTargets))
+        require(nodePlacements.keys.containsAll(nodeLoads.keys)) { "Missing node placement" }
+        require(ranges.map { it.rangeId }.toSet().size == ranges.size) { "Duplicate range load" }
+        val unaccounted = nodeLoads.toMutableMap()
+        for (range in ranges) {
+            for (nodeId in range.replicas) {
+                val available = unaccounted[nodeId] ?: -1L
+                require(available >= range.loadPerReplica) { "Missing or insufficient load on node $nodeId" }
+                unaccounted[nodeId] = available - range.loadPerReplica
+            }
+        }
+        val projected = nodeLoads.toMutableMap()
+        val sortedRanges = ranges.sortedWith(compareByDescending<RangeReplicaLoad> { it.loadPerReplica }
+            .thenBy { it.rangeId.value })
+        return buildList {
+            for (range in sortedRanges) {
+                val domains = range.replicas.associateWith { nodePlacements.getValue(it).faultDomain }
+                val duplicated = domains.values.groupingBy { it }.eachCount().filter { it.value > 1 }.keys
+                val from = if (duplicated.isNotEmpty()) {
+                    val candidates = range.replicas.filter { domains.getValue(it) in duplicated }
+                    candidates.minWith(compareByDescending<String> { projected.getValue(it) }.thenBy { it })
+                } else {
+                    range.replicas.minWith(
+                        compareByDescending<String> { projected.getValue(it) }.thenBy { it },
+                    )
+                }
+                val remainingDomains = domains.filterKeys { it != from }.values.toSet()
+                val to = (eligibleTargets - range.replicas)
+                    .filter { candidate ->
+                        val placement = nodePlacements.getValue(candidate)
+                        val capacity = placement.capacity
+                        val withinCapacity = capacity == null ||
+                            projected.getValue(candidate) + range.loadPerReplica <= capacity
+                        withinCapacity && placement.faultDomain !in remainingDomains
+                    }
+                    .minWithOrNull(compareBy<String> { projected.getValue(it) }.thenBy { it })
+                    ?: continue
+                val sourceLoad = projected.getValue(from)
+                val targetLoad = projected.getValue(to)
+                val repairsDomain = domains.getValue(from) in duplicated
+                if (!repairsDomain && sourceLoad - targetLoad <= range.loadPerReplica) continue
+                projected[from] = sourceLoad - range.loadPerReplica
+                projected[to] = targetLoad + range.loadPerReplica
+                add(ReplicaMigration(range.rangeId, from, to))
+            }
+        }
+    }
+
     private fun slotOwner(index: Int, rangeCount: Int, memberCount: Int): Int {
         val base = rangeCount / memberCount
         val remainder = rangeCount % memberCount

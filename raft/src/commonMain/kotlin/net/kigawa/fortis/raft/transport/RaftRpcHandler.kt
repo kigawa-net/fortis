@@ -27,6 +27,11 @@ class RaftRpcHandler(
             runtime.handleInstallSnapshot(message.request),
         )
 
+        is RaftRpcMessage.TimeoutNow -> RaftRpcMessage.TimeoutNowResult(
+            runtime.handleTimeoutNow(message.request),
+        )
+
+        is RaftRpcMessage.TimeoutNowResult,
         is RaftRpcMessage.SnapshotChunkResult,
         is RaftRpcMessage.RequestVoteResult,
         is RaftRpcMessage.AppendEntriesResult,

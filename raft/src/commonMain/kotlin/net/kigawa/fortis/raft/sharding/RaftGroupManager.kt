@@ -5,6 +5,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.raft.RaftCommand
+import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.runtime.RaftReadLeadershipLostException
 import net.kigawa.fortis.raft.runtime.RaftReadNotLeaderException
@@ -16,6 +17,7 @@ import net.kigawa.fortis.raft.transport.RaftRpcHandler
 import net.kigawa.fortis.raft.transport.RaftTransportException
 import net.kigawa.fortis.raft.transport.codec.GroupRaftRpcMessage
 import net.kigawa.fortis.raft.transport.codec.senderId
+import net.kigawa.fortis.storage.engine.mvcc.MvccScanResult
 
 /** 同一ノードのレンジ別 Raft ランタイムを管理する。 */
 class RaftGroupManager(
@@ -101,6 +103,64 @@ class RaftGroupManager(
     /** 再配置の切り替えを反映する。 */
     suspend fun advancePlacementEpoch(route: RangeRoute): RangeMetadata = change(route, RangeMetadata::relocated)
 
+    /**
+     * 担当レンジのリーダーを [targetNodeId] へ移す（レプリカ移行とは別操作）。
+     *
+     * 呼び出し元のレンジがこのノードのリーダーで、対象が追いついている必要がある。
+     */
+    suspend fun transferLeadership(route: RangeRoute, targetNodeId: String) {
+        withRange(route) { group ->
+            group.runtime.transferLeadership(targetNodeId)
+        }
+    }
+
+    /**
+     * レプリカ移行のためレンジを停止し、以降のクライアント操作と RPC を拒否する。
+     *
+     * 再呼び出しは冪等。停止後も [migrationRecords] でローカル状態を読める。
+     */
+    suspend fun freezeForMigration(route: RangeRoute): RangeMetadata = metadataLock.withLock {
+        val group = find(route)
+        group.clientLock.withLock {
+            group.metadata.checkEpoch(route)
+            if (group.frozen) return@withLock group.metadata
+            if (group.metadata.state != RangeState.ACTIVE) throw RangeUnavailableException(route.rangeId)
+            group.frozen = true
+            withContext(NonCancellable) {
+                group.runtime.stop()
+            }
+            group.metadata
+        }
+    }
+
+    /**
+     * 停止済みレンジのローカル状態から [after] より大きいキーを最大 [limit] 件読む。
+     *
+     * 移行元リーダーの停止後に一貫したスナップショットを読むための internal 用途。
+     */
+    suspend fun migrationRecords(route: RangeRoute, after: ByteArray?, limit: Int): List<ScanEntry> {
+        require(limit > 0) { "scan limit must be positive" }
+        return withRange(route, allowFenced = true) { group ->
+            check(group.frozen) { "Range ${route.rangeId.value} must be frozen for migration" }
+            val reader = group.runtime.currentNode.stateMachine as? LocalKvReader
+                ?: error("State machine does not support local reads")
+            reader.scanAfter(group.metadata.keyRange, after, limit)
+        }
+    }
+
+    /**
+     * 移行の再試行・後始末のため、ローカルグループを墓標を残さず停止・登録解除する。
+     *
+     * 対象が存在しない場合は false を返す。通常のレンジ削除には [reconcile] / [delete] を使うこと。
+     */
+    suspend fun discardLocalGroup(rangeId: RangeId): Boolean = metadataLock.withLock {
+        val group = registryLock.withLock { groups[rangeId] } ?: return@withLock false
+        group.clientLock.withLock {
+            unload(group)
+        }
+        true
+    }
+
     private suspend fun change(route: RangeRoute, update: (RangeMetadata) -> RangeMetadata): RangeMetadata =
         metadataLock.withLock {
             withRange(route) { group -> update(group.metadata).also { group.metadata = it } }
@@ -142,7 +202,8 @@ class RaftGroupManager(
         // Fence the old routes before asking the caller to supply any new runtimes.
         for (metadata in ranges) applyMetaMetadata(metadata)
         for (metadata in ranges) {
-            if (metadata.state == RangeState.ACTIVE && metadata.rangeId !in groups) {
+            val locallyPlaced = metadata.replicas.isEmpty() || nodeId in metadata.replicas
+            if (metadata.state == RangeState.ACTIVE && metadata.rangeId !in groups && locallyPlaced) {
                 val runtime = createRuntime(metadata) ?: continue
                 startGroup(metadata, runtime)
             }
@@ -158,9 +219,31 @@ class RaftGroupManager(
             return
         }
         group.clientLock.withLock {
-            if (metadata.epoch == group.metadata.epoch) return
-            if (metadata.state == RangeState.DELETED) retire(group, metadata)
-            else group.metadata = metadata
+            val movedAway = metadata.state == RangeState.ACTIVE &&
+                metadata.replicas.isNotEmpty() && nodeId !in metadata.replicas
+            if (metadata.epoch == group.metadata.epoch) {
+                if (movedAway) unload(group)
+                return
+            }
+            when {
+                metadata.state == RangeState.DELETED -> retire(group, metadata)
+                movedAway -> unload(group)
+                else -> group.metadata = metadata
+            }
+        }
+    }
+
+    /** 墓標を残さずローカルグループを停止して取り除く。呼び出し側は clientLock を保持する。 */
+    private suspend fun unload(group: Group) {
+        group.rpcLock.withLock {
+            withContext(NonCancellable) {
+                group.frozen = true
+                try {
+                    group.runtime.stop()
+                } finally {
+                    registryLock.withLock { groups.remove(group.metadata.rangeId) }
+                }
+            }
         }
     }
 
@@ -231,13 +314,93 @@ class RaftGroupManager(
         }
     }
 
+    /**
+     * 担当レンジの quorum を確認し、適用済みの最大 revision を返す。
+     * 状態機械が revision 固定スキャンに未対応なら null。
+     */
+    suspend fun currentRevision(route: RangeRoute): RangeResponse<Long?> {
+        return withRange(route) { group ->
+            responding(group) {
+                group.runtime.linearizableRead { machine ->
+                    (machine as? StorageEngineStateMachine)?.latestRevision()
+                }
+            }
+        }
+    }
+
+    /**
+     * 担当レンジの範囲 [bounds] と prefix を固定 revision [readRevision] で走査する。
+     * 返すのは `after` より大きい可視キーをキー順に最大 [limit] 件。
+     * compact 失効・未適用 revision・非対応状態機械は [RangeFixedScanResult] で明示する。
+     */
+    suspend fun scanAtRevision(
+        route: RangeRoute,
+        bounds: KeyRange,
+        prefix: ByteArray,
+        readRevision: Long,
+        after: ByteArray?,
+        limit: Int,
+    ): RangeResponse<RangeFixedScanResult> {
+        require(limit > 0) { "limit must be positive" }
+        val targetPrefix = prefix.copyOf()
+        val targetAfter = after?.copyOf()
+        return withRange(route) { group ->
+            group.metadata.requireBounds(bounds)
+            responding(group) {
+                group.runtime.linearizableRead { machine ->
+                    val state = machine as? StorageEngineStateMachine
+                        ?: return@linearizableRead RangeFixedScanResult.Unsupported
+                    scanRangeAt(state, bounds, targetPrefix, readRevision, targetAfter, limit)
+                }
+            }
+        }
+    }
+
+    private suspend fun scanRangeAt(
+        state: StorageEngineStateMachine,
+        bounds: KeyRange,
+        prefix: ByteArray,
+        readRevision: Long,
+        after: ByteArray?,
+        limit: Int,
+    ): RangeFixedScanResult {
+        val latest = state.latestRevision()
+        if (readRevision > latest) return RangeFixedScanResult.RevisionUnavailable(readRevision, latest)
+        val entries = mutableListOf<ScanEntry>()
+        var cursor = after
+        while (true) {
+            when (val page = state.scanPrefixAt(prefix, readRevision, cursor, 256)) {
+                is MvccScanResult.Compacted -> return RangeFixedScanResult.Compacted(page.floor)
+                is MvccScanResult.Page -> {
+                    for (entry in page.entries) {
+                        val key = entry.key
+                        val end = bounds.endExclusive
+                        if (end != null && KeyOrder.compare(key, end) >= 0) {
+                            return RangeFixedScanResult.Page(entries, hasMore = false)
+                        }
+                        if (!bounds.contains(key)) continue
+                        if (entries.size == limit) {
+                            return RangeFixedScanResult.Page(entries, hasMore = true)
+                        }
+                        entries += ScanEntry(key, entry.value, entry.version)
+                    }
+                    if (!page.hasMore) {
+                        return RangeFixedScanResult.Page(entries, hasMore = false)
+                    }
+                    cursor = page.entries.lastOrNull()?.key
+                        ?: return RangeFixedScanResult.Page(entries, hasMore = false)
+                }
+            }
+        }
+    }
+
     /** 指定グループのピアから届いた Raft RPC を処理する。 */
     suspend fun handleRpc(request: GroupRaftRpcMessage): GroupRaftRpcMessage {
         val group = registryLock.withLock { groups[RangeId(request.groupId)] }
             ?: throw RaftTransportException("Unknown Raft group: ${request.groupId}")
         return group.rpcLock.withLock {
             val sender = request.message.senderId()
-            if (group.retired || !group.handler.isKnownPeer(sender)) {
+            if (group.retired || group.frozen || !group.handler.isKnownPeer(sender)) {
                 throw RaftTransportException("Raft peer $sender is unavailable in group ${request.groupId}")
             }
             GroupRaftRpcMessage(request.groupId, group.handler.handle(request.message))
@@ -275,7 +438,7 @@ class RaftGroupManager(
             group.metadata.checkEpoch(route)
             val state = group.metadata.state
             if (state == RangeState.DELETED ||
-                (!allowFenced && (state == RangeState.SPLITTING || state == RangeState.MERGING))
+                (!allowFenced && (group.frozen || state == RangeState.SPLITTING || state == RangeState.MERGING))
             ) {
                 throw RangeUnavailableException(route.rangeId)
             }
@@ -315,6 +478,7 @@ class RaftGroupManager(
         val clientLock = Mutex()
         val rpcLock = Mutex()
         var retired = false // Protected by rpcLock.
+        var frozen = false // Protected by clientLock and rpcLock.
         val handler = RaftRpcHandler(runtime)
     }
 }

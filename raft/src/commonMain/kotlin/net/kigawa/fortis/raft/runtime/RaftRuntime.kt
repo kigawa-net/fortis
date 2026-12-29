@@ -26,6 +26,9 @@ import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.logging.NoOpLogger
 import net.kigawa.fortis.raft.logging.RaftLogEvents
 import net.kigawa.fortis.raft.logging.RaftLogger
+import net.kigawa.fortis.raft.metrics.FortisMetrics
+import net.kigawa.fortis.raft.metrics.NoOpMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.node.RaftNode
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
@@ -38,6 +41,8 @@ import net.kigawa.fortis.raft.snapshot.FileRaftSnapshotStore
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunks
+import net.kigawa.fortis.raft.transfer.TimeoutNowRequest
+import net.kigawa.fortis.raft.transfer.TimeoutNowResponse
 import net.kigawa.fortis.raft.transport.RaftTransport
 import net.kigawa.fortis.raft.transport.RaftTransportException
 import net.kigawa.fortis.raft.vote.RaftVotingConfiguration
@@ -54,6 +59,7 @@ class RaftRuntime(
     private val logger: RaftLogger,
     private val snapshotStore: FileRaftSnapshotStore? = null,
     private val snapshotChunkBytes: Int? = null,
+    private val metrics: FortisMetrics = NoOpMetrics,
 ) {
     /** 既存のコンストラクタを維持し、ログ出力を無効にして生成する。 */
     constructor(
@@ -96,6 +102,7 @@ class RaftRuntime(
         snapshotApplier,
         initialLastIncludedIndex = initialNode.volatileState.lastApplied,
         snapshotStore = snapshotStore,
+        metrics = metrics,
     )
     private val proposalJob = SupervisorJob(proposalCoroutineContext[Job])
     private val proposalScope = CoroutineScope(proposalCoroutineContext + proposalJob)
@@ -138,6 +145,7 @@ class RaftRuntime(
         node = result.node
         logLeadershipTransition(previous, node)
         settlePending()
+        refreshStateMetrics()
         result.value
     }
 
@@ -150,6 +158,7 @@ class RaftRuntime(
         rememberLeader(request.term, request.leaderId)
         logLeadershipTransition(previous, node)
         settlePending()
+        refreshStateMetrics()
         result.value
     }
 
@@ -174,6 +183,7 @@ class RaftRuntime(
         rememberLeader(request.term, request.leaderId)
         logLeadershipTransition(previous, node)
         settlePending()
+        refreshStateMetrics()
         response
     }
 
@@ -184,6 +194,7 @@ class RaftRuntime(
         if (chunk.term >= previousTerm && node !is FollowerNode) node = node.follower()
         rememberLeader(chunk.term, chunk.leaderId)
         settlePending()
+        refreshStateMetrics()
         response
     }
 
@@ -218,6 +229,9 @@ class RaftRuntime(
         val store = checkNotNull(snapshotStore) { "Snapshot store is required for compaction" }
         store.save(metadata, data)
         node.log.compactThrough(metadata, node.volatileState.lastApplied)
+        metrics.incrementCounter(RaftMetrics.SNAPSHOTS_TAKEN)
+        metrics.incrementCounter(RaftMetrics.COMPACTIONS)
+        refreshStateMetrics()
         return (node as? LeaderNode)?.updateSnapshotMetadata(metadata)
     }
 
@@ -238,6 +252,7 @@ class RaftRuntime(
                 mapOf("term" to node.persistentState.currentTerm.toString()),
             )
             logLeadershipTransition(previous, node)
+            refreshStateMetrics()
             val candidate = node as? CandidateNode ?: return
             ElectionRound(candidate, result.value, candidate.votingPeers().toList())
         }
@@ -278,6 +293,69 @@ class RaftRuntime(
                 )
                 logLeadershipTransition(previous, node)
                 settlePending()
+                refreshStateMetrics()
+            }
+        }
+    }
+
+    /**
+     * リーダーから送られた TimeoutNow を受け、対象フォロワーを即時選挙へ進める。
+     *
+     * 任期が現在未満・投票権なし・すでにリーダーの場合は拒否する。
+     * レプリカ移行とは別操作であり、呼び出し側は現在のリーダーが対象を指定する。
+     */
+    suspend fun handleTimeoutNow(request: TimeoutNowRequest): TimeoutNowResponse {
+        val rejection = mutex.withLock {
+            if (request.term < node.persistentState.currentTerm) {
+                return@withLock TimeoutNowResponse(node.persistentState.currentTerm, false)
+            }
+            if (node is LeaderNode || !node.canVote()) {
+                return@withLock TimeoutNowResponse(node.persistentState.currentTerm, false)
+            }
+            if (request.term > node.persistentState.currentTerm) {
+                observeHigherTerm(request.term)
+            }
+            null
+        }
+        if (rejection != null) return rejection
+        onElectionTimeout()
+        return mutex.withLock { TimeoutNowResponse(node.persistentState.currentTerm, true) }
+    }
+
+    /**
+     * 現在のリーダーから対象フォロワーへリーダーを移す（レプリカ移行とは別操作）。
+     *
+     * 対象が投票者でかつログ末尾まで追いつている場合のみ実行する。対象は即時選挙を開始し、
+     * 成功後はこのノードもフォロワーになる。対象の追いつき確認・送信は別操作で行うこと。
+     */
+    suspend fun transferLeadership(targetPeerId: String, timeout: Duration = 5.seconds) {
+        require(timeout.isPositive() && timeout.isFinite()) { "timeout must be positive and finite" }
+        val request = mutex.withLock {
+            val leader = node as? LeaderNode ?: throw IllegalStateException("Only leader can transfer leadership")
+            leader.refreshReplicationPeers()
+            require(targetPeerId in leader.votingPeers()) { "Unknown voting peer: $targetPeerId" }
+            val lastIndex = leader.log.lastIndex()
+            val progress = requireNotNull(leader.peerProgress[targetPeerId]) {
+                "Unknown peer progress: $targetPeerId"
+            }
+            require(progress.matchIndex >= lastIndex) {
+                "Target $targetPeerId is not caught up: match=${progress.matchIndex} last=$lastIndex"
+            }
+            TimeoutNowRequest(leader.persistentState.currentTerm, leader.nodeId)
+        }
+        val response = withTimeout(timeout) { transport.timeoutNow(targetPeerId, request) }
+        mutex.withLock {
+            if (response.term > node.persistentState.currentTerm) observeHigherTerm(response.term)
+        }
+        require(response.accepted) { "Leader transfer to $targetPeerId was rejected" }
+        mutex.withLock {
+            if (node is LeaderNode && node.persistentState.currentTerm == request.term) {
+                val previous = node
+                node = node.follower()
+                node.timer.reset(RaftTimeoutEvent.Election)
+                logLeadershipTransition(previous, node)
+                settlePending()
+                refreshStateMetrics()
             }
         }
     }
@@ -364,6 +442,8 @@ class RaftRuntime(
                         )
                         val round = leaderRound(leader)
                         if (completion.isActive) proposals[entry.index] = PendingProposal(round, entry, completion)
+                        metrics.incrementCounter(RaftMetrics.PROPOSALS_SUBMITTED)
+                        refreshStateMetrics()
                         settlePending()
                         round
                     }
@@ -411,6 +491,7 @@ class RaftRuntime(
                         val leader = node as? LeaderNode ?: throw RaftReadNotLeaderException()
                         val round = leaderRound(leader)
                         reads.add(ReadIndexRequestContext(round, completion, probeJob))
+                        metrics.incrementCounter(RaftMetrics.READ_INDEX_REQUESTS)
                         settleReads()
                         if (leader.isReady) null else round
                     }
@@ -579,7 +660,9 @@ class RaftRuntime(
             snapshotAttempts.remove(peerId)
             node = round.leader.handleInstallSnapshotResponse(peerId, attempt.request, response)
             logReplicationResult(peerId, true)
+            metrics.incrementCounter(RaftMetrics.SNAPSHOTS_SENT)
             settlePending()
+            refreshStateMetrics()
             isCurrentLeader(round)
         }
     }
@@ -613,6 +696,7 @@ class RaftRuntime(
             node = round.leader.handleAppendEntriesResponse(peerId, attempt.request, response)
             logReplicationResult(peerId, response.success)
             settlePending()
+            refreshStateMetrics()
             !response.success && isCurrentLeader(round)
         }
     }
@@ -649,12 +733,28 @@ class RaftRuntime(
         appendAttempts.clear()
         snapshotAttempts.clear()
         settlePending()
+        refreshStateMetrics()
         node.timer.reset(RaftTimeoutEvent.Election)
         return true
     }
 
+    /** 現在の任期・コミット位置・適用位置・複製遅延のゲージを更新する。 */
+    private suspend fun refreshStateMetrics() {
+        val current = node
+        metrics.setGauge(RaftMetrics.CURRENT_TERM, current.persistentState.currentTerm)
+        metrics.setGauge(RaftMetrics.COMMIT_INDEX, current.volatileState.commitIndex)
+        metrics.setGauge(RaftMetrics.LAST_APPLIED, current.volatileState.lastApplied)
+        val lag = (current as? LeaderNode)?.let { leader ->
+            val lastIndex = current.log.lastIndex()
+            leader.peerProgress.values.maxOfOrNull { progress ->
+                (lastIndex - progress.matchIndex).coerceAtLeast(0L)
+            } ?: 0L
+        } ?: 0L
+        metrics.setGauge(RaftMetrics.REPLICATION_LAG, lag)
+    }
+
     /** リーダー昇格/降格を検出して記録する。 */
-    private fun logLeadershipTransition(from: RaftNode, to: RaftNode) {
+    private suspend fun logLeadershipTransition(from: RaftNode, to: RaftNode) {
         if (from is LeaderNode && to !is LeaderNode) {
             logger.warn(
                 RaftLogEvents.COMPONENT_RUNTIME,
@@ -662,6 +762,7 @@ class RaftRuntime(
                 mapOf("term" to to.persistentState.currentTerm.toString()),
             )
         } else if (from !is LeaderNode && to is LeaderNode) {
+            metrics.incrementCounter(RaftMetrics.LEADER_CHANGES)
             logger.info(
                 RaftLogEvents.COMPONENT_RUNTIME,
                 RaftLogEvents.LEADER_ELECTED,

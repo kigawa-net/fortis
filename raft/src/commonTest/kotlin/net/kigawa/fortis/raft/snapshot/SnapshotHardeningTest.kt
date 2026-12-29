@@ -6,6 +6,10 @@ import net.kigawa.fortis.raft.append.*
 import net.kigawa.fortis.raft.follower.FollowerNode
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.*
+import net.kigawa.fortis.raft.logging.NoOpLogger
+import net.kigawa.fortis.raft.metrics.InMemoryMetrics
+import net.kigawa.fortis.raft.metrics.NoOpMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.node.*
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.transport.*
@@ -133,6 +137,19 @@ class SnapshotHardeningTest {
     }
 
     @Test
+    fun runtimeSnapshotTransferCountsSentAndInstalled() = runTest {
+        val metrics = InMemoryMetrics()
+        val f = replicationFixture(metrics)
+        f.leader.replicate()
+
+        val snapshot = metrics.snapshot()
+        assertEquals(1L, snapshot.counters[RaftMetrics.SNAPSHOTS_SENT])
+        assertEquals(1L, snapshot.counters[RaftMetrics.SNAPSHOTS_INSTALLED])
+        f.leader.stop()
+        f.follower.stop()
+    }
+
+    @Test
     fun higherTermMidTransferDemotesLeader() = runTest {
         val f = replicationFixture()
         f.transport.higherTermOffset = 20
@@ -163,7 +180,7 @@ class SnapshotHardeningTest {
         override suspend fun apply(command: RaftCommand) { applied.add(command) }
     }
 
-    private suspend fun replicationFixture(): ReplicationFixture {
+    private suspend fun replicationFixture(metrics: InMemoryMetrics? = null): ReplicationFixture {
         val codec = RaftRpcCodec(maxPayloadLength = 100)
         val channel = InMemoryRaftRpcChannel(codec)
         val rpc = RpcRaftTransport(channel, codec)
@@ -172,7 +189,8 @@ class SnapshotHardeningTest {
         val snapshots = mutableListOf<ByteArray>()
         val follower = RaftRuntime(RaftNodeBuilder("f", setOf("l"), MemoryRaftPersistentStateStore(),
             RaftVolatileState(), MemoryRaftLog(), machine(applied)).build(), rpc,
-            snapshotApplier = RaftSnapshotApplier { _, bytes -> snapshots.add(bytes) })
+            snapshotApplier = RaftSnapshotApplier { _, bytes -> snapshots.add(bytes) },
+            logger = NoOpLogger, metrics = metrics ?: NoOpMetrics)
         channel.register("f", RaftRpcHandler(follower))
         val log = MemoryRaftLog()
         for (i in 1L..5L) log.append(entry(i))
@@ -183,7 +201,8 @@ class SnapshotHardeningTest {
             mapOf("f" to RaftPeerProgress(nextIndex = 1)))
         leaderNode.updateSnapshotMetadata(boundary)
         val leader = RaftRuntime(leaderNode, transport, snapshotStore = null, snapshotChunkBytes = 20,
-            snapshotProvider = RaftSnapshotProvider { ByteArray(200) { it.toByte() } })
+            snapshotProvider = RaftSnapshotProvider { ByteArray(200) { it.toByte() } },
+            logger = NoOpLogger, metrics = metrics ?: NoOpMetrics)
         return ReplicationFixture(leader, follower, transport, applied, snapshots)
     }
 

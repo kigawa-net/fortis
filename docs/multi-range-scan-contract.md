@@ -1,0 +1,112 @@
+# 複数 Range / 複数 Group 横断 Scan 契約（MVP 実装済み）
+
+対象: Issue #22 の残項目「複数 Range の scan に必要な順序・ページング・整合性境界を設計する」。
+単一 Group 内の revision 固定 prefix scan（[revision-scan-contract.md](revision-scan-contract.md)）に加え、
+`MultiRangeScanClient` による複数ページの走査を実装した（MVP）。
+認可・Snapshot lease・公開プロトコルへの接続は未実装（8 節）。
+
+## 1. 前提
+
+- 固定レンジ構成を対象とし、scan 中に split / merge / 配置変更（epoch 更新）は起きないものとする。
+  起きた場合はカーソルを失効させる（6 節）。
+- 順序は [KeyRange](KeyOrder) と同じく、キーの符号なし辞書式順序。レンジは半開区間
+  `[startInclusive, endExclusive)` で、`RangeTable` により全域が隙間なく覆われる。
+- 各グループは独立した Raft ログ・状態機械・MVCC を持つ。**グループをまたぐグローバルな
+  スナップショットや単一の commit 順序は仮定しない**（#79 / #80）。
+- したがって本 scan が提供するのは「グループごとに固定された revision での読み取り」であり、
+  複数グループにまたがる strict serializable な snapshot ではない。この限界を API 利用者に明示する。
+
+## 2. API 案
+
+単一グループ版の `ScanRequest` / `ScanResult` を拡張せず、別操作として追加する。
+
+- `RangeScanRequest(startInclusive?, endExclusive?, prefix?, readRevisions?, cursor?, pageSize)`
+  - `startInclusive` / `endExclusive`: 走査範囲。null は先頭 / 末尾。prefix と併用する場合は
+    prefix を含む範囲に正規化する。
+  - `readRevisions`: 初回に呼び出し側がグループごとの固定 revision を指定できる（任意）。
+    省略時は初回ページの各グループ読み取りで線形化可能に確定する。
+  - `cursor`: 前ページの `nextCursor`。指定時は `readRevisions` との一致を要求する。
+  - `pageSize`: 1..1000。
+- `RangeScanResult`
+  - `Page(entries, revisions: Map<rangeId, Long>, nextCursor?)`
+  - `RevisionCompacted(rangeId, floor)` / `RevisionUnavailable(rangeId, requested, latest)`
+  - `InvalidCursor(reason)` / `Unavailable(rangeId, reason)` / `InvalidRangeChange(rangeId)` /
+    `Unsupported(reason)`
+- 各エントリは `key` / `value` / `revision` / `rangeId` を持ち、`revision` はそのグループの
+  Raft log index であることを明示する。
+
+## 3. 順序とページング
+
+- ページ内のエントリは `KeyOrder` の昇順で、`RangeTable` のレンジ順（開始キー昇順）に各グループから
+  取得した結果を結合する。tombstone は返さない（単一グループ版と同じ）。
+- カーソルは少なくとも次を不透明バイト列として保持する:
+  - プロトコル版
+  - 対象レンジの順序付き `(rangeId, placementEpoch, fixedRevision)` 一覧
+  - 直前ページの最終キー（`lastKey`）と、そのキーが属するレンジの位置
+  - 正規化済みの走査範囲と prefix
+  - チェックサム（破損検出のみ。真正性は #34 の認可で扱う）
+- `nextCursor == null` は、対象範囲の全レンジを走査し終えたことのみを意味する。
+- 続きがある場合は必ず `nextCursor` を返す。同じカーソル系列では、固定 revision の下で
+  可視キーを重複・欠落なく列挙する。
+- ページ境界はレンジ境界と独立してよい（1 ページが複数レンジにまたがってもよい）。
+
+## 4. 整合性境界
+
+- 初回ページでは、走査対象の各レンジについて線形化可能読み取りを 1 回ずつ行い、
+  そのグループの適用済み最大 revision を固定する。グループ間で revision の大小関係や
+  同時性は仮定しない。
+- 2 ページ目以降はカーソルに保存したグループ別 revision で読む。対象グループに後続の
+  put / delete が適用されても、固定 revision より大きい版しか見えないため結果は変わらない。
+- **グループ A の revision 5 とグループ B の revision 9 は同じ時点を表さない。**
+  あるグループの書き込みが確定した直後に別グループの読み取りを開始した場合も、
+  前者が後者の固定 revision に含まれる保証はない。複数グループの一貫した時間断面が必要な
+  利用者はトランザクション API（#24）または上位の整合性境界を使うこと。
+- 1 ページの評価中に compact が走ることはない（単一グループ版の排他区間を各グループで維持）。
+- リーダー交代: 固定 revision は commit 済み状態を指すため、新リーダーの線形化バリア後も
+  同じ結果を返す。読み取りを確定できなければ部分ページを返さず `Unavailable` で失敗する。
+
+## 5. MVCC compact と GC
+
+- 固定 revision が compact で失われたレンジがある場合、部分ページを返さず
+  `RevisionCompacted(rangeId, floor)` で失敗する（fail closed）。
+- scan は revision を pin せず、MVCC GC を止めない。Snapshot lease（#80）が導入されるまでは
+  呼び出し側が再試行（新しい revision で先頭から）する責務を持つ。
+- GC 境界と複数グループの active read の調整は #80 の範囲。本書は「失効を明示エラーにする」
+  以上の保証をしない。
+
+## 6. レンジ構成変更・epoch
+
+- カーソル取得後にいずれかのレンジの `placementEpoch` が変わった、split / merge された、
+  またはレンジが retire された場合、`InvalidRangeChange(rangeId)` を返して reject する。
+  古い構成の一部だけを読んで結合しない（fail closed）。
+- 新しい構成での再走査は、新しいカーソルで先頭から開始する。既存カーソルを移行しない。
+- 単一グループ版と同様、`rangeId` / `placementEpoch` / グループ別 revision を結果に含めることで、
+  クライアントが範囲の同一性を検証できるようにする。
+
+## 7. 現状の実装との差分
+
+| 項目 | 実装状況 |
+| --- | --- |
+| 1 ページ内の複数レンジ分割・結合 | `MultiRaftRouter.scan` で実装済み |
+| ページ間カーソル | `MultiRangeScanClient` + `MultiRangeScanCursorCodec`（グループ別 epoch/revision 付き）で実装済み |
+| 複数グループの固定 revision | 初回ページでグループ別に線形化可能読み取りで固定。`readRevisions` で指定も可能 |
+| compact / epoch 変化 | レンジ単位の `RevisionCompacted` / `InvalidRangeChange` で fail closed |
+| グローバル snapshot | 提供しない（明示） |
+| 公開 KV API / SDK への接続 | 未実装（内部 API のみ） |
+
+実装上の補足:
+
+- `RangeScanRequest(startInclusive?, endExclusive?, prefix, readRevisions?, cursor?, pageSize)` と
+  `RangeScanResult` は `net.kigawa.fortis.raft.scan` にある。カーソル使用時も初回と同じ
+  `startInclusive` / `endExclusive` / `prefix` を渡す。
+- `RangeFixedScanResult` と `RaftGroupManager.scanAtRevision` / `currentRevision` は
+  `net.kigawa.fortis.raft.sharding` の内部 API として追加した。
+- プロトコルは MVCC の `StorageEngineStateMachine` のみ対応（非対応は `Unsupported`）。
+
+## 8. 未決事項
+
+- `RangeScanRequest` の公開プロトコル（QUIC フレームの kind 追加、v2 互換性）と SDK 契約（#33）。
+- グループ数が多い場合のカーソル長上限（`MAX_CURSOR_BYTES` との関係）と、先行レンジを
+  読み終えた後にカーソルから省略する規則。
+- Snapshot lease（#80）導入後の pin / renew / close と本 API の関係。
+- 複数グループの一貫した時間断面を提供する上位 API（#24 トランザクションとの統合）。

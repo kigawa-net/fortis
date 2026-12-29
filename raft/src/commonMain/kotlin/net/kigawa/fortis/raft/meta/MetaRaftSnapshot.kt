@@ -24,6 +24,10 @@ data class MetaRaftSnapshot(
     val nodes: Map<String, RegisteredNode>,
     val ranges: Map<RangeId, RangeMetadata>,
     val pendingPromotion: String? = null,
+    /** 除外の joint 構成中なら対象 voter の ID。 */
+    val pendingRemoval: String? = null,
+    /** Operation ID ごとの再配置操作ジャーナル。 */
+    val operations: Map<String, MetaOperation> = emptyMap(),
 ) {
     /** 全キー空間を覆うレンジ構成から、この時点のルーターを構築する。 */
     fun toRouter(): MultiRaftRouter = MultiRaftRouter.fromMetadata(ranges.values)

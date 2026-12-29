@@ -13,4 +13,8 @@ object RaftRpcMessageType {
     /** 単一メッセージの InstallSnapshot 要求・応答。 */
     const val INSTALL_SNAPSHOT_REQUEST: Byte = 5
     const val INSTALL_SNAPSHOT_RESPONSE: Byte = 6
+
+    /** リーダー移行の TimeoutNow 要求・応答。 */
+    const val TIMEOUT_NOW_REQUEST: Byte = 10
+    const val TIMEOUT_NOW_RESPONSE: Byte = 11
 }

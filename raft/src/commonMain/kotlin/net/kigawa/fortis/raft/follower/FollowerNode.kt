@@ -6,6 +6,7 @@ import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.candidate.CandidateNode
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.RaftLog
+import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.node.RaftNode
 import net.kigawa.fortis.raft.node.RaftNodeResult
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
@@ -22,6 +23,7 @@ class FollowerNode(
     log: RaftLog,
     stateMachine: RaftStateMachine,
     timer: RaftTimer,
+    metrics: FortisMetrics? = null,
 ) : RaftNode(
     nodeId,
     peerIds,
@@ -31,6 +33,7 @@ class FollowerNode(
     log,
     stateMachine,
     timer,
+    metrics,
 ) {
     suspend fun onElectionTimeout(): RaftNodeResult<RequestVoteRequest> {
         check(canVote()) { "Only a voter can start an election" }
@@ -52,6 +55,7 @@ class FollowerNode(
             stateMachine,
             timer,
             mutableSetOf(nodeId),
+            metrics,
         )
         val request = candidate.createRequestVote()
         val nextNode = if (candidate.hasMajority()) {

@@ -4,6 +4,7 @@ import net.kigawa.fortis.raft.RaftPersistentStateStore
 import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.follower.FollowerNode
 import net.kigawa.fortis.raft.log.RaftLog
+import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.raft.snapshot.FileRaftSnapshotStore
 import net.kigawa.fortis.raft.snapshot.RaftSnapshotApplier
@@ -18,6 +19,13 @@ data class RaftNodeBuilder(
     val stateMachine: RaftStateMachine,
     val timer: RaftTimer = RaftTimer.None,
 ) {
+    /** 任意のメトリクス出力先。既定では無効。 */
+    var metrics: FortisMetrics? = null
+        private set
+
+    /** メトリクス出力先を設定した複製を返す。 */
+    fun withMetrics(value: FortisMetrics?): RaftNodeBuilder = copy().also { it.metrics = value }
+
     suspend fun build(
         snapshotStore: FileRaftSnapshotStore? = null,
         snapshotApplier: RaftSnapshotApplier = RaftSnapshotApplier.NoOp,
@@ -40,6 +48,7 @@ data class RaftNodeBuilder(
             log,
             stateMachine,
             timer,
+            metrics,
         )
     }
 }

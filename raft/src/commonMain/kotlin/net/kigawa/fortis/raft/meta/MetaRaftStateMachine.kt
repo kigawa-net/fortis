@@ -38,6 +38,7 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
             membership = state.membership?.let { ClusterMembership(it.version, it.members) },
             nodes = state.nodes.toMap(),
             ranges = state.ranges.toMap(),
+            operations = state.operations.toMap(),
         )
     }
 
@@ -65,24 +66,39 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
     // A configuration takes effect locally as soon as it is appended. The joint
     // entry needs both majorities; the final entry can only follow a committed joint entry.
     suspend fun votingConfiguration(log: RaftLog, lastApplied: Long): RaftVotingConfiguration {
-        val (appliedVoters, pending) = mutex.withLock {
-            (state.membership?.voters() ?: setOf(initialVoterId)) to state.pendingPromotion
+        val (appliedVoters, promotion, removal) = mutex.withLock {
+            Triple(
+                state.membership?.voters() ?: setOf(initialVoterId),
+                state.pendingPromotion,
+                state.pendingRemoval,
+            )
         }
         var current = appliedVoters
-        var joining = pending
+        var joining = promotion
+        var removing = removal
         for (index in lastApplied + 1..log.lastIndex()) {
             val payload = log.get(index)?.payload as? RaftLogEntryPayload.Command ?: continue
-            if (!payload.command.isPromotion()) continue
+            if (!payload.command.isVotingChange()) continue
             when (val command = payload.command.toMetaCommand()) {
                 is MetaCommand.BeginPromotion -> if (command.nodeId !in current) joining = command.nodeId
                 is MetaCommand.FinishPromotion -> if (joining == command.nodeId) {
                     current = current + command.nodeId
                     joining = null
                 }
-                else -> error("Expected a promotion entry")
+                is MetaCommand.BeginRemoveVoter -> if (command.nodeId in current) removing = command.nodeId
+                is MetaCommand.FinishRemoveVoter -> if (removing == command.nodeId) {
+                    current = current - command.nodeId
+                    removing = null
+                }
+                else -> error("Expected a voting change entry")
             }
         }
-        return RaftVotingConfiguration(current, joining?.let { current + it })
+        val next = when {
+            joining != null -> current + joining
+            removing != null -> current - removing
+            else -> null
+        }
+        return RaftVotingConfiguration(current, next)
     }
 
     suspend fun validate(
@@ -158,6 +174,33 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
                     )
                 }
             }
+            is MetaCommand.BeginRemoveVoter -> {
+                val member = requireNotNull(config.members[command.nodeId]) { "Unknown voter: ${command.nodeId}" }
+                require(member.isVoter()) { "Not a voter: ${command.nodeId}" }
+                if (state.pendingRemoval == command.nodeId) {
+                    state
+                } else {
+                    check(state.pendingPromotion == null && state.pendingRemoval == null) {
+                        "Another membership change is in progress"
+                    }
+                    require(config.voters().size > 1) { "Cannot remove the last voter" }
+                    state.copy(pendingRemoval = command.nodeId)
+                }
+            }
+            is MetaCommand.FinishRemoveVoter -> {
+                val member = config.members[command.nodeId]
+                if (member == null) {
+                    // 既に除外済みなら冪等に成功させる。
+                    state
+                } else {
+                    require(member.isVoter()) { "Not a voter: ${command.nodeId}" }
+                    check(state.pendingRemoval == command.nodeId) { "Joint configuration is not committed" }
+                    check(state.pendingPromotion == null) { "Another membership change is in progress" }
+                    state.copy(membership = config.leave(command.nodeId), pendingRemoval = null)
+                }
+            }
+            is MetaCommand.BeginOperation -> beginOperation(command)
+            is MetaCommand.AdvanceOperation -> advanceOperation(command)
             is MetaCommand.Register -> {
                 val node = command.node
                 require(state.nodes[node.nodeId].let { it == null || it == node }) { "Node already registered" }
@@ -177,6 +220,53 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
             is MetaCommand.BeginMerge -> beginMerge(command)
             is MetaCommand.Merge -> merge(command)
         }
+    }
+
+    private fun beginOperation(command: MetaCommand.BeginOperation): MetaRaftSnapshot {
+        val operation = MetaOperation(command.operationId, MetaOperationPhase.PLANNED, command.moves)
+        val existing = state.operations[operation.operationId]
+        if (existing != null) {
+            require(existing.moves == operation.moves) {
+                "Operation ID already used with different moves: ${operation.operationId}"
+            }
+            return state
+        }
+        for (move in operation.moves) {
+            val range = requireNotNull(state.ranges[move.rangeId]) {
+                "Unknown range in operation: ${move.rangeId.value}"
+            }
+            require(range.state == RangeState.ACTIVE) {
+                "Range is not active: ${move.rangeId.value}"
+            }
+            require(move.fromNodeId in range.replicas) {
+                "Move source is not a replica: range=${move.rangeId.value} node=${move.fromNodeId}"
+            }
+            require(move.toNodeId !in range.replicas) {
+                "Move target is already a replica: range=${move.rangeId.value} node=${move.toNodeId}"
+            }
+            require(state.operations.values.none { other ->
+                !other.isFinished() && other.moves.any { it.rangeId == move.rangeId }
+            }) { "Range already has an active operation: ${move.rangeId.value}" }
+        }
+        return state.copy(operations = state.operations + (operation.operationId to operation))
+    }
+
+    private fun advanceOperation(command: MetaCommand.AdvanceOperation): MetaRaftSnapshot {
+        val operation = requireNotNull(state.operations[command.operationId]) {
+            "Unknown operation: ${command.operationId}"
+        }
+        if (operation.phase == command.nextPhase) return state
+        require(operation.phase == command.expectedPhase) {
+            "Operation phase mismatch: current=${operation.phase} expected=${command.expectedPhase}"
+        }
+        require(operation.canTransitionTo(command.nextPhase)) {
+            "Invalid operation phase transition: ${operation.phase} -> ${command.nextPhase}"
+        }
+        return state.copy(
+            operations = state.operations + (
+                operation.operationId to operation.copy(phase = command.nextPhase)
+            ),
+        )
     }
 
     private fun putRange(range: RangeMetadata): MetaRaftSnapshot {

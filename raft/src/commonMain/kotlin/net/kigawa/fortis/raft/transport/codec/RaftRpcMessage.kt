@@ -6,6 +6,8 @@ import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotResponse
+import net.kigawa.fortis.raft.transfer.TimeoutNowRequest
+import net.kigawa.fortis.raft.transfer.TimeoutNowResponse
 import net.kigawa.fortis.raft.vote.RequestVoteRequest
 import net.kigawa.fortis.raft.vote.RequestVoteResponse
 
@@ -41,4 +43,10 @@ sealed interface RaftRpcMessage {
     data class InstallSnapshotResult(
         val response: InstallSnapshotResponse,
     ) : RaftRpcMessage
+
+    /** リーダー移行の即時選挙要求（TimeoutNow）。 */
+    data class TimeoutNow(val request: TimeoutNowRequest) : RaftRpcMessage
+
+    /** TimeoutNow の応答。 */
+    data class TimeoutNowResult(val response: TimeoutNowResponse) : RaftRpcMessage
 }

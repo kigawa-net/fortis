@@ -73,6 +73,60 @@ class MetaCodecTest {
     }
 
     @Test
+    fun pendingRemovalRoundTripsAndIsRejectedForLastVoter() {
+        val membership = ClusterMembership.initial(
+            listOf(ClusterMember("first"), ClusterMember("second")),
+        )
+        val snapshot = MetaRaftSnapshot(membership, emptyMap(), emptyMap(), pendingRemoval = "second")
+        val encoded = snapshot.encode()
+        val decoded = decodeMetaSnapshot(encoded)
+        assertEquals("second", decoded.pendingRemoval)
+        assertEquals(snapshot, decoded)
+        assertContentEquals(encoded, decoded.encode())
+
+        val single = MetaRaftSnapshot(
+            ClusterMembership.initial(listOf(ClusterMember("first"))),
+            emptyMap(), emptyMap(), pendingRemoval = "first",
+        )
+        kotlin.test.assertFailsWith<IllegalArgumentException> { decodeMetaSnapshot(single.encode()) }
+    }
+
+    @Test
+    fun removeVoterCommandsRoundTrip() {
+        for (command in listOf(
+            MetaCommand.BeginRemoveVoter("second"),
+            MetaCommand.FinishRemoveVoter("second"),
+        )) {
+            val raft = assertIs<RaftCommand.Put>(command.toRaftCommand())
+            assertEquals(command, raft.toMetaCommand())
+            val reencoded = assertIs<RaftCommand.Put>(raft.toMetaCommand().toRaftCommand())
+            assertContentEquals(raft.key, reencoded.key)
+            assertContentEquals(raft.value, reencoded.value)
+        }
+    }
+
+    @Test
+    fun operationJournalRoundTripsAndCommandsEncode() {
+        val operation = MetaOperation(
+            "op-1",
+            MetaOperationPhase.COPYING,
+            listOf(ReplicaMigration(RangeId("r1"), "n1", "n2")),
+        )
+        val snapshot = MetaRaftSnapshot(null, emptyMap(), emptyMap(), operations = mapOf("op-1" to operation))
+        val decoded = decodeMetaSnapshot(snapshot.encode())
+        assertEquals(snapshot, decoded)
+
+        val begin = MetaCommand.BeginOperation("op-1", operation.moves)
+        val beginRaft = assertIs<RaftCommand.Put>(begin.toRaftCommand())
+        assertEquals(begin, beginRaft.toMetaCommand())
+        val advance = MetaCommand.AdvanceOperation(
+            "op-1", MetaOperationPhase.COPYING, MetaOperationPhase.READY,
+        )
+        val advanceRaft = assertIs<RaftCommand.Put>(advance.toRaftCommand())
+        assertEquals(advance, advanceRaft.toMetaCommand())
+    }
+
+    @Test
     fun beginSplitLogRoundTrips() {
         val command = MetaCommand.BeginSplit(RangeId("parent"), 7)
         val raft = assertIs<RaftCommand.Put>(command.toRaftCommand())

@@ -6,6 +6,8 @@ import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.RaftPersistentState
 import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntry
+import net.kigawa.fortis.raft.metrics.InMemoryMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
 import net.kigawa.fortis.raft.node.RaftTimer
 import net.kigawa.fortis.raft.vote.RaftVolatileState
@@ -96,6 +98,25 @@ class InstallSnapshotHandlerTest {
     }
 
     @Test
+    fun freshInstallCountsSnapshotMetricAndStaleIsIgnored() = runTest {
+        val fixture = Fixture(term = 2)
+        fixture.appendEntries(1L..3L, term = 2)
+        val request = InstallSnapshotRequest(
+            term = 2,
+            leaderId = "leader-1",
+            metadata = SnapshotMetadata(2, 2),
+            data = byteArrayOf(7),
+        )
+
+        fixture.handler.handle(request)
+        assertEquals(1L, fixture.metrics.snapshot().counters[RaftMetrics.SNAPSHOTS_INSTALLED])
+
+        // 同じ境界は適用済みのため再カウントしない。
+        fixture.handler.handle(request)
+        assertEquals(1L, fixture.metrics.snapshot().counters[RaftMetrics.SNAPSHOTS_INSTALLED])
+    }
+
+    @Test
     fun matchingBoundaryKeepsSuffixEntries() = runTest {
         val fixture = Fixture(term = 2)
         fixture.appendEntries(1L..4L, term = 2)
@@ -125,6 +146,7 @@ class InstallSnapshotHandlerTest {
         val log = MemoryRaftLog()
         var timerResets = 0
         val applied = mutableListOf<Pair<SnapshotMetadata, ByteArray>>()
+        val metrics = InMemoryMetrics()
         val handler = InstallSnapshotHandler(
             persistentState = persistentState,
             persistentStateStore = store,
@@ -137,6 +159,7 @@ class InstallSnapshotHandlerTest {
                 applied.add(metadata to data.copyOf())
             },
             initialLastIncludedIndex = initialSnapshotIndex,
+            metrics = metrics,
         )
 
         suspend fun appendEntries(

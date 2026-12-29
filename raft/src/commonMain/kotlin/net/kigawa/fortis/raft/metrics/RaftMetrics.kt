@@ -17,8 +17,20 @@ object RaftMetrics {
     /** 中断したトランザクション数（カウンタ）。 */
     const val TXN_ABORTED = "raft.txn_aborted"
 
+    /** 全参加者の prepare が成功したトランザクション数（カウンタ）。 */
+    const val TXN_PREPARED = "raft.txn_prepared"
+
+    /** presumed-abort で回復したトランザクション数（カウンタ）。 */
+    const val TXN_RECOVERED = "raft.txn_recovered"
+
     /** 取得したスナップショット数（カウンタ）。 */
     const val SNAPSHOTS_TAKEN = "raft.snapshots_taken"
+
+    /** フォロワーへ送信したスナップショット数（カウンタ）。 */
+    const val SNAPSHOTS_SENT = "raft.snapshots_sent"
+
+    /** フォロワーでインストールしたスナップショット数（カウンタ）。 */
+    const val SNAPSHOTS_INSTALLED = "raft.snapshots_installed"
 
     /** ログ圧縮の実行回数（カウンタ）。 */
     const val COMPACTIONS = "raft.compactions"
@@ -31,4 +43,10 @@ object RaftMetrics {
 
     /** 適用済みインデックス（ゲージ）。 */
     const val LAST_APPLIED = "raft.last_applied"
+
+    /** 新リーダー就任の回数（カウンタ）。 */
+    const val LEADER_CHANGES = "raft.leader_changes"
+
+    /** リーダーから見たフォロワーの最大複製遅延（ゲージ）。 */
+    const val REPLICATION_LAG = "raft.replication_lag"
 }

@@ -9,6 +9,14 @@ internal sealed interface MetaCommand {
     data class AddLearner(val nodeId: String) : MetaCommand
     data class BeginPromotion(val nodeId: String) : MetaCommand
     data class FinishPromotion(val nodeId: String) : MetaCommand
+    data class BeginRemoveVoter(val nodeId: String) : MetaCommand
+    data class FinishRemoveVoter(val nodeId: String) : MetaCommand
+    data class BeginOperation(val operationId: String, val moves: List<ReplicaMigration>) : MetaCommand
+    data class AdvanceOperation(
+        val operationId: String,
+        val expectedPhase: MetaOperationPhase,
+        val nextPhase: MetaOperationPhase,
+    ) : MetaCommand
     data class Register(val node: RegisteredNode) : MetaCommand
     data class UpdateNode(val node: RegisteredNode) : MetaCommand
     data class RemoveNode(val nodeId: String) : MetaCommand
@@ -50,6 +58,10 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
         is MetaCommand.AddLearner -> "learner"
         is MetaCommand.BeginPromotion -> "begin-promotion"
         is MetaCommand.FinishPromotion -> "finish-promotion"
+        is MetaCommand.BeginRemoveVoter -> "begin-remove-voter"
+        is MetaCommand.FinishRemoveVoter -> "finish-remove-voter"
+        is MetaCommand.BeginOperation -> "begin-operation"
+        is MetaCommand.AdvanceOperation -> "advance-operation"
         is MetaCommand.Register -> "register"
         is MetaCommand.UpdateNode -> "update-node"
         is MetaCommand.RemoveNode -> "remove-node"
@@ -66,6 +78,22 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
             is MetaCommand.AddLearner -> string(command.nodeId)
             is MetaCommand.BeginPromotion -> string(command.nodeId)
             is MetaCommand.FinishPromotion -> string(command.nodeId)
+            is MetaCommand.BeginRemoveVoter -> string(command.nodeId)
+            is MetaCommand.FinishRemoveVoter -> string(command.nodeId)
+            is MetaCommand.BeginOperation -> {
+                string(command.operationId)
+                long(command.moves.size.toLong())
+                for (move in command.moves) {
+                    string(move.rangeId.value)
+                    string(move.fromNodeId)
+                    string(move.toNodeId)
+                }
+            }
+            is MetaCommand.AdvanceOperation -> {
+                string(command.operationId)
+                string(command.expectedPhase.name)
+                string(command.nextPhase.name)
+            }
             is MetaCommand.Register -> node(command.node)
             is MetaCommand.UpdateNode -> node(command.node)
             is MetaCommand.RemoveNode -> string(command.nodeId)
@@ -112,6 +140,21 @@ internal fun RaftCommand.toMetaCommand(): MetaCommand {
                 "fortis/meta/1/learner" -> MetaCommand.AddLearner(string())
                 "fortis/meta/1/begin-promotion" -> MetaCommand.BeginPromotion(string())
                 "fortis/meta/1/finish-promotion" -> MetaCommand.FinishPromotion(string())
+                "fortis/meta/1/begin-remove-voter" -> MetaCommand.BeginRemoveVoter(string())
+                "fortis/meta/1/finish-remove-voter" -> MetaCommand.FinishRemoveVoter(string())
+                "fortis/meta/1/begin-operation" -> {
+                    val id = string()
+                    val count = count()
+                    val moves = List(count) {
+                        ReplicaMigration(RangeId(string()), string(), string())
+                    }
+                    MetaCommand.BeginOperation(id, moves)
+                }
+                "fortis/meta/1/advance-operation" -> MetaCommand.AdvanceOperation(
+                    string(),
+                    MetaOperationPhase.valueOf(string()),
+                    MetaOperationPhase.valueOf(string()),
+                )
                 "fortis/meta/1/register" -> MetaCommand.Register(node())
                 "fortis/meta/1/update-node" -> MetaCommand.UpdateNode(node())
                 "fortis/meta/1/remove-node" -> MetaCommand.RemoveNode(string())
@@ -139,5 +182,11 @@ internal fun RaftCommand.toMetaCommand(): MetaCommand {
 internal fun RaftCommand.isPromotion(): Boolean = this is RaftCommand.Put &&
     (key.contentEquals(beginPromotionKey) || key.contentEquals(finishPromotionKey))
 
+/** 投票構成を段階的に変えるコマンド（昇格・除外）かを返す。 */
+internal fun RaftCommand.isVotingChange(): Boolean = isPromotion() || this is RaftCommand.Put &&
+    (key.contentEquals(beginRemoveVoterKey) || key.contentEquals(finishRemoveVoterKey))
+
 private val beginPromotionKey = "fortis/meta/1/begin-promotion".encodeToByteArray()
 private val finishPromotionKey = "fortis/meta/1/finish-promotion".encodeToByteArray()
+private val beginRemoveVoterKey = "fortis/meta/1/begin-remove-voter".encodeToByteArray()
+private val finishRemoveVoterKey = "fortis/meta/1/finish-remove-voter".encodeToByteArray()

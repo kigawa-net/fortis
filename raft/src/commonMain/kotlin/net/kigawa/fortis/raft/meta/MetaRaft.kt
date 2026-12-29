@@ -104,6 +104,21 @@ class MetaRaft private constructor(
         timeout: Duration = 5.seconds,
     ) = submit(MetaCommand.Split(parent, expectedEpoch, key, left, right), timeout)
 
+    /** 再配置操作を PLANNED で記録する。同じ ID・同じ移動計画の再送は冪等。 */
+    suspend fun beginOperation(
+        operationId: String,
+        moves: List<ReplicaMigration>,
+        timeout: Duration = 5.seconds,
+    ) = submit(MetaCommand.BeginOperation(operationId, moves), timeout)
+
+    /** 再配置操作の Phase を進める。CAS のため現在 Phase を指定する。 */
+    suspend fun advanceOperation(
+        operationId: String,
+        expectedPhase: MetaOperationPhase,
+        nextPhase: MetaOperationPhase,
+        timeout: Duration = 5.seconds,
+    ) = submit(MetaCommand.AdvanceOperation(operationId, expectedPhase, nextPhase), timeout)
+
     suspend fun addLearner(nodeId: String, timeout: Duration = 5.seconds) =
         submit(MetaCommand.AddLearner(nodeId), timeout)
 
@@ -125,6 +140,26 @@ class MetaRaft private constructor(
                 submit(MetaCommand.BeginPromotion(nodeId), timeout)
             }
             submit(MetaCommand.FinishPromotion(nodeId), timeout)
+        }
+    }
+
+    /**
+     * voter を joint 構成（旧構成と新構成の両方の多数派が必要）を経て除外する。
+     *
+     * 最後の voter は除外できない。除外済みの再実行は冪等に成功する。
+     */
+    suspend fun removeVoter(nodeId: String, timeout: Duration = 5.seconds) {
+        require(timeout.isPositive() && timeout.isFinite())
+        withTimeout(timeout) {
+            val state = localSnapshot()
+            val member = state.membership?.members?.get(nodeId)
+            require(state.pendingRemoval == nodeId || member?.isVoter() == true) {
+                "Unknown voter: $nodeId"
+            }
+            if (state.pendingRemoval != nodeId && member?.isVoter() == true) {
+                submit(MetaCommand.BeginRemoveVoter(nodeId), timeout)
+            }
+            submit(MetaCommand.FinishRemoveVoter(nodeId), timeout)
         }
     }
 

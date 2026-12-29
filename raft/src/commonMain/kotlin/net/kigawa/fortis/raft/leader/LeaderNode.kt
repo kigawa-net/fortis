@@ -14,6 +14,7 @@ import net.kigawa.fortis.raft.append.AppendEntriesResponseHandler
 import net.kigawa.fortis.raft.log.RaftLog
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.log.RaftLogEntryPayload
+import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.node.CommandAppender
 import net.kigawa.fortis.raft.node.RaftNode
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
@@ -34,6 +35,7 @@ class LeaderNode(
     stateMachine: RaftStateMachine,
     timer: RaftTimer,
     peerProgress: Map<String, RaftPeerProgress>,
+    metrics: FortisMetrics? = null,
 ) : RaftNode(
     nodeId,
     peerIds,
@@ -43,6 +45,7 @@ class LeaderNode(
     log,
     stateMachine,
     timer,
+    metrics,
 ) {
     private val mutex = Mutex()
     private val appendEntriesFactory = AppendEntriesFactory(

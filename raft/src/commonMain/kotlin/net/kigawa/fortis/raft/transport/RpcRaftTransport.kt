@@ -10,6 +10,8 @@ import net.kigawa.fortis.raft.transport.codec.GroupRaftRpcMessage
 import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
 import net.kigawa.fortis.raft.transport.codec.RaftRpcDecodeResult
 import net.kigawa.fortis.raft.transport.codec.RaftRpcMessage
+import net.kigawa.fortis.raft.transfer.TimeoutNowRequest
+import net.kigawa.fortis.raft.transfer.TimeoutNowResponse
 import net.kigawa.fortis.raft.vote.RequestVoteRequest
 import net.kigawa.fortis.raft.vote.RequestVoteResponse
 
@@ -53,6 +55,12 @@ class RpcRaftTransport private constructor(
     override suspend fun installSnapshotChunk(peerId: String, chunk: InstallSnapshotChunk): InstallSnapshotChunkResponse =
         when (val response = request(peerId, RaftRpcMessage.SnapshotChunk(chunk))) {
             is RaftRpcMessage.SnapshotChunkResult -> response.response
+            else -> throw unexpectedResponse(response)
+        }
+
+    override suspend fun timeoutNow(peerId: String, request: TimeoutNowRequest): TimeoutNowResponse =
+        when (val response = request(peerId, RaftRpcMessage.TimeoutNow(request))) {
+            is RaftRpcMessage.TimeoutNowResult -> response.response
             else -> throw unexpectedResponse(response)
         }
 
