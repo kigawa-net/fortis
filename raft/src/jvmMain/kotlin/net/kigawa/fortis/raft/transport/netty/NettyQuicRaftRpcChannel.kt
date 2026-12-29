@@ -81,8 +81,10 @@ class NettyQuicRaftRpcChannel(
             }
             if (result != null) return result
             // A timed-out connection may still look active after its server disappears.
+            // close() の await はイベントループ不調時に返らないことがあるため待たない
+            // （待つと peerRpcMutex を保持したまま詰まり、以降の選挙・複製が止まる）。
             evict(peerId, activeConnection)
-            activeConnection.close().awaitCompletion()
+            activeConnection.close()
             throw RaftTransportException(
                 "Raft RPC request to $peerId timed out after $requestTimeout",
             )
