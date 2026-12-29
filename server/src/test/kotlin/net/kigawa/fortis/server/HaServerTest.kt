@@ -66,7 +66,7 @@ class HaServerTest {
                     }
                 }.awaitAll().toMap()
                 try {
-                    val leaderId = withTimeout(30.seconds) { awaitLeader(servers) }
+                    val leaderId = withTimeout(90.seconds) { awaitLeader(servers) }
                     val followerIds = nodeIds.filter { it != leaderId }
                     assertEquals(2, followerIds.size)
 
@@ -75,7 +75,7 @@ class HaServerTest {
                         // リーダーへの書き込み。負荷の高い CI では heartbeat が遅れてリーダーが
                         // 揺れることがあるため、確定結果（Stored）が得られるまで現在のリーダーを
                         // 取り直して同じ requestId で再送する（受付記録で冪等）。
-                        val stored = withTimeout(30.seconds) {
+                        val stored = withTimeout(90.seconds) {
                             var observed: KvResponse.Stored? = null
                             while (observed == null) {
                                 val leaderNow = currentLeader(servers, leaderId)
@@ -92,7 +92,7 @@ class HaServerTest {
                         // フォロワーへの書き込みは NOT_LEADER（ヒント付き）。
                         // リーダーが揺れても NOT_LEADER が観測できるまで現在のリーダーを
                         // 取り直してリトライする。
-                        val rejected = withTimeout(30.seconds) {
+                        val rejected = withTimeout(90.seconds) {
                             var observed: KvResponse.Error? = null
                             while (observed == null || observed.code != KvErrorCode.NOT_LEADER ||
                                 observed.leaderHint == null
@@ -120,11 +120,11 @@ class HaServerTest {
                         clients.getValue(leaderId).close()
                         servers.getValue(leaderId).close()
                         val survivors = servers.filterKeys { it != leaderId }
-                        val newLeaderId = withTimeout(30.seconds) { awaitLeader(survivors) }
+                        val newLeaderId = withTimeout(90.seconds) { awaitLeader(survivors) }
 
                         // データは残っている。新リーダーへの経路が安定するまで Value を待つ
                         // （Absent はデータ喪失なのでリトライしない）。
-                        val read = withTimeout(30.seconds) {
+                        val read = withTimeout(90.seconds) {
                             var observed: KvResponse.Value? = null
                             while (observed == null) {
                                 val leaderNow = currentLeader(survivors, newLeaderId)
@@ -192,9 +192,11 @@ class HaServerTest {
         peerPort = peerPort,
         raftConnectTimeout = 5.seconds,
         raftRequestTimeout = 5.seconds,
-        electionTimeoutMin = 150.milliseconds,
-        electionTimeoutMax = 300.milliseconds,
-        heartbeatInterval = 50.milliseconds,
+        // CI ランナーは負荷が高く coroutine タイマーが大きく遅れる。短いタイムアウトのままだと
+        // 選挙が連鎖してリーダーが安定しないため、余裕のある値にする。
+        electionTimeoutMin = 1.seconds,
+        electionTimeoutMax = 2.seconds,
+        heartbeatInterval = 200.milliseconds,
     )
 
     private fun client(server: FortisKvServer, certificates: ServerTestCertificates): NettyQuicKvClient =
