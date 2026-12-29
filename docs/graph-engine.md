@@ -54,5 +54,5 @@ Edge(
   - EdgeStore の物理化（Raft 状態機械への載せ替え、Graph ID・Key による Partition 分割）
   - Graph の分割・再配置アルゴリズム
   - 孤立頂点（Edge を持たない Key）の所属情報の管理方式
-  - グラフクエリ言語: 実装済み（`query-engine` の `GraphQuery` プリミティブ + `GraphQueryParser` / `QueryPlan` / `QueryExecutor`。仕様は [クエリ言語](query-language.md)。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）。残件は重み付き最短経路・属性フィルタ・ページング
+  - グラフクエリ言語: 実装済み（`query-engine` の `GraphQuery` プリミティブ + `GraphQueryParser` / `QueryPlan` / `QueryExecutor`。仕様は [クエリ言語](query-language.md)。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）。属性フィルタ（`ATTR` 節）まで実装済み。残件は重み付き最短経路・ページング
   - 属性データのトランザクション（Edge と属性の原子的更新）

@@ -9,7 +9,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
  *
  * - キーワードは大文字小文字を区別しない
  * - 文字列リテラルと Key の中身は区別する（UTF-8）
- * - 節（DIRECTION / TYPE / MAXDEPTH / LIMIT）は任意の順で書けるが、同じ節は 1 回だけ
+ * - 節（DIRECTION / TYPE / MAXDEPTH / LIMIT / ATTR）は任意の順で書けるが、同じ節は 1 回だけ
  */
 object GraphQueryParser {
     /** [text] を解析してプランを返す。誤りは [QuerySyntaxException]。 */
@@ -42,6 +42,7 @@ private class Parser(private val text: String) {
         var type: String? = null
         var maxDepth: Int? = null
         var limit: Int? = null
+        var attribute: AttributePredicate? = null
         val seen = mutableSetOf<String>()
         while (true) {
             skipWhitespace()
@@ -69,14 +70,22 @@ private class Parser(private val text: String) {
                     }
                     limit = readBoundedInt("LIMIT", allowZero = false)
                 }
+                "ATTR" -> {
+                    val predicatePos = peekPosition()
+                    attribute = when (val predicate = readWord("attribute predicate").uppercase()) {
+                        "EXISTS" -> AttributePredicate.Exists
+                        "EQ" -> AttributePredicate.Equals(readString().encodeToByteArray())
+                        else -> throw QuerySyntaxException("unknown attribute predicate: $predicate", predicatePos)
+                    }
+                }
                 else -> throw QuerySyntaxException("unknown clause: $clause", clausePos)
             }
         }
         val options = TraversalOptions(direction = direction, type = type, maxDepth = maxDepth)
         return if (isWalk) {
-            QueryPlan.Walk(graph, start, options, limit)
+            QueryPlan.Walk(graph, start, options, limit, attribute)
         } else {
-            QueryPlan.Path(graph, start, checkNotNull(goal), options)
+            QueryPlan.Path(graph, start, checkNotNull(goal), options, attribute)
         }
     }
 

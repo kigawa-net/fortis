@@ -13,6 +13,9 @@ import net.kigawa.fortis.kv.engine.KeyRef
 sealed interface QueryPlan {
     val graph: GraphId
 
+    /** `ATTR` 節による属性フィルタ。null なら属性を読まない。 */
+    val attribute: AttributePredicate?
+
     /** `WALK FROM <key>`: 幅優先探索で到達可能な頂点を訪問順に返す（開始点は深さ 0）。 */
     data class Walk(
         override val graph: GraphId,
@@ -20,6 +23,7 @@ sealed interface QueryPlan {
         val options: TraversalOptions = TraversalOptions(),
         /** 訪問結果の先頭から最大この件数だけ返す。null は制限なし。 */
         val limit: Int? = null,
+        override val attribute: AttributePredicate? = null,
     ) : QueryPlan {
         init {
             require(limit == null || limit > 0) { "limit must be positive, but was $limit" }
@@ -32,6 +36,7 @@ sealed interface QueryPlan {
         val from: KeyRef,
         val to: KeyRef,
         val options: TraversalOptions = TraversalOptions(),
+        override val attribute: AttributePredicate? = null,
     ) : QueryPlan
 }
 
@@ -42,6 +47,35 @@ sealed interface QueryResult {
 
     /** `PATH` の結果。経路は通過した Edge の順序リスト。到達不能なら null、開始 == 終了なら空。 */
     data class Path(val edges: List<Edge>?) : QueryResult
+}
+
+/**
+ * Edge の属性値（KV）を読むための最小インターフェース。
+ *
+ * 属性フィルタを使うクエリだけが使う。属性の Value 形式は Fortis が強制しないため、
+ * 解釈（JSON など）は [AttributePredicate] を使う側ではなく呼び出し側の実装に委ねる。
+ */
+fun interface AttributeReader {
+    /** [key] の KV 値。存在しなければ null。 */
+    suspend fun get(key: KeyRef): ByteArray?
+}
+
+/** `ATTR` 節の条件。Edge の [Edge.attributeKey] が指す KV 値に対して評価する。 */
+sealed interface AttributePredicate {
+    /** attributeKey があり、KV に値が存在する（null でない）。 */
+    data object Exists : AttributePredicate
+
+    /** attributeKey があり、KV の値が [value] とバイト列で完全一致する。 */
+    class Equals(value: ByteArray) : AttributePredicate {
+        val value: ByteArray = value.copyOf()
+
+        override fun equals(other: Any?): Boolean =
+            other is Equals && this.value.contentEquals(other.value)
+
+        override fun hashCode(): Int = value.contentHashCode()
+
+        override fun toString(): String = "Equals(${value.size} bytes)"
+    }
 }
 
 /** クエリ構文の誤り。[position] は 0 始まりの文字オフセット。 */

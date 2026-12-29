@@ -19,6 +19,7 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
             | "TYPE" <string>
             | "MAXDEPTH" <int: 0..>
             | "LIMIT" <int: 1..>          (WALK のみ)
+            | "ATTR" ( "EXISTS" | "EQ" <string> )
 ```
 
 - 節は任意の順で書けるが、同じ節は 1 回だけ。
@@ -43,18 +44,32 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 
 - 開始点から終了点までの最短経路を重みなし BFS で求め、通過した `Edge` の順序リストを返す（`QueryResult.Path`）。
 - 到達できなければ `edges = null`。開始 == 終了なら空リスト。
-- `DIRECTION` / `TYPE` / `MAXDEPTH` は WALK と同じ。
+- `DIRECTION` / `TYPE` / `MAXDEPTH` / `ATTR` は WALK と同じ。
 - 経路の向きは探索方向に従って解釈する（`INBOUND` では Edge を逆に辿った順序）。
+
+### 属性フィルタ（ATTR）
+
+- Edge の `attributeKey`（KV のキー参照）が指す値を `AttributeReader` で読み、
+  条件を満たす Edge だけを辿る（WALK / PATH の両方に効く）。
+- `ATTR EXISTS`: `attributeKey` があり、KV に値が存在する（null でない）Edge。
+- `ATTR EQ "..."`: KV の値がリテラルの UTF-8 バイト列と完全一致する Edge。
+  Value の形式は Fortis が強制しないため、条件は生バイト列の一致で定義する。
+  JSON などの解釈は呼び出し側の `AttributeReader` の実装に委ねる。
+- `attributeKey` が無い Edge はどの条件にも一致しない。
+- 属性フィルタを使うクエリは `AttributeReader` が必須。無い場合は実行時に
+  `IllegalArgumentException`。`ATTR` 節の無いクエリは従来どおり Value を読まない。
 
 ## 4. API
 
 | 要素 | 役割 |
 | --- | --- |
 | `GraphQueryParser.parse(text)` | テキスト → `QueryPlan`。誤りは `QuerySyntaxException`（0 始まりの文字オフセット `position`） |
-| `QueryExecutor(query).execute(text \| plan)` | プランを `GraphQuery` で実行 → `QueryResult` |
-| `QueryExecutor.run(reader, text)` | パースと実行を一度に行う |
-| `QueryPlan.Walk(graph, start, options, limit)` | `WALK` の AST（`limit > 0`） |
-| `QueryPlan.Path(graph, from, to, options)` | `PATH` の AST |
+| `QueryExecutor(query, attributes?).execute(text \| plan)` | プランを `GraphQuery` で実行 → `QueryResult` |
+| `QueryExecutor.run(reader, text, attributes?)` | パースと実行を一度に行う |
+| `AttributeReader` | `suspend fun get(key: KeyRef): ByteArray?`。属性値を KV から読む（`ATTR` 利用時のみ） |
+| `AttributePredicate.Exists` / `Equals(value)` | `ATTR` 節の条件 |
+| `QueryPlan.Walk(graph, start, options, limit, attribute)` | `WALK` の AST（`limit > 0`） |
+| `QueryPlan.Path(graph, from, to, options, attribute)` | `PATH` の AST |
 | `QueryResult.Walk(visits)` | 訪問順の `VertexVisit`（頂点 + 深さ） |
 | `QueryResult.Path(edges)` | 経路の Edge 列（到達不能は null） |
 
@@ -69,10 +84,13 @@ WALK FROM KEY NS 7 "user/42" DIRECTION BOTH TYPE "follows" MAXDEPTH 2 LIMIT 100
 GRAPH 1 PATH FROM KEY "a" TO KEY "b" DIRECTION INBOUND
 ```
 
+```text
+GRAPH 1 WALK FROM KEY NS 7 "user/42" TYPE "follows" ATTR EQ "gold"
+```
+
 ## 6. 残件
 
 - 重み付き最短経路（Edge に重みが無い。重みの所属は未決定）
-- 属性フィルタ（属性は KV にあり、クエリ層は読まない方針。許すなら KV 参照の設計が要る）
 - ページング / ストリーミング（現状は結果を全件保持してから LIMIT を適用）
 - 集約・複合パターン（SQL 非目標の方針と整合させる）
 - テキスト構文での任意バイナリ Key の表現

@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.EdgeId
@@ -128,6 +129,90 @@ class QueryExecutorTest {
         assertFailsWith<QuerySyntaxException> {
             executor.execute("GRAPH 1 EXPLORE FROM KEY NS 1 \"a\"")
         }
+    }
+
+    private fun attr(name: String) = KeyRef(NamespaceId(9L), name.encodeToByteArray())
+
+    private fun attributeReader(values: Map<String, String>): AttributeReader =
+        AttributeReader { key -> values[key.key.decodeToString()]?.encodeToByteArray() }
+
+    /**
+     * a -gold-> b -gold-> c、a -silver-> c、a -> d（属性なし）、d -gold-> c（属性値なし）。
+     */
+    private suspend fun attributedGraph(): GraphEngine {
+        val engine = GraphEngine(MemoryEdgeStore())
+        engine.putEdge(Edge(EdgeId(1L), graph, vertex("a"), vertex("b"), "rel", attr("k1")))
+        engine.putEdge(Edge(EdgeId(2L), graph, vertex("b"), vertex("c"), "rel", attr("k2")))
+        engine.putEdge(Edge(EdgeId(3L), graph, vertex("a"), vertex("c"), "rel", attr("k3")))
+        engine.putEdge(Edge(EdgeId(4L), graph, vertex("a"), vertex("d"), "rel", null))
+        engine.putEdge(Edge(EdgeId(5L), graph, vertex("d"), vertex("c"), "rel", attr("k5")))
+        return engine
+    }
+
+    @Test
+    fun attributeFilterRestrictsTraversedEdges() = runTest {
+        val attributes = attributeReader(mapOf("k1" to "gold", "k2" to "gold", "k3" to "silver"))
+        val executor = QueryExecutor(GraphQuery(attributedGraph()), attributes)
+
+        val exists = assertIs<QueryResult.Walk>(
+            executor.execute("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EXISTS"),
+        )
+        assertEquals(listOf("a", "b", "c"), names(exists.visits)) // 属性なしの a→d は辿らない
+        assertEquals(listOf(0, 1, 1), exists.visits.map { it.depth })
+
+        val gold = assertIs<QueryResult.Walk>(
+            executor.execute("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EQ \"gold\""),
+        )
+        assertEquals(listOf("a", "b", "c"), names(gold.visits))
+        assertEquals(listOf(0, 1, 2), gold.visits.map { it.depth }) // silver の a→c は辿らず b 経由
+    }
+
+    @Test
+    fun attributeFilterChangesShortestPath() = runTest {
+        val attributes = attributeReader(mapOf("k1" to "gold", "k2" to "gold", "k3" to "silver"))
+        val executor = QueryExecutor(GraphQuery(attributedGraph()), attributes)
+
+        // フィルタなしなら直接 a→c
+        val direct = assertIs<QueryResult.Path>(
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"c\""),
+        )
+        assertEquals(listOf(3L), direct.edges!!.map { it.id.value })
+
+        // gold だけを辿るとバックアップ経路の a→b→c になる
+        val gold = assertIs<QueryResult.Path>(
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"c\" ATTR EQ \"gold\""),
+        )
+        assertEquals(listOf(1L, 2L), gold.edges!!.map { it.id.value })
+
+        // 属性なしの Edge は ATTR EXISTS でも辿れない
+        assertEquals(
+            QueryResult.Path(null),
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"d\" ATTR EXISTS"),
+        )
+    }
+
+    @Test
+    fun attributeClauseWithoutReaderFails() = runTest {
+        val failure = assertFailsWith<IllegalArgumentException> {
+            executor(attributedGraph()).execute("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EXISTS")
+        }
+        assertTrue(failure.message!!.contains("AttributeReader"))
+    }
+
+    @Test
+    fun attributeBytesWorkThroughAstAndCustomReader() = runTest {
+        val raw = byteArrayOf(0x00, 0x7f, 0xff.toByte()) // UTF-8 にできない任意バイト
+        val ast = QueryPlan.Path(
+            graph = graph,
+            from = vertex("a"),
+            to = vertex("b"),
+            attribute = AttributePredicate.Equals(raw),
+        )
+        val reader = AttributeReader { key -> if (key == attr("k1")) raw else null }
+        val result = assertIs<QueryResult.Path>(
+            QueryExecutor(GraphQuery(attributedGraph()), reader).execute(ast),
+        )
+        assertEquals(listOf(1L), result.edges!!.map { it.id.value })
     }
 
     @Test

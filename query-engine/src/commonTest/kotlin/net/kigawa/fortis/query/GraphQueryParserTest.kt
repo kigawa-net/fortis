@@ -71,6 +71,9 @@ class GraphQueryParserTest {
             "GRAPH 1 WALK FROM KEY \"\\u00G1\"" to "invalid \\u escape",
             "GRAPH 1 WALK FROM KEY NS \"a\"" to "expected namespace ID",
             "GRAPH x WALK FROM KEY \"a\"" to "expected graph ID",
+            "GRAPH 1 WALK FROM KEY \"a\" ATTR BOGUS" to "unknown attribute predicate",
+            "GRAPH 1 WALK FROM KEY \"a\" ATTR EQ" to "expected string literal",
+            "GRAPH 1 WALK FROM KEY \"a\" ATTR EXISTS ATTR EQ \"x\"" to "duplicate clause",
         )
         for ((text, expected) in cases) {
             val failure = assertFailsWith<QuerySyntaxException>(text) { GraphQueryParser.parse(text) }
@@ -84,6 +87,23 @@ class GraphQueryParserTest {
         val text = "GRAPH 1 WALK FROM KEY \"a\" BOGUS"
         val failure = assertFailsWith<QuerySyntaxException> { GraphQueryParser.parse(text) }
         assertEquals(text.indexOf("BOGUS"), failure.position)
+    }
+
+    @Test
+    fun attributeClauseParsesExistsAndEquals() {
+        val exists = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY \"a\" ATTR EXISTS"),
+        )
+        assertEquals(AttributePredicate.Exists, exists.attribute)
+
+        val equals = assertIs<QueryPlan.Path>(
+            GraphQueryParser.parse("GRAPH 1 PATH FROM KEY \"a\" TO KEY \"b\" ATTR EQ \"gold\""),
+        )
+        assertEquals(AttributePredicate.Equals("gold".encodeToByteArray()), equals.attribute)
+        assertEquals(
+            AttributePredicate.Equals("gold".encodeToByteArray()),
+            AttributePredicate.Equals("gold".encodeToByteArray()),
+        )
     }
 
     @Test

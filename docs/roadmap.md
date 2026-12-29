@@ -21,7 +21,7 @@
 | 9 | — | Graph Engine（全体設計 §4） | コア実装済み（メモリストア）。物理化・分割・クエリ言語は残件 |
 | 10 | — | Raft 統合（Merkle KV 状態機械、全体設計 §8） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 | 11 | — | Graph Engine の Raft 統合（全体設計 §4） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
-| 12 | — | クエリ層（`query-engine`、全体設計 §9） | 探索プリミティブ（BFS・最短経路）と宣言的クエリ言語（AST + テキスト構文、[query-language.md](query-language.md)）を実装済み。重み付き最短経路・属性フィルタ・ページングは残件 |
+| 12 | — | クエリ層（`query-engine`、全体設計 §9） | 探索プリミティブ（BFS・最短経路）と宣言的クエリ言語（AST + テキスト構文 + 属性フィルタ、[query-language.md](query-language.md)）を実装済み。重み付き最短経路・ページングは残件 |
 | 13 | — | partition 分散（複数レンジ + Merkle KV、全体設計 §6/§7） | 複数レンジ構成の検証済み（LocalKvReader）。split の実データ移行も `RangeSplitMigrator` で実装（Meta split 前に移行 → 切替 → retire）。Meta 経由の fence 配信（`MetaCommand.BeginSplit`）も実装済み。merge も `RangeMergeMigrator` + `MetaCommand.BeginMerge`/`Merge` で実装済み |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
@@ -104,14 +104,15 @@
 - 同一内容の Edge は Graph が違ってもペイロードが同一で Root を共有する（重複排除）。出力 / 入力 / 型の索引はメモリ上に保持し、復元時はレコードから再構築する。
 - 3 ノード統合テスト（`MerkleGraphReplicaIntegrationTest`）で、複製の収束、リーダー交代、スナップショットによる遅延フォロワー追従、追記の再開を検証。
 - Edge の削除も tombstone として記録され、索引再構築時は tombstone を除外する。
-- 残件: サービスからの配線、Graph ID・Key による partition 分割と再配置、グラフクエリ言語。
+- 残件: サービスからの配線、Graph ID・Key による partition 分割と再配置。（グラフクエリ言語は Phase 12 で実装済み）
 
 ### Phase 12 — クエリ層（query-engine）: 探索プリミティブと宣言的クエリ言語を実装済み
 
 - `GraphReader`（`graph-engine`）を導入。`GraphEngine` と `MerkleGraphStateMachine`（Raft 複製）が実装し、クエリ層はどちらも同じコードで探索できる（Value を読まず索引のみ参照）。
 - `query-engine` の `GraphQuery`: 幅優先探索（訪問順 + 深さ、方向 OUTBOUND / INBOUND / BOTH、型フィルタ、深さ制限、循環抑止）と最短経路（重みなし BFS、経路は Edge の順序リスト）。
-- 宣言的クエリ言語（暫定仕様: [query-language.md](query-language.md)）: テキスト構文 `GRAPH <id> WALK FROM KEY ... | PATH FROM KEY ... TO KEY ...`（節: DIRECTION / TYPE / MAXDEPTH / LIMIT）、`GraphQueryParser`（テキスト → `QueryPlan` AST、オフセット付き `QuerySyntaxException`）、`QueryExecutor`（既存プリミティブへ委譲）。AST を直接組み立てれば任意のバイナリ KeyRef も指定できる。
-- 残件: 重み付き最短経路、ページング / ストリーミング、属性フィルタ（[query-language.md](query-language.md) §6）。
+- 宣言的クエリ言語（暫定仕様: [query-language.md](query-language.md)）: テキスト構文 `GRAPH <id> WALK FROM KEY ... | PATH FROM KEY ... TO KEY ...`（節: DIRECTION / TYPE / MAXDEPTH / LIMIT / ATTR）、`GraphQueryParser`（テキスト → `QueryPlan` AST、オフセット付き `QuerySyntaxException`）、`QueryExecutor`（既存プリミティブへ委譲）。AST を直接組み立てれば任意のバイナリ KeyRef も指定できる。
+- 属性フィルタ（`ATTR EXISTS` / `ATTR EQ "..."`）: `GraphQuery` に `edgeFilter` を追加（型フィルタの後、WALK / PATH 共通）し、`QueryExecutor` が `AttributeReader` 経由で Edge の `attributeKey` の KV 値を評価する。`ATTR` 節の無いクエリは Value を読まない方針のまま。
+- 残件: 重み付き最短経路、ページング / ストリーミング（[query-language.md](query-language.md) §6）。
 
 ## #20 本文との差分注記
 

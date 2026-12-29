@@ -111,4 +111,18 @@ class GraphQueryTest {
         assertEquals(listOf("a", "b"), query.breadthFirst(graph, vertex("a")).map { it.vertex.key.decodeToString() })
         assertEquals(listOf(1L), query.shortestPath(graph, vertex("a"), vertex("b"))!!.map { it.id.value })
     }
+
+    @Test
+    fun edgeFilterRestrictsTraversalAndPath() = runTest {
+        val query = GraphQuery(chainGraph())
+        val visits = query.breadthFirst(
+            graph, vertex("a"), edgeFilter = { edge -> edge.source == vertex("a") },
+        )
+        assertEquals(listOf("a", "b", "c"), visits.map { it.vertex.key.decodeToString() })
+
+        val path = query.shortestPath(
+            graph, vertex("a"), vertex("d"), edgeFilter = { edge -> edge.target != vertex("c") },
+        )
+        assertNull(path)
+    }
 }

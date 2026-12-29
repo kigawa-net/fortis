@@ -56,6 +56,7 @@ class GraphQuery(
         graphId: GraphId,
         start: KeyRef,
         options: TraversalOptions = TraversalOptions(),
+        edgeFilter: (suspend (Edge) -> Boolean)? = null,
     ): List<VertexVisit> {
         val visited = LinkedHashMap<KeyRef, Int>()
         visited[start] = 0
@@ -67,7 +68,7 @@ class GraphQuery(
             if (options.maxDepth != null && nextDepth > options.maxDepth) {
                 continue
             }
-            for (edge in nextEdges(graphId, vertex, options)) {
+            for (edge in nextEdges(graphId, vertex, options, edgeFilter)) {
                 val next = neighborOf(vertex, edge)
                 if (!visited.containsKey(next)) {
                     visited[next] = nextDepth
@@ -88,6 +89,7 @@ class GraphQuery(
         start: KeyRef,
         goal: KeyRef,
         options: TraversalOptions = TraversalOptions(),
+        edgeFilter: (suspend (Edge) -> Boolean)? = null,
     ): List<Edge>? {
         if (start == goal) {
             return emptyList()
@@ -102,7 +104,7 @@ class GraphQuery(
             if (options.maxDepth != null && depthOf(parent, vertex) >= options.maxDepth) {
                 continue
             }
-            for (edge in nextEdges(graphId, vertex, options)) {
+            for (edge in nextEdges(graphId, vertex, options, edgeFilter)) {
                 val next = neighborOf(vertex, edge)
                 if (visited.contains(next)) {
                     continue
@@ -122,6 +124,7 @@ class GraphQuery(
         graphId: GraphId,
         vertex: KeyRef,
         options: TraversalOptions,
+        edgeFilter: (suspend (Edge) -> Boolean)?,
     ): List<Edge> {
         val result = ArrayList<Edge>()
         if (options.direction != Direction.INBOUND) {
@@ -131,7 +134,13 @@ class GraphQuery(
             result.addAll(reader.inEdges(graphId, vertex))
         }
         val type = options.type
-        return if (type == null) result else result.filter { it.type == type }
+        val typed = if (type == null) result else result.filter { it.type == type }
+        if (edgeFilter == null) return typed
+        val accepted = ArrayList<Edge>(typed.size)
+        for (edge in typed) {
+            if (edgeFilter(edge)) accepted.add(edge)
+        }
+        return accepted
     }
 
     /** [vertex] から見て [edge] の反対側の頂点（source / target のどちらか）。 */
