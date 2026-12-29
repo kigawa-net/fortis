@@ -15,6 +15,7 @@ Edge(
     target: KeyRef,
     type: String,           // 型ごとの探索に使う
     attributeKey: KeyRef?,  // 属性データの参照（本体は KV）。任意
+    weight: Long = 1,       // 重み付き最短経路のコスト（非負）。既定 1（ホップ数と同じ）
 )
 ```
 
@@ -54,5 +55,5 @@ Edge(
   - EdgeStore の物理化（Raft 状態機械への載せ替え、Graph ID・Key による Partition 分割）
   - Graph の分割・再配置アルゴリズム
   - 孤立頂点（Edge を持たない Key）の所属情報の管理方式
-  - グラフクエリ言語: 実装済み（`query-engine` の `GraphQuery` プリミティブ + `GraphQueryParser` / `QueryPlan` / `QueryExecutor`。仕様は [クエリ言語](query-language.md)。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）。属性フィルタ（`ATTR` 節）とページング / ストリーミングまで実装済み。残件は重み付き最短経路
+  - グラフクエリ言語: 実装済み（`query-engine` の `GraphQuery` プリミティブ + `GraphQueryParser` / `QueryPlan` / `QueryExecutor`。仕様は [クエリ言語](query-language.md)。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）。属性フィルタ（`ATTR` 節）・重み付き最短経路（`WEIGHTED`）・ページング / ストリーミングまで実装済み（残件はスナップショット一貫性のあるページング等、[クエリ言語](query-language.md) §6）
   - 属性データのトランザクション（Edge と属性の原子的更新）

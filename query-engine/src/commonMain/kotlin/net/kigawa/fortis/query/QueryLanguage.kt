@@ -31,13 +31,17 @@ sealed interface QueryPlan {
         }
     }
 
-    /** `PATH FROM <key> TO <key>`: 最短経路（重みなし BFS）の Edge 列。到達不能なら null。 */
+    /**
+     * `PATH FROM <key> TO <key>`: 最短経路の Edge 列。到達不能なら null。
+     * [weighted] が true なら Edge の重みの合計が最小の経路（Dijkstra）、false なら重みなし BFS。
+     */
     data class Path(
         override val graph: GraphId,
         val from: KeyRef,
         val to: KeyRef,
         val options: TraversalOptions = TraversalOptions(),
         override val attribute: AttributePredicate? = null,
+        val weighted: Boolean = false,
     ) : QueryPlan
 }
 
@@ -46,8 +50,11 @@ sealed interface QueryResult {
     /** `WALK` の結果。訪問順で、各頂点の最初の到達時の深さを持つ。 */
     data class Walk(val visits: List<VertexVisit>) : QueryResult
 
-    /** `PATH` の結果。経路は通過した Edge の順序リスト。到達不能なら null、開始 == 終了なら空。 */
-    data class Path(val edges: List<Edge>?) : QueryResult
+    /**
+     * `PATH` の結果。経路は通過した Edge の順序リスト。到達不能なら null、開始 == 終了なら空。
+     * [totalWeight] は `WEIGHTED` のときだけ経路の総重み（到達不能なら null）。
+     */
+    data class Path(val edges: List<Edge>?, val totalWeight: Long? = null) : QueryResult
 }
 
 /**

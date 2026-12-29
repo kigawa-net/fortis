@@ -297,6 +297,51 @@ class QueryExecutorTest {
     }
 
     @Test
+    fun weightedPathReportsEdgesTotalWeightAndRespectsUnweightedDefault() = runTest {
+        val engine = GraphEngine(MemoryEdgeStore())
+        engine.putEdge(Edge(EdgeId(1L), graph, vertex("a"), vertex("d"), "rel", null, weight = 100L))
+        engine.putEdge(Edge(EdgeId(2L), graph, vertex("a"), vertex("b"), "rel", null, weight = 2L))
+        engine.putEdge(Edge(EdgeId(3L), graph, vertex("b"), vertex("d"), "rel", null, weight = 2L))
+        val executor = executor(engine)
+
+        val weighted = assertIs<QueryResult.Path>(
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"d\" WEIGHTED"),
+        )
+        assertEquals(listOf(2L, 3L), weighted.edges!!.map { it.id.value })
+        assertEquals(4L, weighted.totalWeight)
+
+        // 重みなしはホップ数優先（直接 a→d）、総重みは null
+        val unweighted = assertIs<QueryResult.Path>(
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"d\""),
+        )
+        assertEquals(listOf(1L), unweighted.edges!!.map { it.id.value })
+        assertEquals(null, unweighted.totalWeight)
+
+        // 開始 == 終了は空 + 総重み 0、到達不能は edges / totalWeight とも null
+        assertEquals(
+            QueryResult.Path(emptyList(), 0L),
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"a\" WEIGHTED"),
+        )
+        assertEquals(
+            QueryResult.Path(null, null),
+            executor.execute("GRAPH 1 PATH FROM KEY NS 1 \"d\" TO KEY NS 1 \"a\" WEIGHTED"),
+        )
+    }
+
+    @Test
+    fun weightedPathCombinesWithAttributeFilter() = runTest {
+        val attributes = attributeReader(mapOf("k1" to "gold", "k2" to "gold", "k3" to "silver"))
+        val executor = QueryExecutor(GraphQuery(attributedGraph()), attributes)
+        val result = assertIs<QueryResult.Path>(
+            executor.execute(
+                "GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"c\" ATTR EQ \"gold\" WEIGHTED",
+            ),
+        )
+        assertEquals(listOf(1L, 2L), result.edges!!.map { it.id.value })
+        assertEquals(2L, result.totalWeight)
+    }
+
+    @Test
     fun runHelperExecutesAgainstGraphReader() = runTest {
         val result = assertIs<QueryResult.Walk>(
             QueryExecutor.run(chainGraph(), "GRAPH 1 WALK FROM KEY NS 1 \"a\" LIMIT 1"),

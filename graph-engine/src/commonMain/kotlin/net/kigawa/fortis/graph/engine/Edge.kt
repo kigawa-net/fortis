@@ -10,6 +10,8 @@ import net.kigawa.fortis.kv.engine.KeyRef
  *
  * Vertex・Edge の属性データは KV に保存され、[attributeKey] はその参照（任意）。
  * Edge 本体は Value や属性を読まずに扱える。
+ *
+ * [weight] は重み付き最短経路（Dijkstra）で使う非負のコスト。既定は 1（ホップ数と同じ）。
  */
 data class Edge(
     val id: EdgeId,
@@ -18,4 +20,13 @@ data class Edge(
     val target: KeyRef,
     val type: String,
     val attributeKey: KeyRef?,
-)
+    val weight: Long = DEFAULT_WEIGHT,
+) {
+    init {
+        require(weight >= 0) { "weight must not be negative, but was $weight" }
+    }
+
+    companion object {
+        const val DEFAULT_WEIGHT: Long = 1L
+    }
+}

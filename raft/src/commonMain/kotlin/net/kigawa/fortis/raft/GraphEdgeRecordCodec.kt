@@ -12,8 +12,10 @@ import net.kigawa.fortis.graph.engine.GraphId
  * Edge を KV レコードとして格納するための符号化。
  *
  * レコードの key は `graphId:i64(BE) | edgeId:i64(BE)` の 16 バイト固定、
- * value は Edge の内容（source / target / type / attributeKey）。value は Merkle Storage の
+ * value は Edge の内容（source / target / type / attributeKey / 任意で weight）。value は Merkle Storage の
  * Chunk に載るため、同一内容の Edge は Content Hash 単位で重複排除される。
+ * weight は既定値 1 のとき省略する（従来の payload と同一バイト列になり、既存データと
+ * 重複排除を共有できる）。復号時は末尾に 8 バイト残っていれば weight、無ければ 1 とする。
  * この符号化により、Graph の複製は `RaftCommand.Put` / `RaftCommand.Delete` として
  * ログに現れ、[MerkleGraphStateMachine] で適用される。
  */
@@ -46,6 +48,9 @@ object GraphEdgeRecordCodec {
             writer.long(attributeKey.namespaceId.value)
             writer.bytes(attributeKey.key)
         }
+        if (edge.weight != Edge.DEFAULT_WEIGHT) {
+            writer.long(edge.weight)
+        }
         return writer.toByteArray()
     }
 
@@ -60,8 +65,13 @@ object GraphEdgeRecordCodec {
             1.toByte() -> KeyRef(NamespaceId(reader.long()), reader.bytes())
             else -> throw IllegalArgumentException("Invalid attribute flag in edge payload")
         }
+        val weight = if (reader.remaining > 0) {
+            reader.long()
+        } else {
+            Edge.DEFAULT_WEIGHT
+        }
         reader.requireEnd()
-        return Edge(EdgeId(edgeId.value), graphId, source, target, type, attributeKey)
+        return Edge(EdgeId(edgeId.value), graphId, source, target, type, attributeKey, weight)
     }
 
     /** Edge の upsert を [RaftCommand.Put] として表す。 */

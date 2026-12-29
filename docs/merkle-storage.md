@@ -87,7 +87,7 @@ KvRecord(key, root, revision) // revision の発行と単調性は呼び出し�
 
 Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecordCodec`）。
 
-- レコード: key = `graphId:i64(BE) | edgeId:i64(BE)` の 16 バイト（専用名前空間）、value = Edge の内容（source / target / type / attributeKey）。`RaftCommand.Put` / `RaftCommand.Delete` がそのままログに現れるため、KV と同じ配線・スナップショット・Segment 永続化を共有する。
+- レコード: key = `graphId:i64(BE) | edgeId:i64(BE)` の 16 バイト（専用名前空間）、value = Edge の内容（source / target / type / attributeKey、既定 1 以外のときは末尾に weight:i64(BE) を追加。省略時は 1 として復号し、従来 payload と同一バイト列で後方互換）。`RaftCommand.Put` / `RaftCommand.Delete` がそのままログに現れるため、KV と同じ配線・スナップショット・Segment 永続化を共有する。
 - 同一内容の Edge はペイロードが同一なので、Graph が違っても Root を共有する（重複排除）。
 - 出力 / 入力 / 型の索引はメモリ上に保持し、コマンド適用のたびに更新する。復元時（`restoreSnapshot` / `installSnapshot`）はレコードから索引を再構築する。
 - クエリ（`getEdge` / `outEdges` / `inEdges` / `neighbors` / `edgesByType`）は Value 本体を読まず、索引だけを参照する。

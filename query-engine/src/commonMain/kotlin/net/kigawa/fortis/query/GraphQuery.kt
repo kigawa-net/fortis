@@ -41,6 +41,12 @@ data class VertexVisit(
     val depth: Int,
 )
 
+/** 重み付き最短経路の結果。[totalWeight] は通過した Edge の [Edge.weight] の合計。 */
+data class WeightedPath(
+    val edges: List<Edge>,
+    val totalWeight: Long,
+)
+
 /**
  * Graph の探索クエリ。
  *
@@ -135,6 +141,76 @@ class GraphQuery(
         return null
     }
 
+    /**
+     * [start] から [goal] への重み付き最短経路（Dijkstra、非負の [Edge.weight]）を返す。
+     * [Edge.weight] の合計が最小の経路で、同じ重みなら先に発見した経路を選ぶ。
+     * 到達できなければ null。start == goal は空リスト + 総重み 0。
+     * [TraversalOptions.maxDepth] は経路の最大ホップ数として働く（深さごとに状態を分けて探索する）。
+     */
+    suspend fun shortestPathWeighted(
+        graphId: GraphId,
+        start: KeyRef,
+        goal: KeyRef,
+        options: TraversalOptions = TraversalOptions(),
+        edgeFilter: (suspend (Edge) -> Boolean)? = null,
+    ): WeightedPath? {
+        if (start == goal) {
+            return WeightedPath(emptyList(), 0)
+        }
+        val maxDepth = options.maxDepth
+        val dist = HashMap<PathState, Long>()
+        val parent = HashMap<PathState, Pair<PathState, Edge>>()
+        val queue = WeightedQueue<PathState>()
+        var sequence = 0L
+        val initial = PathState(start, 0)
+        dist[initial] = 0L
+        queue.push(0L, sequence++, initial)
+        while (!queue.isEmpty()) {
+            val (weight, state) = queue.pop()
+            if (dist[state] != weight) {
+                continue // より短い経路で更新済みの古いエントリ
+            }
+            if (state.vertex == goal) {
+                return reconstructWeighted(state, weight, parent)
+            }
+            val nextDepth = state.depth + 1
+            if (maxDepth != null && nextDepth > maxDepth) {
+                continue
+            }
+            for (edge in nextEdges(graphId, state.vertex, options, edgeFilter)) {
+                val next = PathState(
+                    vertex = neighborOf(state.vertex, edge),
+                    depth = if (maxDepth == null) 0 else nextDepth,
+                )
+                val nextWeight = weight + edge.weight
+                val known = dist[next]
+                if (known == null || nextWeight < known) {
+                    dist[next] = nextWeight
+                    parent[next] = state to edge
+                    queue.push(nextWeight, sequence++, next)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun reconstructWeighted(
+        goal: PathState,
+        weight: Long,
+        parent: Map<PathState, Pair<PathState, Edge>>,
+    ): WeightedPath {
+        val edges = ArrayList<Edge>()
+        var current = goal
+        while (true) {
+            val step = parent[current] ?: return WeightedPath(edges.reversed(), weight)
+            edges.add(step.second)
+            current = step.first
+        }
+    }
+
+    /** Dijkstra の探索状態。maxDepth 指定時だけ深さで状態を分ける（省略時は常に 0）。 */
+    private data class PathState(val vertex: KeyRef, val depth: Int)
+
     private suspend fun nextEdges(
         graphId: GraphId,
         vertex: KeyRef,
@@ -184,5 +260,54 @@ class GraphQuery(
             path.add(step.second)
             current = step.first
         }
+    }
+}
+
+/** 重み付き探索のための最小ヒープ（重み、同点は挿入順）。KMP 共通で使えるよう自前で実装する。 */
+private class WeightedQueue<T> {
+    private class Entry<T>(val weight: Long, val sequence: Long, val value: T)
+
+    private val heap = ArrayList<Entry<T>>()
+
+    fun isEmpty(): Boolean = heap.isEmpty()
+
+    fun push(weight: Long, sequence: Long, value: T) {
+        heap.add(Entry(weight, sequence, value))
+        var index = heap.size - 1
+        while (index > 0) {
+            val parentIndex = (index - 1) / 2
+            if (!less(heap[index], heap[parentIndex])) break
+            swap(index, parentIndex)
+            index = parentIndex
+        }
+    }
+
+    fun pop(): Pair<Long, T> {
+        val top = heap[0]
+        val last = heap.removeAt(heap.size - 1)
+        if (heap.isNotEmpty()) {
+            heap[0] = last
+            var index = 0
+            while (true) {
+                val left = index * 2 + 1
+                val right = left + 1
+                var smallest = index
+                if (left < heap.size && less(heap[left], heap[smallest])) smallest = left
+                if (right < heap.size && less(heap[right], heap[smallest])) smallest = right
+                if (smallest == index) break
+                swap(index, smallest)
+                index = smallest
+            }
+        }
+        return top.weight to top.value
+    }
+
+    private fun less(a: Entry<T>, b: Entry<T>): Boolean =
+        a.weight < b.weight || (a.weight == b.weight && a.sequence < b.sequence)
+
+    private fun swap(i: Int, j: Int) {
+        val tmp = heap[i]
+        heap[i] = heap[j]
+        heap[j] = tmp
     }
 }

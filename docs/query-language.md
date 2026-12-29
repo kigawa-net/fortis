@@ -20,6 +20,7 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
             | "MAXDEPTH" <int: 0..>
             | "LIMIT" <int: 1..>          (WALK のみ)
             | "ATTR" ( "EXISTS" | "EQ" <string> )
+            | "WEIGHTED"                  (PATH のみ)
 ```
 
 - 節は任意の順で書けるが、同じ節は 1 回だけ。
@@ -46,6 +47,12 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 - 到達できなければ `edges = null`。開始 == 終了なら空リスト。
 - `DIRECTION` / `TYPE` / `MAXDEPTH` / `ATTR` は WALK と同じ。
 - 経路の向きは探索方向に従って解釈する（`INBOUND` では Edge を逆に辿った順序）。
+- `WEIGHTED`: Edge の `weight`（非負の `Long`、既定 1）の合計が最小の経路を Dijkstra で求める。
+  重みが同じなら先に発見した経路を選ぶ。`totalWeight` に総重みが入り、到達不能なら `edges`・
+  `totalWeight` とも null。開始 == 終了なら空リスト + 総重み 0。
+  `MAXDEPTH` は最大ホップ数として働く（深さごとに状態を分けて探索するため、
+  ホップ数制限下で最小重みの経路が選ばれる）。
+  省略時は重みなし BFS（ホップ数最小、`totalWeight` は null）。
 
 ### 属性フィルタ（ATTR）
 
@@ -82,9 +89,10 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 | `AttributeReader` | `suspend fun get(key: KeyRef): ByteArray?`。属性値を KV から読む（`ATTR` 利用時のみ） |
 | `AttributePredicate.Exists` / `Equals(value)` | `ATTR` 節の条件 |
 | `QueryPlan.Walk(graph, start, options, limit, attribute)` | `WALK` の AST（`limit > 0`） |
-| `QueryPlan.Path(graph, from, to, options, attribute)` | `PATH` の AST |
+| `QueryPlan.Path(graph, from, to, options, attribute, weighted)` | `PATH` の AST（`weighted = true` で Dijkstra） |
+| `GraphQuery.shortestPathWeighted(graph, start, goal, options?, edgeFilter?)` | 重み付き最短経路 → `WeightedPath(edges, totalWeight)?`（Dijkstra、非負重み） |
 | `QueryResult.Walk(visits)` | 訪問順の `VertexVisit`（頂点 + 深さ） |
-| `QueryResult.Path(edges)` | 経路の Edge 列（到達不能は null） |
+| `QueryResult.Path(edges, totalWeight?)` | 経路の Edge 列（到達不能は null）。`totalWeight` は `WEIGHTED` のときだけ |
 | `GraphQuery.walkFlow(graph, start, options?, edgeFilter?)` | BFS を訪問順に流す `Flow<VertexVisit>`（遅延・全件保持しない） |
 | `QueryExecutor.streamWalk(plan)` | `WALK` のストリーミング（`LIMIT` 適用、`ATTR` は `attributes` 必須） |
 | `QueryExecutor.executePage(plan, pageSize, cursor?)` | `WALK` の 1 ページ → `WalkPage(visits, next)` |
@@ -105,9 +113,12 @@ GRAPH 1 PATH FROM KEY "a" TO KEY "b" DIRECTION INBOUND
 GRAPH 1 WALK FROM KEY NS 7 "user/42" TYPE "follows" ATTR EQ "gold"
 ```
 
+```text
+GRAPH 1 PATH FROM KEY "a" TO KEY "d" WEIGHTED
+```
+
 ## 6. 残件
 
-- 重み付き最短経路（Edge に重みが無い。重みの所属は未決定）
 - スナップショット一貫性のあるページング（カーソルに探索状態や読み取り時点を保存する）
 - 集約・複合パターン（SQL 非目標の方針と整合させる）
 - テキスト構文での任意バイナリ Key の表現

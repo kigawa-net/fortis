@@ -155,4 +155,63 @@ class GraphQueryTest {
         assertEquals(listOf("a"), first.map { it.vertex.key.decodeToString() })
         assertEquals(0, reads)
     }
+
+    @Test
+    fun weightedPathPrefersLowerTotalWeightOverFewerHops() = runTest {
+        val engine = engine()
+        engine.putEdge(Edge(EdgeId(1L), graph, vertex("a"), vertex("d"), "rel", null, weight = 100L))
+        engine.putEdge(Edge(EdgeId(2L), graph, vertex("a"), vertex("b"), "rel", null, weight = 2L))
+        engine.putEdge(Edge(EdgeId(3L), graph, vertex("b"), vertex("d"), "rel", null, weight = 2L))
+        val query = GraphQuery(engine)
+
+        // 重み付き: a→b→d（総重み 4 < 直接の 100）
+        val weighted = query.shortestPathWeighted(graph, vertex("a"), vertex("d"))!!
+        assertEquals(listOf(2L, 3L), weighted.edges.map { it.id.value })
+        assertEquals(4L, weighted.totalWeight)
+
+        // 重みなし BFS: ホップ数優先で直接 a→d
+        assertEquals(listOf(1L), query.shortestPath(graph, vertex("a"), vertex("d"))!!.map { it.id.value })
+    }
+
+    @Test
+    fun weightedPathRespectsMaxDepthAsHopLimit() = runTest {
+        val engine = engine()
+        // 2 ホップ・総重み 4: a→b→c
+        engine.putEdge(Edge(EdgeId(1L), graph, vertex("a"), vertex("b"), "rel", null, weight = 2L))
+        engine.putEdge(Edge(EdgeId(2L), graph, vertex("b"), vertex("c"), "rel", null, weight = 2L))
+        // 3 ホップ・総重み 3: a→x→y→c
+        engine.putEdge(Edge(EdgeId(3L), graph, vertex("a"), vertex("x"), "rel", null, weight = 1L))
+        engine.putEdge(Edge(EdgeId(4L), graph, vertex("x"), vertex("y"), "rel", null, weight = 1L))
+        engine.putEdge(Edge(EdgeId(5L), graph, vertex("y"), vertex("c"), "rel", null, weight = 1L))
+        val query = GraphQuery(engine)
+
+        assertEquals(listOf(3L, 4L, 5L), query.shortestPathWeighted(graph, vertex("a"), vertex("c"))!!.edges.map { it.id.value })
+        val capped = query.shortestPathWeighted(
+            graph, vertex("a"), vertex("c"), TraversalOptions(maxDepth = 2),
+        )!!
+        assertEquals(listOf(1L, 2L), capped.edges.map { it.id.value })
+        assertEquals(4L, capped.totalWeight)
+    }
+
+    @Test
+    fun weightedPathHandlesZeroWeightsDirectionAndUnreachable() = runTest {
+        val engine = engine()
+        engine.putEdge(Edge(EdgeId(1L), graph, vertex("a"), vertex("b"), "rel", null, weight = 0L))
+        engine.putEdge(Edge(EdgeId(2L), graph, vertex("b"), vertex("c"), "rel", null, weight = 5L))
+        engine.putEdge(Edge(EdgeId(3L), graph, vertex("a"), vertex("c"), "rel", null, weight = 6L))
+        val query = GraphQuery(engine)
+
+        val zero = query.shortestPathWeighted(graph, vertex("a"), vertex("c"))!!
+        assertEquals(listOf(1L, 2L), zero.edges.map { it.id.value })
+        assertEquals(5L, zero.totalWeight)
+
+        // 方向（INBOUND）も効く
+        val inbound = query.shortestPathWeighted(
+            graph, vertex("c"), vertex("a"), TraversalOptions(direction = Direction.INBOUND),
+        )!!
+        assertEquals(5L, inbound.totalWeight)
+
+        assertEquals(WeightedPath(emptyList(), 0), query.shortestPathWeighted(graph, vertex("a"), vertex("a")))
+        assertNull(query.shortestPathWeighted(graph, vertex("c"), vertex("a")))
+    }
 }

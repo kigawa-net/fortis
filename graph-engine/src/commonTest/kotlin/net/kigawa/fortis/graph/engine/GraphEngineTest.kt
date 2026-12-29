@@ -2,6 +2,7 @@ package net.kigawa.fortis.graph.engine
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -178,5 +179,17 @@ class GraphEngineTest {
         }
         assertEquals(setOf(a, b, c), visited.toSet())
         assertFalse(visited.contains(vertex("d")))
+    }
+
+    @Test
+    fun edgeWeightDefaultsToOneAndRejectsNegative() {
+        val a = vertex("a")
+        val b = vertex("b")
+        assertEquals(1L, edge(1L, a, b).weight)
+        assertEquals(7L, Edge(EdgeId(2L), graph, a, b, "rel", null, weight = 7L).weight)
+        assertEquals(0L, Edge(EdgeId(3L), graph, a, b, "rel", null, weight = 0L).weight)
+        assertFailsWith<IllegalArgumentException> {
+            Edge(EdgeId(4L), graph, a, b, "rel", null, weight = -1L)
+        }
     }
 }

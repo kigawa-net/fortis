@@ -4,6 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import net.kigawa.fortis.graph.engine.GraphId
@@ -74,6 +75,8 @@ class GraphQueryParserTest {
             "GRAPH 1 WALK FROM KEY \"a\" ATTR BOGUS" to "unknown attribute predicate",
             "GRAPH 1 WALK FROM KEY \"a\" ATTR EQ" to "expected string literal",
             "GRAPH 1 WALK FROM KEY \"a\" ATTR EXISTS ATTR EQ \"x\"" to "duplicate clause",
+            "GRAPH 1 WALK FROM KEY \"a\" WEIGHTED" to "WEIGHTED is only valid for PATH",
+            "GRAPH 1 PATH FROM KEY \"a\" TO KEY \"b\" WEIGHTED WEIGHTED" to "duplicate clause",
         )
         for ((text, expected) in cases) {
             val failure = assertFailsWith<QuerySyntaxException>(text) { GraphQueryParser.parse(text) }
@@ -104,6 +107,18 @@ class GraphQueryParserTest {
             AttributePredicate.Equals("gold".encodeToByteArray()),
             AttributePredicate.Equals("gold".encodeToByteArray()),
         )
+    }
+
+    @Test
+    fun weightedClauseParsesOnlyForPath() {
+        val weighted = assertIs<QueryPlan.Path>(
+            GraphQueryParser.parse("GRAPH 1 PATH FROM KEY \"a\" TO KEY \"b\" WEIGHTED"),
+        )
+        assertTrue(weighted.weighted)
+        val plain = assertIs<QueryPlan.Path>(
+            GraphQueryParser.parse("GRAPH 1 PATH FROM KEY \"a\" TO KEY \"b\""),
+        )
+        assertFalse(plain.weighted)
     }
 
     @Test

@@ -29,8 +29,12 @@ class QueryExecutor(
                 val visits = query.breadthFirst(plan.graph, plan.start, plan.options, filter)
                 QueryResult.Walk(if (plan.limit != null) visits.take(plan.limit) else visits)
             }
-            is QueryPlan.Path ->
+            is QueryPlan.Path -> if (plan.weighted) {
+                val path = query.shortestPathWeighted(plan.graph, plan.from, plan.to, plan.options, filter)
+                QueryResult.Path(path?.edges, path?.totalWeight)
+            } else {
                 QueryResult.Path(query.shortestPath(plan.graph, plan.from, plan.to, plan.options, filter))
+            }
         }
     }
 

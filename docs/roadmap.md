@@ -18,10 +18,10 @@
 | 6 | #24 | KV Transaction・Cross-Shard 2PC・Recovery | 固定レンジ構成で 2PC・クラッシュ復旧まで実装済み |
 | 7 | #25 | LSM・可観測性・セキュリティ・運用 | 第一歩＋第二歩完了 |
 | 8 | — | Merkle Storage Engine・KV Engine（全体設計 §3/§5） | コア・物理 I/O（segment）・GC・compaction 完了。Raft 配線は Phase 10 |
-| 9 | — | Graph Engine（全体設計 §4） | コア実装済み（メモリストア）。物理化・分割・クエリ言語は残件 |
+| 9 | — | Graph Engine（全体設計 §4） | コア実装済み（メモリストア）。物理化・分割は残件（クエリ言語は Phase 12 で実装済み） |
 | 10 | — | Raft 統合（Merkle KV 状態機械、全体設計 §8） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 | 11 | — | Graph Engine の Raft 統合（全体設計 §4） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
-| 12 | — | クエリ層（`query-engine`、全体設計 §9） | 探索プリミティブ（BFS・最短経路）と宣言的クエリ言語（AST + テキスト構文 + 属性フィルタ + ページング / ストリーミング、[query-language.md](query-language.md)）を実装済み。重み付き最短経路は残件 |
+| 12 | — | クエリ層（`query-engine`、全体設計 §9） | 探索プリミティブ（BFS・最短経路・重み付き Dijkstra）と宣言的クエリ言語（AST + テキスト構文 + 属性フィルタ + ページング / ストリーミング + 重み付き最短経路、[query-language.md](query-language.md)）を実装済み |
 | 13 | — | partition 分散（複数レンジ + Merkle KV、全体設計 §6/§7） | 複数レンジ構成の検証済み（LocalKvReader）。split の実データ移行も `RangeSplitMigrator` で実装（Meta split 前に移行 → 切替 → retire）。Meta 経由の fence 配信（`MetaCommand.BeginSplit`）も実装済み。merge も `RangeMergeMigrator` + `MetaCommand.BeginMerge`/`Merge` で実装済み |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
@@ -113,7 +113,8 @@
 - 宣言的クエリ言語（暫定仕様: [query-language.md](query-language.md)）: テキスト構文 `GRAPH <id> WALK FROM KEY ... | PATH FROM KEY ... TO KEY ...`（節: DIRECTION / TYPE / MAXDEPTH / LIMIT / ATTR）、`GraphQueryParser`（テキスト → `QueryPlan` AST、オフセット付き `QuerySyntaxException`）、`QueryExecutor`（既存プリミティブへ委譲）。AST を直接組み立てれば任意のバイナリ KeyRef も指定できる。
 - 属性フィルタ（`ATTR EXISTS` / `ATTR EQ "..."`）: `GraphQuery` に `edgeFilter` を追加（型フィルタの後、WALK / PATH 共通）し、`QueryExecutor` が `AttributeReader` 経由で Edge の `attributeKey` の KV 値を評価する。`ATTR` 節の無いクエリは Value を読まない方針のまま。
 - ページング / ストリーミング: `GraphQuery.walkFlow`（BFS を 1 件ずつ流す `Flow`、打ち切りで残りをスキップ）と `breadthFirst` の共通化、`QueryExecutor.streamWalk`（LIMIT 適用）、`QueryExecutor.executePage` + `WalkCursor` / `WalkPage`（訪問順インデックスのステートレスなカーソル、LIMIT 尊重）。
-- 残件: 重み付き最短経路、スナップショット一貫性のあるページング（[query-language.md](query-language.md) §6）。
+- 重み付き最短経路: `Edge.weight`（非負 `Long`、既定 1）を追加（`GraphEdgeRecordCodec` は既定 1 のとき従来と同じ payload、既定以外は末尾に 8 バイトを追加し後方互換で復号）。`GraphQuery.shortestPathWeighted`（Dijkstra、`MAXDEPTH` はホップ上限として深さごとに状態を分ける）と構文節 `WEIGHTED`（PATH のみ、`QueryResult.Path.totalWeight`）。
+- 残件: スナップショット一貫性のあるページング（[query-language.md](query-language.md) §6）。
 
 ## #20 本文との差分注記
 

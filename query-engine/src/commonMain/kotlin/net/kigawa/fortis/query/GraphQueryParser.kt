@@ -9,7 +9,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
  *
  * - キーワードは大文字小文字を区別しない
  * - 文字列リテラルと Key の中身は区別する（UTF-8）
- * - 節（DIRECTION / TYPE / MAXDEPTH / LIMIT / ATTR）は任意の順で書けるが、同じ節は 1 回だけ
+ * - 節（DIRECTION / TYPE / MAXDEPTH / LIMIT / ATTR / WEIGHTED）は任意の順で書けるが、同じ節は 1 回だけ
  */
 object GraphQueryParser {
     /** [text] を解析してプランを返す。誤りは [QuerySyntaxException]。 */
@@ -43,6 +43,7 @@ private class Parser(private val text: String) {
         var maxDepth: Int? = null
         var limit: Int? = null
         var attribute: AttributePredicate? = null
+        var weighted = false
         val seen = mutableSetOf<String>()
         while (true) {
             skipWhitespace()
@@ -78,6 +79,12 @@ private class Parser(private val text: String) {
                         else -> throw QuerySyntaxException("unknown attribute predicate: $predicate", predicatePos)
                     }
                 }
+                "WEIGHTED" -> {
+                    if (isWalk) {
+                        throw QuerySyntaxException("WEIGHTED is only valid for PATH", clausePos)
+                    }
+                    weighted = true
+                }
                 else -> throw QuerySyntaxException("unknown clause: $clause", clausePos)
             }
         }
@@ -85,7 +92,7 @@ private class Parser(private val text: String) {
         return if (isWalk) {
             QueryPlan.Walk(graph, start, options, limit, attribute)
         } else {
-            QueryPlan.Path(graph, start, checkNotNull(goal), options, attribute)
+            QueryPlan.Path(graph, start, checkNotNull(goal), options, attribute, weighted)
         }
     }
 
