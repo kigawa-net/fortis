@@ -22,7 +22,7 @@
 | 10 | — | Raft 統合（Merkle KV 状態機械、全体設計 §8） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 | 11 | — | Graph Engine の Raft 統合（全体設計 §4） | ランタイム配線（複製・InstallSnapshot）まで実装済み。サービス配線・partition 分散は残件 |
 | 12 | — | クエリ層（`query-engine`、全体設計 §9） | 探索プリミティブ（BFS・最短経路）実装済み。宣言的クエリ言語は未着手 |
-| 13 | — | partition 分散（複数レンジ + Merkle KV、全体設計 §6/§7） | 複数レンジ構成の検証済み（LocalKvReader）。split の実データ移行も `RangeSplitMigrator` で実装（Meta split 前に移行 → 切替 → retire）。Meta 経由の fence 配信（`MetaCommand.BeginSplit`）も実装済み。残件は merge |
+| 13 | — | partition 分散（複数レンジ + Merkle KV、全体設計 §6/§7） | 複数レンジ構成の検証済み（LocalKvReader）。split の実データ移行も `RangeSplitMigrator` で実装（Meta split 前に移行 → 切替 → retire）。Meta 経由の fence 配信（`MetaCommand.BeginSplit`）も実装済み。merge も `RangeMergeMigrator` + `MetaCommand.BeginMerge`/`Merge` で実装済み |
 
 #19 は SQL 非対応の方針定義であり、実装フェーズとは分けて扱う。
 
@@ -52,14 +52,15 @@
 - PR #71 で `RangeMetadata` と epoch による古い要求の拒否、Leader redirect、レンジ単位の scan 分割と結果の結合を実装。
 - `RaftGroupManager` が複数レンジの Raft Runtime を管理し、レンジ単位で KV 操作と Raft RPC を振り分ける。
 - Meta Raft の snapshot から Router を再構築し、レンジ境界と epoch を反映できる。
-- split のデータ複製とルーティング切替は `RangeSplitMigrator`（Meta split 前の移行 + 切替 + retire）で実装済み。プロセスをまたぐ fence は `MetaRaft.beginSplit` で配信済み。残件は merge。
+- split のデータ複製とルーティング切替は `RangeSplitMigrator`（Meta split 前の移行 + 切替 + retire）で実装済み。プロセスをまたぐ fence は `MetaRaft.beginSplit` で配信済み。
+- merge（split の逆）は `RangeMergeMigrator` と `MetaRaft.beginMerge` / `merge` で実装済み（MERGING で fence → 移行 → 原子 merge → 左右を retire）。
 
 ### Phase 5 — Meta Raft (#23): メタデータ複製・昇格・移動計画を実装済み
 
 - PR #72 で専用 Raft Group の bootstrap、node registry と range map の複製、メタデータ上の原子的な split を実装。
 - Meta Raft の Learner 追加・catch-up・voter 昇格と、負荷に基づくレプリカ移動計画の算出を実装。
 - Meta Raft のレプリカ配置を epoch 付きで更新し、`RaftGroupManager.reconcile` でローカルグループの epoch 更新・生成・停止を行える。
-- 残件はレプリカの実データ移動、旧 voter の除外、split 時の子レンジへのデータ複製と安全な切り替え、merge。
+- 残件はレプリカの実データ移動、旧 voter の除外。（split / merge のデータ複製と安全な切り替えは Phase 13 で実装済み）
 
 ### Phase 6 — Transaction (#24): 固定レンジ構成で実装済み
 
@@ -95,7 +96,7 @@
 - 3 ノード統合テスト（`MerkleKvReplicaIntegrationTest`）で、複製の収束と重複排除、リーダー交代、`saveAppliedSnapshot` によるログ圧縮、InstallSnapshot による遅延フォロワー追従、再起動復旧を検証。さらに `MerkleKvSegmentPersistenceTest` で、ノードの Segment 永続化（再起動時の再書き込みなし・InstallSnapshot での置き換えと flush）を検証。
 - tombstone: 削除を `deleted = true` + 削除時 revision のレコードとして記録し（スナップショット形式 FTKVSNS2 で永続化）、GC は tombstone の root を追跡しない。
 - partition 分散: `LocalKvReader` 抽象（MVCC / Merkle 両状態機械が実装）により `RaftGroupManager` の quorum 読み取りが状態機械非依存に。`MerkleMultiRangeIntegrationTest` で、複数レンジの独立リーダー選出・レンジごとのリダイレクト・ノード共有ストア上の跨レンジ重複排除を検証。
-- 残件: 宣言的クエリ言語、レンジ merge。
+- 残件: 宣言的クエリ言語。
 
 ### Phase 11 — Graph Engine の Raft 統合: ランタイム配線まで実装済み
 

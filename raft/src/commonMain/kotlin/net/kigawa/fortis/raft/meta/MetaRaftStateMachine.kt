@@ -10,6 +10,7 @@ import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.sharding.KeyOrder
 import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.RangeId
+import net.kigawa.fortis.raft.sharding.mergedRange
 import net.kigawa.fortis.raft.sharding.RangeMetadata
 import net.kigawa.fortis.raft.sharding.RangeState
 import net.kigawa.fortis.raft.snapshot.RaftSnapshotApplier
@@ -50,6 +51,7 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
                 is MetaCommand.SetReplicas -> lastReplicaUpdates + meta.rangeId
                 is MetaCommand.PutRange -> lastReplicaUpdates - meta.range.rangeId
                 is MetaCommand.Split -> lastReplicaUpdates - meta.parent
+                is MetaCommand.Merge -> lastReplicaUpdates - meta.left - meta.right
                 else -> lastReplicaUpdates
             }
             state = next
@@ -172,6 +174,8 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
             is MetaCommand.SetReplicas -> setReplicas(command)
             is MetaCommand.Split -> split(command)
             is MetaCommand.BeginSplit -> beginSplit(command)
+            is MetaCommand.BeginMerge -> beginMerge(command)
+            is MetaCommand.Merge -> merge(command)
         }
     }
 
@@ -212,6 +216,54 @@ internal class MetaRaftStateMachine(private val initialVoterId: String) : RaftSt
         require(parent.state == RangeState.ACTIVE) { "Range is not splittable: ${command.parent.value}" }
         require(parent.epoch == command.expectedEpoch) { "Stale parent epoch: ${parent.epoch}" }
         return putRange(parent.beginSplit())
+    }
+
+    /**
+     * 隣接する二つのレンジを MERGING に進める（それぞれ世代 +1）。全レプリカが snapshot 経由で
+     * 受け取ってローカル fence に使う。冪等: 既に両方が次の世代で MERGING なら何もしない。
+     */
+    private fun beginMerge(command: MetaCommand.BeginMerge): MetaRaftSnapshot {
+        val left = requireNotNull(state.ranges[command.left]) { "Unknown range: ${command.left.value}" }
+        val right = requireNotNull(state.ranges[command.right]) { "Unknown range: ${command.right.value}" }
+        if (left.state == RangeState.MERGING && left.epoch == command.expectedLeftEpoch + 1 &&
+            right.state == RangeState.MERGING && right.epoch == command.expectedRightEpoch + 1
+        ) return state
+        require(left.state == RangeState.ACTIVE) { "Range is not mergeable: ${command.left.value}" }
+        require(right.state == RangeState.ACTIVE) { "Range is not mergeable: ${command.right.value}" }
+        require(left.epoch == command.expectedLeftEpoch) { "Stale range epoch: ${left.epoch}" }
+        require(right.epoch == command.expectedRightEpoch) { "Stale range epoch: ${right.epoch}" }
+        requireAdjacent(left, right)
+        return state.copy(ranges = state.ranges + listOf(
+            left.rangeId to left.beginMerge(), right.rangeId to right.beginMerge(),
+        ))
+    }
+
+    private fun merge(command: MetaCommand.Merge): MetaRaftSnapshot {
+        val left = requireNotNull(state.ranges[command.left]) { "Unknown range: ${command.left.value}" }
+        val right = requireNotNull(state.ranges[command.right]) { "Unknown range: ${command.right.value}" }
+        require(command.merged !in state.ranges) { "Merge requires an unused range ID" }
+        require(left.state != RangeState.DELETED && right.state != RangeState.DELETED) {
+            "Range is already deleted"
+        }
+        require(left.epoch == command.expectedLeftEpoch) { "Stale range epoch: ${left.epoch}" }
+        require(right.epoch == command.expectedRightEpoch) { "Stale range epoch: ${right.epoch}" }
+        val mergingLeft = if (left.state == RangeState.MERGING) left else left.beginMerge()
+        val mergingRight = if (right.state == RangeState.MERGING) right else right.beginMerge()
+        val merged = mergedRange(mergingLeft, mergingRight, command.merged)
+        val leftDeleted = mergingLeft.deleted()
+        val rightDeleted = mergingRight.deleted()
+        return state.copy(ranges = state.ranges + listOf(
+            leftDeleted.rangeId to leftDeleted,
+            rightDeleted.rangeId to rightDeleted,
+            merged.rangeId to merged,
+        ))
+    }
+
+    private fun requireAdjacent(left: RangeMetadata, right: RangeMetadata) {
+        val boundary = left.keyRange.endExclusive
+        require(boundary != null && boundary.contentEquals(right.keyRange.startInclusive)) {
+            "Merge requires adjacent ranges: ${left.rangeId.value}, ${right.rangeId.value}"
+        }
     }
 
     private fun split(command: MetaCommand.Split): MetaRaftSnapshot {

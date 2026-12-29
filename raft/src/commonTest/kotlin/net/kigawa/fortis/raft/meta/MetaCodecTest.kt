@@ -86,4 +86,30 @@ class MetaCodecTest {
         assertContentEquals(raft.key, reencoded.key)
         assertContentEquals(raft.value, reencoded.value)
     }
+
+    @Test
+    fun mergeCommandsLogRoundTrip() {
+        val begin = MetaCommand.BeginMerge(RangeId("left"), RangeId("right"), 3, 5)
+        val beginRaft = assertIs<RaftCommand.Put>(begin.toRaftCommand())
+        assertContentEquals("fortis/meta/1/begin-merge".encodeToByteArray(), beginRaft.key)
+        val beginDecoded = assertIs<MetaCommand.BeginMerge>(beginRaft.toMetaCommand())
+        assertEquals(RangeId("left"), beginDecoded.left)
+        assertEquals(RangeId("right"), beginDecoded.right)
+        assertEquals(3L, beginDecoded.expectedLeftEpoch)
+        assertEquals(5L, beginDecoded.expectedRightEpoch)
+        val beginReencoded = assertIs<RaftCommand.Put>(beginDecoded.toRaftCommand())
+        assertContentEquals(beginRaft.value, beginReencoded.value)
+
+        val merge = MetaCommand.Merge(RangeId("left"), RangeId("right"), 4, 6, RangeId("merged"))
+        val mergeRaft = assertIs<RaftCommand.Put>(merge.toRaftCommand())
+        assertContentEquals("fortis/meta/1/merge".encodeToByteArray(), mergeRaft.key)
+        val mergeDecoded = assertIs<MetaCommand.Merge>(mergeRaft.toMetaCommand())
+        assertEquals(RangeId("left"), mergeDecoded.left)
+        assertEquals(RangeId("right"), mergeDecoded.right)
+        assertEquals(4L, mergeDecoded.expectedLeftEpoch)
+        assertEquals(6L, mergeDecoded.expectedRightEpoch)
+        assertEquals(RangeId("merged"), mergeDecoded.merged)
+        val mergeReencoded = assertIs<RaftCommand.Put>(mergeDecoded.toRaftCommand())
+        assertContentEquals(mergeRaft.value, mergeReencoded.value)
+    }
 }

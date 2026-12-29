@@ -24,6 +24,23 @@ internal sealed interface MetaCommand {
 
     /** 親レンジを SPLITTING にして、全レプリカへの fence を配信する（split の 2 段階目の第 1 段）。 */
     data class BeginSplit(val parent: RangeId, val expectedEpoch: Long) : MetaCommand
+
+    /** 隣接する二つのレンジを MERGING にして、全レプリカへの fence を配信する（merge の第 1 段）。 */
+    data class BeginMerge(
+        val left: RangeId,
+        val right: RangeId,
+        val expectedLeftEpoch: Long,
+        val expectedRightEpoch: Long,
+    ) : MetaCommand
+
+    /** 隣接する二つのレンジを廃止し、一つにまとめたレンジの境界を確定する（merge の第 2 段）。 */
+    data class Merge(
+        val left: RangeId,
+        val right: RangeId,
+        val expectedLeftEpoch: Long,
+        val expectedRightEpoch: Long,
+        val merged: RangeId,
+    ) : MetaCommand
 }
 
 // The Meta group owns these keys. Put lets it reuse the log and RPC formats unchanged.
@@ -40,6 +57,8 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
         is MetaCommand.SetReplicas -> "set-replicas"
         is MetaCommand.Split -> "split"
         is MetaCommand.BeginSplit -> "begin-split"
+        is MetaCommand.BeginMerge -> "begin-merge"
+        is MetaCommand.Merge -> "merge"
     }).encodeToByteArray(),
     MetaWriter().apply {
         when (val command = this@toRaftCommand) {
@@ -67,6 +86,19 @@ internal fun MetaCommand.toRaftCommand(): RaftCommand = RaftCommand.Put(
                 string(command.parent.value)
                 long(command.expectedEpoch)
             }
+            is MetaCommand.BeginMerge -> {
+                string(command.left.value)
+                string(command.right.value)
+                long(command.expectedLeftEpoch)
+                long(command.expectedRightEpoch)
+            }
+            is MetaCommand.Merge -> {
+                string(command.left.value)
+                string(command.right.value)
+                long(command.expectedLeftEpoch)
+                long(command.expectedRightEpoch)
+                string(command.merged.value)
+            }
         }
     }.encode(),
 )
@@ -90,6 +122,12 @@ internal fun RaftCommand.toMetaCommand(): MetaCommand {
                     RangeId(string()), long(), checkNotNull(bytes()), RangeId(string()), RangeId(string()),
                 )
                 "fortis/meta/1/begin-split" -> MetaCommand.BeginSplit(RangeId(string()), long())
+                "fortis/meta/1/begin-merge" -> MetaCommand.BeginMerge(
+                    RangeId(string()), RangeId(string()), long(), long(),
+                )
+                "fortis/meta/1/merge" -> MetaCommand.Merge(
+                    RangeId(string()), RangeId(string()), long(), long(), RangeId(string()),
+                )
                 else -> error("Unknown Meta Raft command")
             }
         }

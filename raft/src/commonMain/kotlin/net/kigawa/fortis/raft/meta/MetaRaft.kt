@@ -71,6 +71,29 @@ class MetaRaft private constructor(
         timeout: Duration = 5.seconds,
     ) = submit(MetaCommand.BeginSplit(rangeId, expectedEpoch), timeout)
 
+    /**
+     * 隣接する二つのレンジを MERGING にして全レプリカへの fence を配信する（冪等）。
+     * 受け取った各ノードは snapshot を `reconcile` に渡してローカルの対象グループを MERGING にする。
+     * この後の [merge] は `expectedLeftEpoch`・`expectedRightEpoch` にそれぞれの世代 + 1 を渡す。
+     */
+    suspend fun beginMerge(
+        left: RangeId,
+        expectedLeftEpoch: Long,
+        right: RangeId,
+        expectedRightEpoch: Long,
+        timeout: Duration = 5.seconds,
+    ) = submit(MetaCommand.BeginMerge(left, right, expectedLeftEpoch, expectedRightEpoch), timeout)
+
+    /** メタデータ上で左右を廃止し、統合先レンジの境界を確定する。データとグループの準備は呼び出し側が行う。 */
+    suspend fun merge(
+        left: RangeId,
+        expectedLeftEpoch: Long,
+        right: RangeId,
+        expectedRightEpoch: Long,
+        merged: RangeId,
+        timeout: Duration = 5.seconds,
+    ) = submit(MetaCommand.Merge(left, right, expectedLeftEpoch, expectedRightEpoch, merged), timeout)
+
     /** メタデータ上で親を廃止し、子の境界を確定する。データとグループの準備は呼び出し側が行う。 */
     suspend fun splitRange(
         parent: RangeId,

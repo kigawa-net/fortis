@@ -8,7 +8,7 @@ value class RangeId(val value: String) {
     }
 }
 
-enum class RangeState { ACTIVE, SPLITTING, DELETED }
+enum class RangeState { ACTIVE, SPLITTING, MERGING, DELETED }
 
 /** レンジの半開区間と、要求を検証するための世代を保持する。 */
 class RangeMetadata(
@@ -31,6 +31,12 @@ class RangeMetadata(
     fun beginSplit(): RangeMetadata {
         check(state == RangeState.ACTIVE)
         return RangeMetadata(keyRange, nextEpoch(), RangeState.SPLITTING, replicas)
+    }
+
+    /** 統合の開始時に世代を進め、対象レンジへのクライアント要求を停止する。 */
+    fun beginMerge(): RangeMetadata {
+        check(state == RangeState.ACTIVE)
+        return RangeMetadata(keyRange, nextEpoch(), RangeState.MERGING, replicas)
     }
 
     /** 分割中の親から、境界を共有する二つの新しいレンジを作る。 */
@@ -83,3 +89,27 @@ class StaleRangeEpochException(val rangeId: RangeId, val supplied: Long, val cur
 
 class RangeUnavailableException(val rangeId: RangeId) :
     IllegalStateException("Range ${rangeId.value} is unavailable")
+
+/**
+ * MERGING 状態の隣接する二つのレンジ [left]・[right] から、一つにまとめたレンジ [merged] を作る。
+ *
+ * 世代は `max(left.epoch, right.epoch) + 1`。Meta の merge と移行器が同じ入力（beginMerge 後の
+ * メタデータ）から同じ値を計算できるため、Meta の原子切替前にグループを先に作れる。
+ * replicas は両方の和集合（暫定決定）。
+ */
+fun mergedRange(left: RangeMetadata, right: RangeMetadata, merged: RangeId): RangeMetadata {
+    check(left.state == RangeState.MERGING && right.state == RangeState.MERGING) {
+        "merge requires MERGING ranges"
+    }
+    require(merged != left.rangeId && merged != right.rangeId) { "merge requires a fresh range ID" }
+    val boundary = left.keyRange.endExclusive
+    require(boundary != null && boundary.contentEquals(right.keyRange.startInclusive)) {
+        "merge requires adjacent ranges"
+    }
+    return RangeMetadata(
+        KeyRange(merged.value, left.keyRange.startInclusive, right.keyRange.endExclusive),
+        maxOf(left.epoch, right.epoch) + 1,
+        RangeState.ACTIVE,
+        left.replicas + right.replicas,
+    )
+}

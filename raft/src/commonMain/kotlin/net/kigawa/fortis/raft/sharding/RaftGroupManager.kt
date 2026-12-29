@@ -80,6 +80,24 @@ class RaftGroupManager(
         }
     }
 
+    /**
+     * 統合開始を反映し、この世代から対象レンジへの KV アクセスを止める（クライアント経路は
+     * MERGING で [RangeUnavailableException]、旧経路は [StaleRangeEpochException]）。
+     * MERGING 中の再呼び出しは冪等（同じ世代を返す）。
+     */
+    suspend fun beginMerge(route: RangeRoute): RangeMetadata = metadataLock.withLock {
+        val group = find(route)
+        group.clientLock.withLock {
+            val current = group.metadata
+            if (current.state == RangeState.MERGING && current.epoch >= route.epoch) {
+                return@withLock current
+            }
+            current.checkEpoch(route)
+            if (current.state != RangeState.ACTIVE) throw RangeUnavailableException(route.rangeId)
+            current.beginMerge().also { group.metadata = it }
+        }
+    }
+
     /** 再配置の切り替えを反映する。 */
     suspend fun advancePlacementEpoch(route: RangeRoute): RangeMetadata = change(route, RangeMetadata::relocated)
 
@@ -171,17 +189,17 @@ class RaftGroupManager(
     }
 
     /**
-     * split のデータ移行元として、SPLITTING 中の親レンジの全レコードを quorum 確認して読む。
-     * [after] より大きいキーから [limit] 件ずつページングする（移行ループ用）。
-     * tombstone は返さない（子レンジでは不在と同じ扱い）。
+     * split / merge のデータ移行元として、SPLITTING・MERGING 中のレンジの全レコードを
+     * quorum 確認して読む。[after] より大きいキーから [limit] 件ずつページングする（移行ループ用）。
+     * tombstone は返さない（移行先では不在と同じ扱い）。
      */
-    suspend fun splitSource(
+    suspend fun migrationSource(
         route: RangeRoute,
         after: ByteArray?,
         limit: Int,
     ): RangeResponse<List<ScanEntry>> {
         require(limit > 0) { "scan limit must be positive" }
-        return withRange(route, allowSplitting = true) { group ->
+        return withRange(route, allowFenced = true) { group ->
             val bounds = group.metadata.keyRange
             responding(group) {
                 group.runtime.linearizableRead { (it as LocalKvReader).scanAfter(bounds, after, limit) }
@@ -245,18 +263,20 @@ class RaftGroupManager(
     }
 
     private suspend fun <T> withRange(route: RangeRoute, operation: suspend (Group) -> T): T =
-        withRange(route, allowSplitting = false, operation)
+        withRange(route, allowFenced = false, operation)
 
     private suspend fun <T> withRange(
         route: RangeRoute,
-        allowSplitting: Boolean,
+        allowFenced: Boolean,
         operation: suspend (Group) -> T,
     ): T {
         val group = find(route)
         return group.clientLock.withLock {
             group.metadata.checkEpoch(route)
             val state = group.metadata.state
-            if (state == RangeState.DELETED || (state == RangeState.SPLITTING && !allowSplitting)) {
+            if (state == RangeState.DELETED ||
+                (!allowFenced && (state == RangeState.SPLITTING || state == RangeState.MERGING))
+            ) {
                 throw RangeUnavailableException(route.rangeId)
             }
             operation(group)

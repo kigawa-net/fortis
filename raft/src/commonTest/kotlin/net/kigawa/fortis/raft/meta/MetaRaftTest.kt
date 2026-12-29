@@ -129,6 +129,64 @@ class MetaRaftTest {
     }
 
     @Test
+    fun mergeReplicatesFenceAndAtomicMergeWithTombstones() = runTest {
+        val first = Cluster(backgroundScope.coroutineContext).open("first")
+        first.bootstrap()
+        val left = RangeMetadata(KeyRange("left", null, byteArrayOf(5)), epoch = 2)
+        val right = RangeMetadata(KeyRange("right", byteArrayOf(5), byteArrayOf(9)), epoch = 4)
+        val gap = RangeMetadata(KeyRange("gap", byteArrayOf(9), null), epoch = 1)
+        first.putRange(left)
+        first.putRange(right)
+        first.putRange(gap)
+
+        // 非隣接・古い世代は拒否
+        assertFailsWith<IllegalArgumentException> {
+            first.beginMerge(RangeId("left"), 2, RangeId("gap"), 1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            first.beginMerge(RangeId("left"), 1, RangeId("right"), 4)
+        }
+        assertEquals(RangeState.ACTIVE, first.snapshot().ranges.getValue(RangeId("left")).state)
+
+        // fence を配信（冪等: 同じ引数で再送しても世代が進まない）
+        first.beginMerge(RangeId("left"), 2, RangeId("right"), 4)
+        first.beginMerge(RangeId("left"), 2, RangeId("right"), 4)
+        val fenced = first.snapshot().ranges
+        assertEquals(RangeState.MERGING, fenced.getValue(RangeId("left")).state)
+        assertEquals(3L, fenced.getValue(RangeId("left")).epoch)
+        assertEquals(RangeState.MERGING, fenced.getValue(RangeId("right")).state)
+        assertEquals(5L, fenced.getValue(RangeId("right")).epoch)
+        assertEquals(RangeState.ACTIVE, fenced.getValue(RangeId("gap")).state)
+
+        // 使用済み ID・古い世代の merge は拒否
+        assertFailsWith<IllegalArgumentException> {
+            first.merge(RangeId("left"), 3, RangeId("right"), 5, RangeId("gap"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            first.merge(RangeId("left"), 2, RangeId("right"), 5, RangeId("merged"))
+        }
+
+        // 原子 merge: 左右は DELETED（墓標）、統合先は ACTIVE（epoch = max + 1）
+        first.merge(RangeId("left"), 3, RangeId("right"), 5, RangeId("merged"))
+        val merged = first.snapshot()
+        assertEquals(RangeState.DELETED, merged.ranges.getValue(RangeId("left")).state)
+        assertEquals(4L, merged.ranges.getValue(RangeId("left")).epoch)
+        assertEquals(RangeState.DELETED, merged.ranges.getValue(RangeId("right")).state)
+        assertEquals(6L, merged.ranges.getValue(RangeId("right")).epoch)
+        val target = merged.ranges.getValue(RangeId("merged"))
+        assertEquals(RangeState.ACTIVE, target.state)
+        assertEquals(6L, target.epoch)
+        assertNull(target.keyRange.startInclusive)
+        assertContentEquals(byteArrayOf(9), target.keyRange.endExclusive)
+
+        val router = merged.toRouter()
+        assertEquals(setOf("merged", "gap"), router.groups.keys)
+        assertEquals(RangeId("merged"), router.routeWithEpoch(byteArrayOf(1)).rangeId)
+        assertEquals(RangeId("merged"), router.routeWithEpoch(byteArrayOf(8)).rangeId)
+        assertEquals(RangeId("gap"), router.routeWithEpoch(byteArrayOf(9)).rangeId)
+    }
+
+    @Test
     fun setReplicasRejectsStaleEpochsAndUnregisteredNodesAndRetriesOnce() = runTest {
         val first = Cluster(backgroundScope.coroutineContext).open("first")
         first.bootstrap()

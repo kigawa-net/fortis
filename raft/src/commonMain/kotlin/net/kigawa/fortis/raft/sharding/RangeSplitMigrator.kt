@@ -1,10 +1,5 @@
 package net.kigawa.fortis.raft.sharding
 
-import net.kigawa.fortis.raft.scan.ScanEntry
-
-/** split のデータ移行が継続不能な状態になった（リダイレクト先不明・リーダー不在・ループ）。 */
-class SplitMigrationException(message: String) : IllegalStateException(message)
-
 /**
  * split 時の実データ移行（全体設計 §6/§7）。
  *
@@ -44,6 +39,8 @@ class RangeSplitMigrator(
         require(managers.isNotEmpty()) { "at least one node manager is required" }
     }
 
+    private val io = MigrationIo(managers)
+
     /** 移行の結果。[parent] は SPLITTING の親経路（epoch + 1）、子は Meta split と同じ epoch。 */
     data class Result(
         val parent: RangeRoute,
@@ -79,7 +76,7 @@ class RangeSplitMigrator(
             }
         }
         val leader = managers[leaderNodeId]
-            ?: throw SplitMigrationException("unknown leader node: $leaderNodeId")
+            ?: throw RangeMigrationException("unknown leader node: $leaderNodeId")
         val splitting = leader.beginSplit(parent)
         val splittingRoute = RangeRoute(GroupHandle(splitting.rangeId.value), splitting.epoch)
         val (leftMeta, rightMeta) = splitting.splitAt(splitKey, left, right)
@@ -90,14 +87,14 @@ class RangeSplitMigrator(
         // 3. 親の全レコードを子へ転送する
         val leftRoute = RangeRoute(GroupHandle(leftMeta.rangeId.value), leftMeta.epoch)
         val rightRoute = RangeRoute(GroupHandle(rightMeta.rangeId.value), rightMeta.epoch)
-        var after: ByteArray? = null
         var moved = 0
+        var after: ByteArray? = null
         while (true) {
-            val page = readPage(leaderNodeId, splittingRoute, after, pageSize)
+            val page = io.readPage(leaderNodeId, splittingRoute, after, pageSize)
             if (page.isEmpty()) break
             for (entry in page) {
                 val child = if (leftMeta.keyRange.contains(entry.key)) leftRoute else rightRoute
-                write(leaderNodeId, child, entry.key, entry.value)
+                io.write(leaderNodeId, child, entry.key, entry.value)
                 moved++
             }
             after = page.last().key
@@ -105,61 +102,7 @@ class RangeSplitMigrator(
         return Result(splittingRoute, leftMeta, rightMeta, moved)
     }
 
-    /**
-     * 親の 1 ページを読む。非リーダーなら既知のリーダーへ追従し、
-     * リーダーをまだ知らないノード（[RangeResponse.LeaderUnavailable]）は次のノードを試す。
-     */
-    private suspend fun readPage(
-        nodeId: String,
-        route: RangeRoute,
-        after: ByteArray?,
-        limit: Int,
-    ): List<ScanEntry> {
-        var current = nodeId
-        repeat(MAX_REDIRECTS) {
-            val manager = managers[current]
-                ?: throw SplitMigrationException("unknown node while reading ${route.rangeId.value}: $current")
-            when (val response = manager.splitSource(route, after, limit)) {
-                is RangeResponse.Success -> return response.value
-                is RedirectResponse -> current = response.leaderId
-                is RangeResponse.LeaderUnavailable -> current = nextNode(current)
-            }
-        }
-        throw SplitMigrationException(
-            "parent range ${route.rangeId.value} has no reachable leader; retry the migration",
-        )
-    }
-
-    /**
-     * 子レンジへ 1 件書く。子のリーダーが別ノードなら追従する。
-     * リーダーをまだ知らないノードは [RangeResponse.LeaderUnavailable] になるので、
-     * 次のノード（子のリーダー自身を含む）を試す。
-     */
-    private suspend fun write(nodeId: String, route: RangeRoute, key: ByteArray, value: ByteArray) {
-        var current = nodeId
-        repeat(MAX_REDIRECTS) {
-            val manager = managers[current]
-                ?: throw SplitMigrationException("unknown node while writing ${route.rangeId.value}: $current")
-            when (val response = manager.put(route, key, value)) {
-                is RangeResponse.Success -> return
-                is RedirectResponse -> current = response.leaderId
-                is RangeResponse.LeaderUnavailable -> current = nextNode(current)
-            }
-        }
-        throw SplitMigrationException(
-            "child range ${route.rangeId.value} has no reachable leader; elect before migrating",
-        )
-    }
-
-    /** ローテーションで次のノード（リーダー知識のないノードを回避するため）。 */
-    private fun nextNode(current: String): String {
-        val nodes = managers.keys.toList()
-        val index = nodes.indexOf(current)
-        return if (index < 0 || nodes.size == 1) nodes.first() else nodes[(index + 1) % nodes.size]
-    }
-
     companion object {
-        const val DEFAULT_PAGE_SIZE: Int = 256
-        private const val MAX_REDIRECTS: Int = 8
+        const val DEFAULT_PAGE_SIZE: Int = DEFAULT_MIGRATION_PAGE_SIZE
     }
 }

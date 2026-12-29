@@ -96,7 +96,7 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
 - split の実データ移行: `RangeSplitMigrator` が Meta の原子 split（メタデータ切替）の前後にデータを動かす。
   1. 親レプリカ全ノードのローカル metadata を SPLITTING にしてクライアント書き込みを止める（`beginSplit` は冪等）
   2. 子の境界を Meta と同じ世代計算（親 epoch + 2）で確定し、`prepareChildren` コールバックで呼び出し側に子グループを作らせる
-  3. `RaftGroupManager.splitSource`（SPLITTING 中でも quorum 確認読み取り可）で親の全レコードをページングし、子へ Put（リダイレクト追従、リーダー知識のないノードはローテーション）
+  3. `RaftGroupManager.migrationSource`（SPLITTING・MERGING 中でも quorum 確認読み取り可）で親の全レコードをページングし、子へ Put（リダイレクト追従、リーダー知識のないノードはローテーション）
   4. 呼び出し側が Meta `splitRange` を確定し、`reconcile` で親を retire
   - tombstone は移行しない（子レンジでは不在と同じ扱い）。revision は子の Raft log index として振り直される
   - 同じ Value は Content Hash で重複排除されるので、移行の前後でノード数は増えない（`RangeSplitMigratorTest` で検証）
@@ -105,6 +105,10 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
     `splitRange`（expectedEpoch = SPLITTING の世代）→ reconcile（親 retire + 子確定）。
     `RangeSplitMigratorTest.metaBeginSplitFencesEveryReplicaBeforeMigration` がこの手順を検証
   - 残件: 移行中のスループット制限
+- merge の実データ移行（split の逆）: `RangeMergeMigrator` と `MetaRaft.beginMerge` / `MetaRaft.merge`（`MetaCommand.BeginMerge` / `Merge`）。
+  - 隣接する 2 レンジを `RangeState.MERGING` にして fence（`MetaCommand.BeginMerge`、冪等）→ 全ノードが `reconcile` でローカル fence → `prepareMerged` で統合先グループ作成 → 左右の全レコードを統合先へ移行 → Meta `merge`（左右の世代 + 1 を expectedEpoch、統合先の世代は `max(左右) + 2`）→ `reconcile` で左右を retire
+  - 統合先のメタデータは `mergedRange`（`RangeMetadata.kt`）が世代・境界・replicas（左右の和集合、暫定決定）を決める。Meta と移行器が同じ入力から同じ値を計算できるので、原子切替の前にグループを先に作れる
+  - キー区間は交わらないので衝突しない。tombstone は移行しない。Value は Content Hash で重複排除される（`RangeMergeMigratorTest` が Meta 経由 fence → 移行 → 原子 merge → 切替と、リーダーが別ノードの場合の追従・重複排除を検証）
 - 残件: 宣言的クエリ言語。
 
 ## Segment（物理 I/O）
