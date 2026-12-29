@@ -5,6 +5,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.EdgeId
@@ -213,6 +215,85 @@ class QueryExecutorTest {
             QueryExecutor(GraphQuery(attributedGraph()), reader).execute(ast),
         )
         assertEquals(listOf(1L), result.edges!!.map { it.id.value })
+    }
+
+    @Test
+    fun walkPagesWithCursor() = runTest {
+        val executor = executor(chainGraph())
+        val plan = assertIs<QueryPlan.Walk>(GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\""))
+
+        val firstPage = executor.executePage(plan, pageSize = 2)
+        assertEquals(listOf("a", "b"), names(firstPage.visits))
+        assertEquals(WalkCursor(2), firstPage.next)
+
+        val secondPage = executor.executePage(plan, pageSize = 2, cursor = firstPage.next)
+        assertEquals(listOf("c", "d"), names(secondPage.visits))
+        assertEquals(null, secondPage.next)
+    }
+
+    @Test
+    fun pagingRespectsLimitAndExactBoundaries() = runTest {
+        val executor = executor(chainGraph())
+        val plan = assertIs<QueryPlan.Walk>(GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\""))
+
+        // 全 4 件を 3 件ずつ: 2 ページ目は 1 件で終わり
+        val page1 = executor.executePage(plan, pageSize = 3)
+        assertEquals(listOf("a", "b", "c"), names(page1.visits))
+        assertEquals(WalkCursor(3), page1.next)
+        val page2 = executor.executePage(plan, pageSize = 3, cursor = page1.next)
+        assertEquals(listOf("d"), names(page2.visits))
+        assertEquals(null, page2.next)
+
+        // LIMIT 3 なら 3 件目で打ち切られ、2 ページ目で next は無い
+        val limited = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" LIMIT 3"),
+        )
+        val first = executor.executePage(limited, pageSize = 2)
+        assertEquals(listOf("a", "b"), names(first.visits))
+        assertEquals(WalkCursor(2), first.next)
+        val second = executor.executePage(limited, pageSize = 2, cursor = first.next)
+        assertEquals(listOf("c"), names(second.visits))
+        assertEquals(null, second.next)
+
+        // 端を越えたカーソルは空ページ、pageSize 0 は拒否
+        assertEquals(WalkPage(emptyList(), null), executor.executePage(plan, pageSize = 2, cursor = WalkCursor(10)))
+        assertFailsWith<IllegalArgumentException> { executor.executePage(plan, pageSize = 0) }
+    }
+
+    @Test
+    fun streamWalkAppliesLimitAndAttributeFilter() = runTest {
+        val attributes = attributeReader(mapOf("k1" to "gold", "k2" to "gold", "k3" to "silver"))
+        val executor = QueryExecutor(GraphQuery(attributedGraph()), attributes)
+
+        val plan = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EQ \"gold\""),
+        )
+        // ATTR EQ "gold": a(0) → b(1) → c(2)
+        assertEquals(
+            listOf("a", "b", "c"),
+            executor.streamWalk(plan).toList().map { it.vertex.key.decodeToString() },
+        )
+        assertEquals(
+            listOf("a", "b"),
+            executor.streamWalk(plan).take(2).toList().map { it.vertex.key.decodeToString() },
+        )
+
+        val limited = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EQ \"gold\" LIMIT 2"),
+        )
+        assertEquals(
+            listOf("a", "b"),
+            executor.streamWalk(limited).toList().map { it.vertex.key.decodeToString() },
+        )
+    }
+
+    @Test
+    fun pagingAndStreamingRequireAttributeReaderForAttrQueries() = runTest {
+        val plan = assertIs<QueryPlan.Walk>(
+            GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\" ATTR EXISTS"),
+        )
+        assertFailsWith<IllegalArgumentException> { executor(attributedGraph()).executePage(plan, pageSize = 1) }
+        assertFailsWith<IllegalArgumentException> { executor(attributedGraph()).streamWalk(plan) }
     }
 
     @Test

@@ -1,5 +1,8 @@
 package net.kigawa.fortis.query
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.GraphId
 import net.kigawa.fortis.graph.engine.GraphReader
@@ -57,11 +60,24 @@ class GraphQuery(
         start: KeyRef,
         options: TraversalOptions = TraversalOptions(),
         edgeFilter: (suspend (Edge) -> Boolean)? = null,
-    ): List<VertexVisit> {
-        val visited = LinkedHashMap<KeyRef, Int>()
-        visited[start] = 0
+    ): List<VertexVisit> = walkFlow(graphId, start, options, edgeFilter).toList()
+
+    /**
+     * [start] から幅優先探索し、訪問順の頂点を 1 件ずつ流す（開始点を含む）。
+     * 訪問順と循環抑止の規則は [breadthFirst] と同じで、全件を保持しない。
+     * コレクタが途中で打ち切れば（`take(n)` など）残りの探索をスキップする。
+     */
+    fun walkFlow(
+        graphId: GraphId,
+        start: KeyRef,
+        options: TraversalOptions = TraversalOptions(),
+        edgeFilter: (suspend (Edge) -> Boolean)? = null,
+    ): Flow<VertexVisit> = flow {
+        val visited = HashSet<KeyRef>()
+        visited.add(start)
         val queue = ArrayDeque<Pair<KeyRef, Int>>()
         queue.addLast(start to 0)
+        emit(VertexVisit(start, 0))
         while (queue.isNotEmpty()) {
             val (vertex, depth) = queue.removeFirst()
             val nextDepth = depth + 1
@@ -70,13 +86,12 @@ class GraphQuery(
             }
             for (edge in nextEdges(graphId, vertex, options, edgeFilter)) {
                 val next = neighborOf(vertex, edge)
-                if (!visited.containsKey(next)) {
-                    visited[next] = nextDepth
+                if (visited.add(next)) {
                     queue.addLast(next to nextDepth)
+                    emit(VertexVisit(next, nextDepth))
                 }
             }
         }
-        return visited.map { (vertex, depth) -> VertexVisit(vertex, depth) }
     }
 
     /**

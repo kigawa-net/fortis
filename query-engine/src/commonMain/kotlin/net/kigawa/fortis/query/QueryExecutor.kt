@@ -1,5 +1,9 @@
 package net.kigawa.fortis.query
 
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.GraphReader
 
@@ -28,6 +32,46 @@ class QueryExecutor(
             is QueryPlan.Path ->
                 QueryResult.Path(query.shortestPath(plan.graph, plan.from, plan.to, plan.options, filter))
         }
+    }
+
+    /**
+     * `WALK` を訪問順に 1 件ずつ流す。全件を保持しない。
+     * `LIMIT` はこの Flow で適用する。`ATTR` 節があり [attributes] が無い場合は
+     * 呼び出し時に [IllegalArgumentException]。
+     */
+    fun streamWalk(plan: QueryPlan.Walk): Flow<VertexVisit> {
+        val flow = query.walkFlow(plan.graph, plan.start, plan.options, edgeFilter(plan.attribute))
+        return if (plan.limit != null) flow.take(plan.limit) else flow
+    }
+
+    /**
+     * `WALK` の 1 ページを取得する。[cursor]（null なら先頭）の位置から最大 [pageSize] 件返し、
+     * 続きがあれば [WalkPage.next] を返す。`LIMIT` も尊重する。
+     *
+     * 探索状態は保存しないため、ページごとに先頭から [cursor] の位置まで再走査する。
+     * ページ間でグラフが変わると境界がずれ得る。
+     */
+    suspend fun executePage(
+        plan: QueryPlan.Walk,
+        pageSize: Int,
+        cursor: WalkCursor? = null,
+    ): WalkPage {
+        require(pageSize > 0) { "pageSize must be positive, but was $pageSize" }
+        val startIndex = cursor?.index ?: 0
+        val requestCount = if (plan.limit != null) {
+            val remaining = (plan.limit - startIndex).coerceAtLeast(0)
+            minOf(pageSize + 1, remaining)
+        } else {
+            pageSize + 1
+        }
+        val window = if (requestCount <= 0) {
+            emptyList()
+        } else {
+            streamWalk(plan).drop(startIndex).take(requestCount).toList()
+        }
+        val hasMore = window.size > pageSize
+        val visits = if (hasMore) window.take(pageSize) else window
+        return WalkPage(visits, if (hasMore) WalkCursor(startIndex + visits.size) else null)
     }
 
     private fun edgeFilter(predicate: AttributePredicate?): (suspend (Edge) -> Boolean)? {

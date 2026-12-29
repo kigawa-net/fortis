@@ -2,6 +2,7 @@ package net.kigawa.fortis.query
 
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.GraphId
+import kotlin.jvm.JvmInline
 import net.kigawa.fortis.kv.engine.KeyRef
 
 /**
@@ -48,6 +49,23 @@ sealed interface QueryResult {
     /** `PATH` の結果。経路は通過した Edge の順序リスト。到達不能なら null、開始 == 終了なら空。 */
     data class Path(val edges: List<Edge>?) : QueryResult
 }
+
+/**
+ * `WALK` ページングのカーソル。訪問順（0 始まり）で次に返す位置を表す。
+ *
+ * 探索状態は保存しない（ページ取得のたびに先頭から [index] の位置まで再走査する）。
+ * したがってページ間でグラフが変わると境界がずれ得る。一貫したスナップショットが
+ * 必要なら先に全件を取得するか、呼び出し側で読み取り時点を固定すること。
+ */
+@JvmInline
+value class WalkCursor(val index: Int) {
+    init {
+        require(index >= 0) { "cursor index must not be negative, but was $index" }
+    }
+}
+
+/** [QueryExecutor.executePage] の結果。続きが無ければ [next] は null。 */
+data class WalkPage(val visits: List<VertexVisit>, val next: WalkCursor?)
 
 /**
  * Edge の属性値（KV）を読むための最小インターフェース。

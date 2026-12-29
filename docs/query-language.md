@@ -59,6 +59,19 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 - 属性フィルタを使うクエリは `AttributeReader` が必須。無い場合は実行時に
   `IllegalArgumentException`。`ATTR` 節の無いクエリは従来どおり Value を読まない。
 
+### ページング / ストリーミング（WALK）
+
+- `GraphQuery.walkFlow` は BFS の訪問を 1 件ずつ流す（`Flow<VertexVisit>`）。
+  全件を保持せず、コレクタが `take(n)` などで打ち切れば残りの探索をスキップする。
+  訪問順・循環抑止・フィルタの規則は `breadthFirst` と同じ。
+- `QueryExecutor.streamWalk(plan)` は `WALK` を流す。`LIMIT` はこの Flow で適用する。
+- `QueryExecutor.executePage(plan, pageSize, cursor?)` はページ単位で取得する。
+  `cursor` は訪問順（0 始まり）の次に返す位置を表す `WalkCursor`。続きが無ければ
+  `WalkPage.next` は null。`LIMIT` も尊重し、端を越えたカーソルは空ページを返す。
+- カーソルは探索状態を保存しない（ページ取得のたびに先頭から再走査する）。
+  ページ間でグラフが変わると境界がずれ得る。一貫したスナップショットが必要なら
+  あらかじめ全件を取得するか、呼び出し側で読み取り時点を固定すること。
+
 ## 4. API
 
 | 要素 | 役割 |
@@ -72,6 +85,10 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 | `QueryPlan.Path(graph, from, to, options, attribute)` | `PATH` の AST |
 | `QueryResult.Walk(visits)` | 訪問順の `VertexVisit`（頂点 + 深さ） |
 | `QueryResult.Path(edges)` | 経路の Edge 列（到達不能は null） |
+| `GraphQuery.walkFlow(graph, start, options?, edgeFilter?)` | BFS を訪問順に流す `Flow<VertexVisit>`（遅延・全件保持しない） |
+| `QueryExecutor.streamWalk(plan)` | `WALK` のストリーミング（`LIMIT` 適用、`ATTR` は `attributes` 必須） |
+| `QueryExecutor.executePage(plan, pageSize, cursor?)` | `WALK` の 1 ページ → `WalkPage(visits, next)` |
+| `WalkCursor(index)` / `WalkPage(visits, next)` | ページングのカーソル（訪問順インデックス）と結果 |
 
 ## 5. 例
 
@@ -91,6 +108,6 @@ GRAPH 1 WALK FROM KEY NS 7 "user/42" TYPE "follows" ATTR EQ "gold"
 ## 6. 残件
 
 - 重み付き最短経路（Edge に重みが無い。重みの所属は未決定）
-- ページング / ストリーミング（現状は結果を全件保持してから LIMIT を適用）
+- スナップショット一貫性のあるページング（カーソルに探索状態や読み取り時点を保存する）
 - 集約・複合パターン（SQL 非目標の方針と整合させる）
 - テキスト構文での任意バイナリ Key の表現

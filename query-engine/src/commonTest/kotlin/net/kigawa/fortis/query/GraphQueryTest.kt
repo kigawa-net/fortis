@@ -3,11 +3,14 @@ package net.kigawa.fortis.query
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.EdgeId
 import net.kigawa.fortis.graph.engine.GraphEngine
 import net.kigawa.fortis.graph.engine.GraphId
+import net.kigawa.fortis.graph.engine.GraphReader
 import net.kigawa.fortis.graph.engine.MemoryEdgeStore
 import net.kigawa.fortis.kv.engine.KeyRef
 import net.kigawa.fortis.kv.engine.NamespaceId
@@ -124,5 +127,32 @@ class GraphQueryTest {
             graph, vertex("a"), vertex("d"), edgeFilter = { edge -> edge.target != vertex("c") },
         )
         assertNull(path)
+    }
+
+    @Test
+    fun walkFlowMatchesBreadthFirstAndIsLazy() = runTest {
+        val engine = chainGraph()
+        val query = GraphQuery(engine)
+        assertEquals(query.breadthFirst(graph, vertex("a")), query.walkFlow(graph, vertex("a")).toList())
+
+        // 途中で打ち切れば（take(1)）、開始点を出した後は Edge を読まない
+        var reads = 0
+        val counting = object : GraphReader {
+            override suspend fun getEdge(graphId: GraphId, edgeId: EdgeId): Edge? =
+                engine.getEdge(graphId, edgeId)
+
+            override suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
+                reads++
+                return engine.outEdges(graphId, vertex)
+            }
+
+            override suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> {
+                reads++
+                return engine.inEdges(graphId, vertex)
+            }
+        }
+        val first = GraphQuery(counting).walkFlow(graph, vertex("a")).take(1).toList()
+        assertEquals(listOf("a"), first.map { it.vertex.key.decodeToString() })
+        assertEquals(0, reads)
     }
 }
