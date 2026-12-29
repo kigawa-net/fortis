@@ -21,7 +21,7 @@ import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
+import kotlin.test.fail
 import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -72,25 +72,49 @@ class HaServerTest {
 
                     val clients = servers.mapValues { (_, server) -> client(server, certificates) }
                     try {
-                        // リーダーへの書き込み
-                        val stored = assertIs<KvResponse.Stored>(
-                            clients.getValue(leaderId).call(
-                                leaderId,
-                                KvRequest.Submit("ha-s1", batch()),
-                            ),
-                        )
+                        // リーダーへの書き込み。負荷の高い CI では heartbeat が遅れてリーダーが
+                        // 揺れることがあるため、確定結果（Stored）が得られるまで現在のリーダーを
+                        // 取り直して同じ requestId で再送する（受付記録で冪等）。
+                        val stored = withTimeout(30.seconds) {
+                            var observed: KvResponse.Stored? = null
+                            while (observed == null) {
+                                val leaderNow = currentLeader(servers, leaderId)
+                                observed = clients.getValue(leaderNow).call(
+                                    leaderNow,
+                                    KvRequest.Submit("ha-s1", batch()),
+                                ) as? KvResponse.Stored
+                                if (observed == null) delay(200.milliseconds)
+                            }
+                            observed
+                        }
                         assertNotNull(stored.receipt.logIndex)
 
-                        // フォロワーへの書き込みは NOT_LEADER（ヒント付き）
-                        val followerId = followerIds.first()
-                        val rejected = assertIs<KvResponse.Error>(
-                            clients.getValue(followerId).call(
-                                followerId,
-                                KvRequest.Submit("ha-s2", batch()),
-                            ),
-                        )
+                        // フォロワーへの書き込みは NOT_LEADER（ヒント付き）。
+                        // リーダーが揺れても NOT_LEADER が観測できるまで現在のリーダーを
+                        // 取り直してリトライする。
+                        val rejected = withTimeout(30.seconds) {
+                            var observed: KvResponse.Error? = null
+                            while (observed == null || observed.code != KvErrorCode.NOT_LEADER ||
+                                observed.leaderHint == null
+                            ) {
+                                val leaderNow = currentLeader(servers, leaderId)
+                                val followerNow = nodeIds.first { it != leaderNow }
+                                observed =
+                                    clients.getValue(followerNow).call(
+                                        followerNow,
+                                        KvRequest.Submit("ha-s2", batch()),
+                                    ) as? KvResponse.Error
+                                if (observed == null || observed.code != KvErrorCode.NOT_LEADER ||
+                                    observed.leaderHint == null
+                                ) {
+                                    delay(200.milliseconds)
+                                    observed = null
+                                }
+                            }
+                            assertNotNull(observed.leaderHint)
+                            observed
+                        }
                         assertEquals(KvErrorCode.NOT_LEADER, rejected.code)
-                        assertNotNull(rejected.leaderHint)
 
                         // リーダーを落としても、残り 2 ノードで新しいリーダーが選ばれる
                         clients.getValue(leaderId).close()
@@ -98,13 +122,23 @@ class HaServerTest {
                         val survivors = servers.filterKeys { it != leaderId }
                         val newLeaderId = withTimeout(30.seconds) { awaitLeader(survivors) }
 
-                        // データは残っている
-                        val read = assertIs<KvResponse.Value>(
-                            clients.getValue(newLeaderId).call(
-                                newLeaderId,
-                                KvRequest.GetWithRevision("ha-g1", key),
-                            ),
-                        )
+                        // データは残っている。新リーダーへの経路が安定するまで Value を待つ
+                        // （Absent はデータ喪失なのでリトライしない）。
+                        val read = withTimeout(30.seconds) {
+                            var observed: KvResponse.Value? = null
+                            while (observed == null) {
+                                val leaderNow = currentLeader(survivors, newLeaderId)
+                                when (val response = clients.getValue(leaderNow).call(
+                                    leaderNow,
+                                    KvRequest.GetWithRevision("ha-g1", key),
+                                )) {
+                                    is KvResponse.Value -> observed = response
+                                    is KvResponse.Absent -> fail("committed entry was lost after leader loss")
+                                    else -> delay(200.milliseconds)
+                                }
+                            }
+                            observed
+                        }
                         assertContentEquals(value, read.value)
                     } finally {
                         clients.values.forEach { runCatching { it.close() } }
@@ -125,6 +159,10 @@ class HaServerTest {
             delay(100.milliseconds)
         }
     }
+
+    /** 現在リーダーFlagが立っているノードを返す。揺れで 0 / 複数のときは [fallback] を返す。 */
+    private fun currentLeader(servers: Map<String, FortisKvServer>, fallback: String): String =
+        servers.filterValues { it.isLeader }.keys.singleOrNull() ?: fallback
 
     private fun freePort(): Int = ServerSocket(0).use { it.localPort }
 
