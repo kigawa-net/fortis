@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.toList
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.GraphId
 import net.kigawa.fortis.graph.engine.GraphReader
+import net.kigawa.fortis.graph.engine.SnapshotGraphReader
 import net.kigawa.fortis.kv.engine.KeyRef
 
 /** 探索で辿る方向。 */
@@ -57,6 +58,13 @@ data class WeightedPath(
 class GraphQuery(
     private val reader: GraphReader,
 ) {
+    /**
+     * 読み取り時点を固定した [GraphQuery] を返す。リーダーが [SnapshotGraphReader] なら
+     * そのスナップショットを使い、対応していなければ null。
+     */
+    suspend fun snapshot(): GraphQuery? =
+        (reader as? SnapshotGraphReader)?.snapshot()?.let { GraphQuery(it) }
+
     /**
      * [start] から幅優先探索し、訪問順の頂点を返す（開始点を含む）。
      * 同じ頂点は最初の到達時のみ訪問し、自己ループや往復による循環は抑止される。

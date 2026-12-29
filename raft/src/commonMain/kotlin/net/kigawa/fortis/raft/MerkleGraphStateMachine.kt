@@ -3,6 +3,9 @@ package net.kigawa.fortis.raft
 import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.EdgeId
 import net.kigawa.fortis.graph.engine.GraphId
+import net.kigawa.fortis.graph.engine.GraphReader
+import net.kigawa.fortis.graph.engine.GraphSnapshot
+import net.kigawa.fortis.graph.engine.SnapshotGraphReader
 import net.kigawa.fortis.kv.engine.KeyRef
 import net.kigawa.fortis.kv.engine.KvEngine
 import net.kigawa.fortis.kv.engine.NamespaceId
@@ -23,7 +26,7 @@ import net.kigawa.fortis.kv.engine.NamespaceId
 class MerkleGraphStateMachine(
     internal val kv: KvEngine,
     private val namespace: NamespaceId = NamespaceId(DEFAULT_GRAPH_NAMESPACE),
-) : VersionedRaftStateMachine, net.kigawa.fortis.graph.engine.GraphReader {
+) : VersionedRaftStateMachine, GraphReader, SnapshotGraphReader {
 
     private data class RecordKey(
         val graphId: Long,
@@ -89,6 +92,12 @@ class MerkleGraphStateMachine(
 
     /** 格納済みの全 Edge。テストや検査に使う。 */
     suspend fun edges(): List<Edge> = byId.values.toList()
+
+    /**
+     * 現在の Edge 集合を写した不変の [GraphReader] を返す。線形化可能読み取りの中で呼ぶこと。
+     * 以後の複製コマンド適用はスナップショットに反映されない。
+     */
+    override suspend fun snapshot(): GraphReader = GraphSnapshot(byId.values.toList())
 
     /** レコードと到達ノードをエンコードしたスナップショット。線形化可能読み取りの中で取得すること。 */
     suspend fun snapshotData(): ByteArray {

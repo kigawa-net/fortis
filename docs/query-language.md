@@ -87,7 +87,19 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
   訪問順・循環抑止・フィルタ・`LIMIT` の規則は `streamWalk` と同じ。
   `WalkPage.next` は続きがあればこれまでに返した件数の [WalkCursor]、無ければ null。
   ページ間にグラフが変わると、まだ展開していない部分の探索にはその変更が反映される
-  （読み取り時点の固定は `GraphReader` 側の責務で、未提供）。
+  （読み取り時点の固定は次節のスナップショットを使う）。
+
+### スナップショット一貫性（読み取り時点の固定）
+
+- `GraphReader` の実装が `SnapshotGraphReader` の場合、`snapshot()` が現在の内容を写した
+  不変の `GraphReader`（`GraphSnapshot`）を返す。以後の更新は反映されない。
+  `GraphEngine` と Raft 複製の `MerkleGraphStateMachine` が実装する。
+- `GraphQuery.snapshot()` は固定ビューの `GraphQuery`（非対応リーダーなら null）を、
+  `QueryExecutor.snapshot()` は固定ビューの `QueryExecutor` を返す（非対応なら
+  `IllegalStateException`）。セッション・ページング・複数クエリを同じスナップショット上で
+  実行すれば、途中のグラフ更新に影響されず一貫した結果が得られる。
+- スナップショットは取得時点のコピーであり、Raft の log index など版で固定した読み取り
+  ではない。Raft 複製の状態機械では線形化可能読み取りの文脈で取得すること。
 
 ## 4. API
 
@@ -109,6 +121,8 @@ clause     := "DIRECTION" ( "OUTBOUND" | "INBOUND" | "BOTH" )
 | `GraphQuery.walkSession(...)` / `QueryExecutor.openWalk(plan)` | 状態保持型の走査セッション `WalkSession` を開く（再走査しない） |
 | `WalkSession.nextPage(pageSize)` | セッションの次のページ → `WalkPage(visits, next)` |
 | `WalkCursor(index)` / `WalkPage(visits, next)` | ページングのカーソル（訪問順インデックス）と結果 |
+| `SnapshotGraphReader.snapshot()` / `GraphSnapshot` | 読み取り時点を固定した不変の `GraphReader`（`GraphEngine` / `MerkleGraphStateMachine` が実装） |
+| `GraphQuery.snapshot()` / `QueryExecutor.snapshot()` | 固定ビューのクエリ / エグゼキュータ（非対応リーダーは null / `IllegalStateException`） |
 
 ## 5. 例
 
@@ -135,5 +149,5 @@ GRAPH 1 WALK FROM KEY "\xff\x01" TYPE "rel"
 
 ## 6. 残件
 
-- スナップショット一貫性のある読み取り（Session / カーソルの探索状態は保持済み。残りは `GraphReader` 側で読み取り時点を固定すること）
 - 集約・複合パターン（SQL 非目標の方針と整合させる）
+- 版で固定した読み取り（Raft の log index / MVCC revision に紐づくスナップショット。現状は取得時点のコピー）

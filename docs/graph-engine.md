@@ -38,6 +38,7 @@ Edge(
 - `outEdges(graphId, vertex)` / `inEdges(graphId, vertex)`: 出力 / 入力 Edge。
 - `neighbors(graphId, vertex)`: 隣接頂点の集合（出力先 ＋ 入力元）。
 - `edgesByType(graphId, type)`: 型で絞り込む（型付き探索の制約に使う）。
+- `snapshot()`（`SnapshotGraphReader`）: 現在の Edge 集合を写した不変の `GraphReader`（`GraphSnapshot`）を返す。以後の put / remove は反映されない。`EdgeStore.allEdges()` が写し元。
 
 ## KV と Graph の独立性
 
@@ -55,5 +56,5 @@ Edge(
   - EdgeStore の物理化（Raft 状態機械への載せ替え、Graph ID・Key による Partition 分割）
   - Graph の分割・再配置アルゴリズム
   - 孤立頂点（Edge を持たない Key）の所属情報の管理方式
-  - グラフクエリ言語: 実装済み（`query-engine` の `GraphQuery` プリミティブ + `GraphQueryParser` / `QueryPlan` / `QueryExecutor`。仕様は [クエリ言語](query-language.md)。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）。属性フィルタ（`ATTR` 節）・重み付き最短経路（`WEIGHTED`）・ページング / ストリーミングまで実装済み（残件はスナップショット一貫性のあるページング等、[クエリ言語](query-language.md) §6）
+  - グラフクエリ言語: 実装済み（`query-engine` の `GraphQuery` プリミティブ + `GraphQueryParser` / `QueryPlan` / `QueryExecutor`。仕様は [クエリ言語](query-language.md)。`GraphReader` により Graph Engine / Raft 複製の状態機械のどちらも同じクエリコードで探索できる）。属性フィルタ（`ATTR` 節）・重み付き最短経路（`WEIGHTED`）・ページング / ストリーミング・スナップショット一貫性のある読み取り（`SnapshotGraphReader` / `GraphSnapshot`）まで実装済み（残件は集約・複合パターン等、[クエリ言語](query-language.md) §6）
   - 属性データのトランザクション（Edge と属性の原子的更新）

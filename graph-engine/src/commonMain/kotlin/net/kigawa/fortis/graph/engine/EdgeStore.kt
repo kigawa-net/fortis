@@ -23,6 +23,9 @@ interface EdgeStore {
 
     /** 指定した型の Edge。型ごとの探索に使う。 */
     suspend fun edgesByType(graphId: GraphId, type: String): List<Edge>
+
+    /** 格納済みの全 Edge。[GraphEngine.snapshot] が固定ビューを作るのに使う。 */
+    suspend fun allEdges(): List<Edge>
 }
 
 /**
@@ -80,6 +83,8 @@ class MemoryEdgeStore : EdgeStore {
     override suspend fun inEdges(graphId: GraphId, target: KeyRef): List<Edge> {
         return byTarget[VertexKey(graphId.value, target)].orEmpty().mapNotNull { edges[it] }
     }
+
+    override suspend fun allEdges(): List<Edge> = edges.values.toList()
 
     override suspend fun edgesByType(graphId: GraphId, type: String): List<Edge> {
         return byType[TypeKey(graphId.value, type)].orEmpty().mapNotNull { edges[it] }

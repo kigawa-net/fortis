@@ -92,6 +92,7 @@ Graph Engine の Edge を KV レコードとして複製する（`GraphEdgeRecor
 - 出力 / 入力 / 型の索引はメモリ上に保持し、コマンド適用のたびに更新する。復元時（`restoreSnapshot` / `installSnapshot`）はレコードから索引を再構築する。
 - クエリ（`getEdge` / `outEdges` / `inEdges` / `neighbors` / `edgesByType`）は Value 本体を読まず、索引だけを参照する。
 - 削除は tombstone（deleted = true + 削除時の revision）として記録する。スナップショット形式（FTKVSNS2）もフラグを含む。MVCC の履歴読み取り・条件付き batch は `StorageEngineStateMachine` の範囲。
+- `SnapshotGraphReader` を実装: `snapshot()` は索引と Edge を写した不変の `GraphReader`（`GraphSnapshot`）を返す。線形化可能読み取りの中で呼ぶこと。以後の複製コマンド適用はスナップショットに反映されない。
 - partition 分散: `LocalKvReader`（`RaftGroupManager` 用の状態機械非依存な quorum 読み取り抽象）を導入し、`MerkleMultiRangeIntegrationTest` で複数レンジ構成（独立リーダー選出・レンジごとのリダイレクト・ノード共有ストア上の跨レンジ重複排除）を検証。ノードごとに共有されるノードストアを使うため、異なるレンジの同じ Value は 1 回だけ書かれる。
 - split の実データ移行: `RangeSplitMigrator` が Meta の原子 split（メタデータ切替）の前後にデータを動かす。
   1. 親レプリカ全ノードのローカル metadata を SPLITTING にしてクライアント書き込みを止める（`beginSplit` は冪等）

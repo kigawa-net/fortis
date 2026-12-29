@@ -18,6 +18,16 @@ class QueryExecutor(
     private val query: GraphQuery,
     private val attributes: AttributeReader? = null,
 ) {
+    /**
+     * 読み取り時点を固定した [QueryExecutor] を返す。以後のグラフ更新は結果に反映されない。
+     * リーダーが [net.kigawa.fortis.graph.engine.SnapshotGraphReader] でない場合は
+     * [IllegalStateException]。
+     */
+    suspend fun snapshot(): QueryExecutor = QueryExecutor(
+        checkNotNull(query.snapshot()) { "graph reader does not support snapshots" },
+        attributes,
+    )
+
     /** テキストを解析して実行する。 */
     suspend fun execute(text: String): QueryResult = execute(GraphQueryParser.parse(text))
 

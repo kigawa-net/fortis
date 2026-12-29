@@ -192,4 +192,26 @@ class GraphEngineTest {
             Edge(EdgeId(4L), graph, a, b, "rel", null, weight = -1L)
         }
     }
+
+    @Test
+    fun snapshotIsIsolatedFromLaterUpdates() = runTest {
+        val engine = GraphEngine(MemoryEdgeStore())
+        val a = vertex("a")
+        val b = vertex("b")
+        val c = vertex("c")
+        engine.putEdge(edge(1L, a, b))
+        val snapshot = engine.snapshot()
+
+        engine.putEdge(edge(2L, b, c))
+        engine.removeEdge(graph, EdgeId(1L))
+
+        // スナップショットは取得時点のまま
+        assertEquals(listOf(1L), snapshot.outEdges(graph, a).map { it.id.value })
+        assertEquals(emptyList(), snapshot.inEdges(graph, c).map { it.id.value })
+        assertEquals(EdgeId(1L), snapshot.getEdge(graph, EdgeId(1L))?.id)
+        assertNull(snapshot.getEdge(graph, EdgeId(2L)))
+        // 元のエンジンは更新後
+        assertEquals(emptyList(), engine.outEdges(graph, a).map { it.id.value })
+        assertEquals(listOf(2L), engine.outEdges(graph, b).map { it.id.value })
+    }
 }

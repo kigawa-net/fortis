@@ -162,4 +162,23 @@ class MerkleGraphStateMachineTest {
         println("outEdges(b)=${lagging.outEdges(graph, vertex("b")).map { it.id to it.target.key.decodeToString() }}")
         println("inEdges(b)=${lagging.inEdges(graph, vertex("b")).map { it.id to it.source.key.decodeToString() }}")
     }
+
+    @Test
+    fun snapshotIsIsolatedFromLaterApplies() = runTest {
+        val sm = sm()
+        sm.applyAt(GraphEdgeRecordCodec.upsertCommand(edge(1L, "a", "b")), 1)
+        val snapshot = sm.snapshot()
+
+        sm.applyAt(GraphEdgeRecordCodec.upsertCommand(edge(2L, "b", "c")), 2)
+        sm.applyAt(GraphEdgeRecordCodec.removeCommand(graph, EdgeId(1L)), 3)
+
+        // スナップショットは取得時点のまま
+        assertEquals(edge(1L, "a", "b"), snapshot.getEdge(graph, EdgeId(1L)))
+        assertEquals(listOf(1L), snapshot.outEdges(graph, vertex("a")).map { it.id.value })
+        assertEquals(emptyList(), snapshot.inEdges(graph, vertex("c")).map { it.id.value })
+        assertNull(snapshot.getEdge(graph, EdgeId(2L)))
+        // 元の状態機械は更新後
+        assertNull(sm.getEdge(graph, EdgeId(1L)))
+        assertEquals(listOf(2L), sm.outEdges(graph, vertex("b")).map { it.id.value })
+    }
 }

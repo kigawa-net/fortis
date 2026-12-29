@@ -12,7 +12,13 @@ import net.kigawa.fortis.kv.engine.KeyRef
  */
 class GraphEngine(
     private val edges: EdgeStore,
-) : GraphReader {
+) : GraphReader, SnapshotGraphReader {
+    /**
+     * 現在の Edge 集合を写した不変の [GraphReader] を返す。
+     * 以後の put / remove はスナップショットに反映されない。
+     */
+    override suspend fun snapshot(): GraphReader = GraphSnapshot(edges.allEdges())
+
     /** Edge を登録する（同じ ID への再 put は置き換え）。多重 Edge・自己ループを許可する。 */
     suspend fun putEdge(edge: Edge) {
         edges.put(edge)

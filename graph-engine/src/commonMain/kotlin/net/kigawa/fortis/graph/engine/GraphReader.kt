@@ -15,3 +15,15 @@ interface GraphReader {
 
     suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge>
 }
+
+/**
+ * 読み取り時点を固定したビュー（スナップショット）を返せる [GraphReader]。
+ *
+ * 返したスナップショットは以後の更新の影響を受けない。取得時点の一貫したビューが
+ * 得られるため、ページングや複数クエリの実行に使う。
+ * `GraphEngine` と Raft 複製の `MerkleGraphStateMachine` が実装する。
+ */
+interface SnapshotGraphReader : GraphReader {
+    /** 現在の内容を固定した不変のリーダーを返す。 */
+    suspend fun snapshot(): GraphReader
+}

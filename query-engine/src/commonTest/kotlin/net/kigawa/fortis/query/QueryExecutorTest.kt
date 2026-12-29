@@ -12,6 +12,7 @@ import net.kigawa.fortis.graph.engine.Edge
 import net.kigawa.fortis.graph.engine.EdgeId
 import net.kigawa.fortis.graph.engine.GraphEngine
 import net.kigawa.fortis.graph.engine.GraphId
+import net.kigawa.fortis.graph.engine.GraphReader
 import net.kigawa.fortis.graph.engine.MemoryEdgeStore
 import net.kigawa.fortis.kv.engine.KeyRef
 import net.kigawa.fortis.kv.engine.NamespaceId
@@ -399,6 +400,59 @@ class QueryExecutorTest {
         )
         assertEquals(listOf(from, to), result.visits.map { it.vertex })
         assertEquals(listOf(0, 1), result.visits.map { it.depth })
+    }
+
+    @Test
+    fun snapshotExecutorPinsGraphForConsistentReads() = runTest {
+        val engine = chainGraph()
+        val live = executor(engine)
+        val pinned = live.snapshot()
+
+        // スナップショット取得後に削除しても、固定ビューでは元のグラフが見える
+        engine.removeEdge(graph, EdgeId(4L))
+        assertEquals(
+            QueryResult.Path(null),
+            live.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"d\""),
+        )
+        assertEquals(
+            listOf(3L, 4L),
+            assertIs<QueryResult.Path>(
+                pinned.execute("GRAPH 1 PATH FROM KEY NS 1 \"a\" TO KEY NS 1 \"d\""),
+            ).edges!!.map { it.id.value },
+        )
+    }
+
+    @Test
+    fun snapshotExecutorKeepsSessionPagesConsistentAcrossMutations() = runTest {
+        val engine = chainGraph()
+        val pinned = executor(engine).snapshot()
+        val plan = assertIs<QueryPlan.Walk>(GraphQueryParser.parse("GRAPH 1 WALK FROM KEY NS 1 \"a\""))
+        val session = pinned.openWalk(plan)
+        assertEquals(listOf("a", "b"), names(session.nextPage(2).visits))
+
+        // ページ間でライブのグラフを変える（d への Edge を削除し、b→e を追加）
+        engine.removeEdge(graph, EdgeId(4L))
+        engine.putEdge(Edge(EdgeId(5L), graph, vertex("b"), vertex("e"), "rel", null))
+        val second = session.nextPage(5)
+        assertEquals(listOf("c", "d"), names(second.visits)) // 固定ビューなので元の走査のまま
+        assertEquals(null, second.next)
+    }
+
+    @Test
+    fun snapshotRejectsReaderWithoutSnapshotSupport() = runTest {
+        val engine = chainGraph()
+        val unsupported = object : GraphReader {
+            override suspend fun getEdge(graphId: GraphId, edgeId: EdgeId): Edge? =
+                engine.getEdge(graphId, edgeId)
+
+            override suspend fun outEdges(graphId: GraphId, vertex: KeyRef): List<Edge> =
+                engine.outEdges(graphId, vertex)
+
+            override suspend fun inEdges(graphId: GraphId, vertex: KeyRef): List<Edge> =
+                engine.inEdges(graphId, vertex)
+        }
+        assertEquals(null, GraphQuery(unsupported).snapshot())
+        assertFailsWith<IllegalStateException> { QueryExecutor(GraphQuery(unsupported)).snapshot() }
     }
 
     @Test
