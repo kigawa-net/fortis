@@ -744,6 +744,12 @@ class RaftRuntime(
         metrics.setGauge(RaftMetrics.CURRENT_TERM, current.persistentState.currentTerm)
         metrics.setGauge(RaftMetrics.COMMIT_INDEX, current.volatileState.commitIndex)
         metrics.setGauge(RaftMetrics.LAST_APPLIED, current.volatileState.lastApplied)
+        val role = when (current) {
+            is LeaderNode -> RaftMetrics.ROLE_LEADER
+            is CandidateNode -> RaftMetrics.ROLE_CANDIDATE
+            else -> RaftMetrics.ROLE_FOLLOWER
+        }
+        metrics.setGauge(RaftMetrics.CURRENT_ROLE, role)
         val lag = (current as? LeaderNode)?.let { leader ->
             val lastIndex = current.log.lastIndex()
             leader.peerProgress.values.maxOfOrNull { progress ->

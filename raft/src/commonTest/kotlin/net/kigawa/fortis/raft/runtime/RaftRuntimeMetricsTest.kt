@@ -45,6 +45,27 @@ class RaftRuntimeMetricsTest {
         assertEquals(2L, snapshot.gauges[RaftMetrics.LAST_APPLIED])
         assertEquals(1L, snapshot.counters[RaftMetrics.LEADER_CHANGES])
         assertEquals(0L, snapshot.gauges[RaftMetrics.REPLICATION_LAG])
+        assertEquals(RaftMetrics.ROLE_LEADER, snapshot.gauges[RaftMetrics.CURRENT_ROLE])
+        fixture.runtime.stop()
+    }
+
+    @Test
+    fun roleGaugeTracksLeaderAndFollowerTransitions() = runTest {
+        val metrics = InMemoryMetrics()
+        val fixture = fixture(metrics)
+        fixture.runtime.onElectionTimeout()
+        assertEquals(
+            RaftMetrics.ROLE_LEADER,
+            metrics.snapshot().gauges[RaftMetrics.CURRENT_ROLE],
+        )
+
+        fixture.runtime.handleAppendEntries(
+            AppendEntriesRequest(2, "node-2", 0, 0, emptyList(), 0),
+        )
+
+        val follower = metrics.snapshot()
+        assertEquals(RaftMetrics.ROLE_FOLLOWER, follower.gauges[RaftMetrics.CURRENT_ROLE])
+        assertEquals(2L, follower.gauges[RaftMetrics.CURRENT_TERM])
         fixture.runtime.stop()
     }
 

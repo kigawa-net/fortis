@@ -49,4 +49,16 @@ object RaftMetrics {
 
     /** リーダーから見たフォロワーの最大複製遅延（ゲージ）。 */
     const val REPLICATION_LAG = "raft.replication_lag"
+
+    /** 現在のロール（ゲージ、[ROLE_FOLLOWER]/[ROLE_CANDIDATE]/[ROLE_LEADER]）。 */
+    const val CURRENT_ROLE = "raft.current_role"
+
+    /** フォロワーのロール値。 */
+    const val ROLE_FOLLOWER = 0L
+
+    /** 候補者のロール値。 */
+    const val ROLE_CANDIDATE = 1L
+
+    /** リーダーのロール値。 */
+    const val ROLE_LEADER = 2L
 }
