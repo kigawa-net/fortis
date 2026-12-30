@@ -6,6 +6,6 @@ package net.kigawa.fortis.raft.kv
  * `SingleGroupKvService`（MVCC）と `MerkleSingleGroupKvService`（Merkle KV）が実装する。
  * トランスポート（QUIC + mTLS）はこのインターフェース越しにリクエストを渡す。
  */
-interface KvService {
+fun interface KvService {
     suspend fun handle(principal: String, request: KvRequest): KvResponse
 }

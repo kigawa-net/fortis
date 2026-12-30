@@ -3,7 +3,7 @@
 対象: Issue #22 の残項目「複数 Range の scan に必要な順序・ページング・整合性境界を設計する」。
 単一 Group 内の revision 固定 prefix scan（[revision-scan-contract.md](revision-scan-contract.md)）に加え、
 `MultiRangeScanClient` による複数ページの走査を実装した（MVP）。
-認可・Snapshot lease・公開プロトコルへの接続は未実装（8 節）。
+公開プロトコルへの接続とサーバ配線は 9・10 節。Snapshot lease は未実装（8 節）。
 
 ## 1. 前提
 
@@ -92,7 +92,7 @@
 | 複数グループの固定 revision | 初回ページでグループ別に線形化可能読み取りで固定。`readRevisions` で指定も可能 |
 | compact / epoch 変化 | レンジ単位の `RevisionCompacted` / `InvalidRangeChange` で fail closed |
 | グローバル snapshot | 提供しない（明示） |
-| 公開 KV API / SDK への接続 | 未実装（内部 API のみ） |
+| 公開 KV API / SDK への接続 | `KvRequest.RangeScan` として実装済み（9 節）。`FortisKvServer` は単一・複数レンジ構成で応答する（10 節）。SDK は #33 |
 
 実装上の補足:
 
@@ -105,7 +105,7 @@
 
 ## 8. 未決事項
 
-- `RangeScanRequest` の公開プロトコル（QUIC フレームの kind 追加、v2 互換性）と SDK 契約（#33）。
+- SDK 契約（#33）。公開プロトコルは `RangeScan` として実装済み（9 節）。
 - グループ数が多い場合のカーソル長上限（`MAX_CURSOR_BYTES` との関係）と、先行レンジを
   読み終えた後にカーソルから省略する規則。
 - Snapshot lease（#80）導入後の pin / renew / close と本 API の関係。
@@ -116,7 +116,7 @@
 公開プロトコル（[kv-api-protocol.md](kv-api-protocol.md)）は単一 Group 前提で、
 `KvRequest.Scan` は単一 Group の `RevisionScanClient` に接続している。
 複数 Range 横断 scan は `KvRequest.RangeScan` / `KvResponse.RangeScanPage` として
-型・バイナリ codec・`MultiRangeKvService` を実装した。`FortisKvServer` への配線は未実装。
+型・バイナリ codec・`MultiRangeKvService` を実装し、`FortisKvServer` への配線も済んでいる（10 節）。
 
 - リクエスト kind を追加する: `RangeScan`（request tag 5）。
   - `startInclusive?` / `endExclusive?` / `prefix` / `readRevisions?` / `cursor?` / `pageSize` を
@@ -130,35 +130,47 @@
     `InvalidRangeChange` を追加した。
 - `MultiRangeKvService` が `RaftGroupManager` と渡された `MultiRaftRouter` を保持し、
   `KvRequest.RangeScan` を `MultiRangeScanClient.scan(router, request)` に委譲する。
-  `FortisKvServer` は現在の単一 Group Runtime を既定レンジ `default`（全キー範囲）として
+  `FortisKvServer` は単一レンジ `default` のとき、その Group を既定レンジ（全キー範囲）として
   `RaftGroupManager` に登録し、`RangeScan` のみ `MultiRangeKvService` へ振り分ける。
-  複数レンジ構成のサーバ設定・配線は別段階。
+  複数レンジ構成（`FORTIS_RANGES`）では `MultiGroupKvService` が各操作を担当レンジへ振り分ける（10 節）。
 - 認可は既存 principal allow-list を適用する。サイズ上限は
   [kv-api-protocol.md](kv-api-protocol.md) 4.1 節に従うが、複数 Range カーソルは
   現行内部実装で最大 64 KiB のため、公開 API の cursor 上限（8 KiB）との整合を実装時に決める。
 - SDK（#33）では `Scan` と `RangeScan` を別操作として公開し、`RangeScanPage.revisions` が
   グループごとの revision であって全体の snapshot ではないことを型・ドキュメントで示す。
 
-## 10. 複数レンジサーバ配線の計画（未実装）
+## 10. 複数レンジサーバ配線（実装済み）
 
-現状の `FortisKvServer` は 1 Raft Group だけを起動し、既定レンジ `default` として
-`RangeScan` に応答する。複数レンジ構成にする場合の最小実装計画は次のとおり。
+`FortisKvServer` は `FORTIS_RANGES` で静的なレンジ構成を受け取り、レンジごとに独立した
+Raft Group を起動する（[KV サーバ](kv-server.md) の「挙動」参照）。
 
-- 設定: `FORTIS_RANGES` に静的なレンジ構成を `rangeId=startHex..endHex` のカンマ区切りで
-  受け付ける（`startHex` / `endHex` は省略で先頭 / 末尾、隣接・重複・ギャップは
-  `RangeTable` で検証）。未指定時は現行どおり単一レンジ `default`。
-- 永続配置: レンジごとに `RaftStorageNamespace(dataDir, nodeId).range(rangeId)` の
+- 設定: `FORTIS_RANGES` に `rangeId=startHex..endHex` のカンマ区切りで指定する
+  （先頭の start と末尾の end は省略可）。隣接・重複・ギャップ・全域カバーは `RangeTable` で
+  検証し、rangeId は単一のパス要素でなければならない。未指定時は従来どおり単一レンジ `default`。
+- 永続配置: 複数レンジではレンジごとに `RaftStorageNamespace(dataDir, nodeId).range(rangeId)` の
   `raft.log` / `raft.state` / `raft.snapshot` を使い、状態機械はレンジ毎の
-  `StorageEngineStateMachine(MemoryMvccStorageEngine())`（Merkle プロファイルは別段階）。
+  `StorageEngineStateMachine(MemoryMvccStorageEngine())`（`FORTIS_VALUE_ENGINE=merkle` なら
+  `MerkleKvStateMachine`。この場合 `RangeScan` は `Unsupported`）。
+  単一レンジ `default` では従来の `log` / `state` / `snapshot` の配置を保つ。
 - Raft ランタイム: 各レンジに `RaftNodeBuilder` + `RaftRuntime` を生成し、
   `RaftGroupManager.create(metadata, runtime)` で登録する。election / heartbeat タイマは
-  既存 `ServerConfig` の値を各グループへ適用する。
-- peer RPC: 共有 QUIC サーバを `NettyQuicRaftRpcServer.forGroups(address, manager, tls)` に
-  切り替え、クライアント側は `RpcRaftTransport.forGroup(rangeId, channel)` を使う。
-  単一レンジ構成は現行の単一グループ RPC を維持して互換性を保つ。
-- KV API: `MultiRangeKvService` を主ハンドラに昇格できるよう、`GetWithRevision` / `Submit` /
-  `Lookup` / `Scan` のレンジ配線を段階的に追加する。まずは `RangeScan` と manager の
-  `get` / `put` / `delete` から始める（条件付き batch の 2PC は #24 の既存実装に接続）。
-- テスト: 2 レンジ構成の server 統合テストで、レンジ境界をまたぐ write / read / RangeScan
-  ページング、プロセス再起動での復元、片方レンジの Leader 交代が他レンジの `RangeScan`
-  ページ取得を阻害しないことを検証する。
+  `ServerConfig` の値を各グループへ適用する。writer ロック（`JvmExclusiveFileOwner`）は
+  `FORTIS_DATA_DIR` に 1 つで、全レンジを覆う。
+- peer RPC: 複数レンジでは共有 QUIC サーバを `NettyQuicRaftRpcServer.forGroups(address, manager, tls)` に
+  して `RpcRaftTransport.forGroup(rangeId, channel)` で送受信する。単一レンジ `default` は現行の
+  単一グループ RPC を維持して既存配置と互換にする（そのため単一レンジから複数レンジへの
+  ローリング移行はできず、データ移行も未提供）。
+- KV API: `MultiGroupKvService` がキーから担当レンジを解決し、そのレンジの
+  `SingleGroupKvService`（または `MerkleSingleGroupKvService`）へ委譲する。
+  - `GetWithRevision` はキーの担当レンジへ
+  - `Submit` / `Lookup` は条件と変更の全キーが同一レンジならそこへ。跨ぐ場合は `INVALID_ARGUMENT`
+  - `Scan` は prefix が単一レンジに収まるならそこへ。複数レンジ構成での空 prefix や境界を跨ぐ
+    prefix は `INVALID_ARGUMENT`（単一レンジ構成の空 prefix はそのまま処理）
+  - `RangeScan` は `MultiRangeKvService` へ委譲（9 節）
+  - リーダー判定と `NOT_LEADER` のヒントはレンジごとに決まる
+- テスト: 2 レンジ構成の server 統合テスト（レンジごとの書き込み・読み取り・`RangeScan`・
+  クロスレンジ拒否・名前空間配置・再起動での復元）と、3 ノード × 2 レンジの QUIC クラスタで
+  レンジごとの選出・リダイレクト・リーダー喪失からの復旧を検証する。
+
+未対応: 実行中の split / merge・再配置（構成は静的で全ノードで同じ値を指定する）、
+単一レンジから複数レンジへのデータ移行、レンジを跨ぐ一括更新（トランザクション API #24 の範囲）。

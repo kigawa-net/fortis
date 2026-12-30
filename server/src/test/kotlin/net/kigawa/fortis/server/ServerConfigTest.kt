@@ -134,6 +134,45 @@ class ServerConfigTest {
     }
 
     @Test
+    fun rangesDefaultToASingleFullCoverageRange() {
+        val config = ServerConfig.fromEnv(env())
+        assertEquals(listOf("default"), config.ranges.map { it.rangeId })
+        assertEquals(null, config.ranges.single().startInclusive)
+        assertEquals(null, config.ranges.single().endExclusive)
+    }
+
+    @Test
+    fun rangesAreParsedAndValidatedForFullCoverage() {
+        val config = ServerConfig.fromEnv(env("FORTIS_RANGES" to "left=..80,right=80.."))
+        assertEquals(listOf("left", "right"), config.ranges.map { it.rangeId })
+        assertEquals(byteArrayOf(0x80.toByte()).toList(), config.ranges.first().endExclusive?.toList())
+        assertEquals(byteArrayOf(0x80.toByte()).toList(), config.ranges.last().startInclusive?.toList())
+
+        // 3 レンジ。先頭の start と末尾の end は省略できる
+        val three = ServerConfig.fromEnv(env("FORTIS_RANGES" to "a=..10,b=10..20ff,c=20ff.."))
+        assertEquals(listOf("a", "b", "c"), three.ranges.map { it.rangeId })
+        assertEquals(byteArrayOf(0x20.toByte(), 0xFF.toByte()).toList(), three.ranges[1].endExclusive?.toList())
+    }
+
+    @Test
+    fun invalidRangesAreRejected() {
+        // 形式が壊れている
+        for (spec in listOf("left", "left=80", "left=8..80", "left=zz..80", "left=80..=..")) {
+            val failure = assertFailsWith<IllegalArgumentException>("$spec should be rejected") {
+                ServerConfig.fromEnv(env("FORTIS_RANGES" to spec))
+            }
+            assertContains(failure.message.orEmpty(), "FORTIS_RANGES")
+        }
+        // ギャップ・重なり・全域カバーの欠如
+        for (spec in listOf("left=..80,right=81..", "left=..80,right=70..", "left=10..80")) {
+            val failure = assertFailsWith<IllegalArgumentException>("$spec should be rejected") {
+                ServerConfig.fromEnv(env("FORTIS_RANGES" to spec))
+            }
+            assertContains(failure.message.orEmpty(), "FORTIS_RANGES must cover the key space")
+        }
+    }
+
+    @Test
     fun invalidPeerSettingsAreRejected() {
         // 自分自身はピアに含めない
         assertFailsWith<IllegalArgumentException> {

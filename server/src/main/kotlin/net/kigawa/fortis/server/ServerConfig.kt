@@ -1,6 +1,8 @@
 package net.kigawa.fortis.server
 
 import java.nio.file.Path
+import net.kigawa.fortis.raft.sharding.KeyRange
+import net.kigawa.fortis.raft.sharding.RangeTable
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -9,13 +11,17 @@ import kotlin.time.Duration.Companion.seconds
  * KV サーバの起動設定。すべて環境変数から読む（コンテナ前提）。
  *
  * 必須: [dataDir] [nodeId] [tlsCertificatePath] [tlsPrivateKeyPath] [tlsCaPath] [allowedPrincipals]
- * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] ほか Raft 関連
+ * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] [ranges] ほか Raft 関連
  *
  * 必須項目が欠けている場合は fail-closed で [IllegalArgumentException] を投げる。
  *
  * 単一ノード: `FORTIS_PEERS` を空にする（既定）。起動時に即座にリーダーになる。
  * 複数ノード: `FORTIS_PEERS` に自分以外の全 voter を `nodeId=host:port` で列挙する。
  * 各ノードはピア RPC（QUIC）を [peerPort] で待ち受け、選挙タイマでリーダーを選ぶ。
+ *
+ * 複数レンジ: `FORTIS_RANGES` に `rangeId=startHex..endHex` をカンマ区切りで列挙する
+ * （先頭の start と末尾の end は省略可）。レンジごとに独立した Raft Group が起動する。
+ * 未指定なら全キー範囲を担う単一レンジ `default` として起動する。
  */
 data class ServerConfig(
     val dataDir: Path,
@@ -39,6 +45,8 @@ data class ServerConfig(
     val electionTimeoutMin: Duration,
     val electionTimeoutMax: Duration,
     val heartbeatInterval: Duration,
+    /** 起動するレンジ構成。キー順に並び全域を覆う。既定は単一レンジ [DEFAULT_RANGE_ID]。 */
+    val ranges: List<KeyRange> = listOf(KeyRange(DEFAULT_RANGE_ID, null, null)),
 ) {
     companion object {
         const val DEFAULT_KV_HOST = "0.0.0.0"
@@ -55,6 +63,7 @@ data class ServerConfig(
         val DEFAULT_ELECTION_TIMEOUT_MIN: Duration = 150.milliseconds
         val DEFAULT_ELECTION_TIMEOUT_MAX: Duration = 300.milliseconds
         val DEFAULT_HEARTBEAT_INTERVAL: Duration = 50.milliseconds
+        const val DEFAULT_RANGE_ID = "default"
 
         fun fromEnv(env: Map<String, String> = System.getenv()): ServerConfig {
             val nodeId = env.required("FORTIS_NODE_ID") {
@@ -83,6 +92,7 @@ data class ServerConfig(
                     env.required("FORTIS_DATA_DIR") { "FORTIS_DATA_DIR is the writable replica directory" },
                 ),
                 nodeId = nodeId,
+                ranges = parseRanges(env["FORTIS_RANGES"]),
                 kvHost = env["FORTIS_KV_HOST"]?.takeIf { it.isNotBlank() } ?: DEFAULT_KV_HOST,
                 kvPort = env.port("FORTIS_KV_PORT", DEFAULT_KV_PORT),
                 healthHost = env["FORTIS_HEALTH_HOST"]?.takeIf { it.isNotBlank() } ?: DEFAULT_HEALTH_HOST,
@@ -171,6 +181,49 @@ data class ServerConfig(
                 "FORTIS_PEERS must not contain duplicate addresses"
             }
             return peers
+        }
+
+        /**
+         * `FORTIS_RANGES` を `rangeId=startHex..endHex` のカンマ区切りとして解釈する。
+         * 未指定なら単一レンジ `default`。隣接・重複・ギャップ・全域カバーは [RangeTable] で検証する。
+         */
+        fun parseRanges(spec: String?): List<KeyRange> {
+            if (spec.isNullOrBlank()) return listOf(KeyRange(DEFAULT_RANGE_ID, null, null))
+            val ranges = spec.split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { entry ->
+                    val idAndBounds = entry.split('=', limit = 2)
+                    require(idAndBounds.size == 2 && idAndBounds[0].isNotBlank()) {
+                        "FORTIS_RANGES must be rangeId=startHex..endHex pairs separated by commas: $entry"
+                    }
+                    val rangeId = idAndBounds[0].trim()
+                    require(rangeId != "." && rangeId != ".." && '/' !in rangeId && '\\' !in rangeId) {
+                        "FORTIS_RANGES rangeId must be a single path segment: $rangeId"
+                    }
+                    val bounds = idAndBounds[1].split("..", limit = 2)
+                    require(bounds.size == 2) { "FORTIS_RANGES bounds must be startHex..endHex: $entry" }
+                    KeyRange(
+                        rangeId,
+                        hex(bounds[0].trim()),
+                        hex(bounds[1].trim()),
+                    )
+                }
+            require(ranges.isNotEmpty()) { "FORTIS_RANGES must list at least one range when set" }
+            try {
+                RangeTable(ranges)
+            } catch (invalid: IllegalArgumentException) {
+                throw IllegalArgumentException("FORTIS_RANGES must cover the key space: ${invalid.message}", invalid)
+            }
+            return ranges
+        }
+
+        private fun hex(value: String): ByteArray? {
+            if (value.isEmpty()) return null
+            require(value.length % 2 == 0 && value.all { it in '0'..'9' || it.lowercaseChar() in 'a'..'f' }) {
+                "FORTIS_RANGES bound must be a hex string: $value"
+            }
+            return ByteArray(value.length / 2) { index -> value.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
         }
     }
 }

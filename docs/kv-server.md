@@ -31,7 +31,7 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 
 | 変数 | 必須 | 内容 |
 | --- | --- | --- |
-| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ（log / state / snapshot を置く） |
+| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ。既定の単一レンジでは直下に log / state / snapshot を置き、複数レンジ（`FORTIS_RANGES`）では `nodes/<nodeId>/ranges/<rangeId>/` の下にレンジごとの `raft.log` / `raft.state` / `raft.snapshot` を置く |
 | `FORTIS_NODE_ID` | ✅ | このノードの nodeId。サーバ証明書の `fortis://raft/<nodeId>` SAN と一致すること |
 | `FORTIS_TLS_CERT` | ✅ | サーバ証明書チェーンの PEM |
 | `FORTIS_TLS_KEY` | ✅ | 上記の **PKCS#8** 秘密鍵 PEM（暗号化鍵は未対応） |
@@ -43,6 +43,7 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 | `FORTIS_HEALTH_HOST` / `FORTIS_HEALTH_PORT` | | health の待ち受け（既定 `0.0.0.0:8081`、TCP） |
 | `FORTIS_SNAPSHOT_INTERVAL_SECONDS` | | スナップショット間隔（既定 `300`） |
 | `FORTIS_PEERS` | | 自分以外の全 voter を `nodeId=host:port` のカンマ区切りで列挙。空（既定）は単一ノード |
+| `FORTIS_RANGES` | | 複数レンジ構成。`rangeId=startHex..endHex` のカンマ区切り（例: `left=..80,right=80..`）。先頭の start と末尾の end は省略可。隣接・重複・ギャップ・全域カバーを検証する。未指定なら全キー範囲を担う単一レンジ `default` |
 | `FORTIS_PEER_HOST` / `FORTIS_PEER_PORT` | | Raft ピア RPC の待ち受け（既定 `0.0.0.0:7444`、QUIC = UDP。KV とは別ポート） |
 | `FORTIS_RAFT_CONNECT_TIMEOUT_MS` | | ピア接続タイムアウト（既定 `5000`） |
 | `FORTIS_RAFT_REQUEST_TIMEOUT_MS` | | ピア RPC タイムアウト（既定 `2000`） |
@@ -77,7 +78,7 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 | パス | 応答 |
 | --- | --- |
 | `GET /health` | 常に `200 ok`（プロセスが応答できること） |
-| `GET /ready` | リーダーで KV サーバが受け付け中なら `200`、そうでなければ `503` |
+| `GET /ready` | 全レンジでリーダーになり KV サーバが受け付け中なら `200`、そうでなければ `503` |
 
 ## 挙動
 
@@ -94,7 +95,16 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
   WAL / ログを開きません。別プロセスが保持している場合は
   `Another durable writer owns replica directory: ...` で失敗します。
   クローズ（SIGTERM / SIGINT）でロックを解放します。
-- **単一 Group のみ。** マルチレンジのルーティングは未対応です。
+- **複数レンジ（`FORTIS_RANGES`）。** レンジごとに独立した Raft Group（ログ・永続状態・スナップショット・
+  状態機械・選挙）を起動し、ピア RPC は 1 つの QUIC サーバ上でグループ ID 付きのフレームに多重化する。
+  単一キーの操作と、単一レンジに収まる batch / prefix scan はキーから担当 Group を解決して振り分ける。
+  レンジを跨ぐ batch や、複数レンジに跨る prefix（空 prefix を含む）の `Scan` は `INVALID_ARGUMENT` で拒否する
+  （[KV API プロトコル](kv-api-protocol.md) 4 節）。`RangeScan` は全レンジを横断して処理する。
+  リーダー判定はレンジごとに行われ、`NOT_LEADER` のヒントもそのレンジのリーダーを指す。
+  構成は静的で、実行中の split / merge や再配置には対応しない（全ノードで同じ値を指定する）。
+- **単一レンジ `default` の互換性。** `FORTIS_RANGES` を省略したときは、永続ファイルの配置
+  （直下の log / state / snapshot）とピア RPC の形式（従来の単一 Group フレーム）を変えない。
+  既存の配置から複数レンジへ移行するには、単一レンジのデータを移行する必要がある（未提供）。
 - **認可は allow-list のみ。** namespace RBAC と証明書ローテーションは [#34](https://github.com/kigawa-net/fortis/issues/34)。
 
 ## クローズ時の順序
@@ -118,5 +128,6 @@ DNS で接続します。
 
 ## 未整備（このモジュールの範囲外）
 
-- 複数 Group のルーティングは Fortis 側の未実装要素（HA のサーバ側は本モジュールで対応済み）
+- 複数レンジ構成は静的なもののみ。実行中の split / merge・再配置や、単一レンジからのデータ移行は未提供
+- クライアントのレンジ境界をまたぐ一括更新は不可（`INVALID_ARGUMENT`）。跨ぐ場合はトランザクション API（#24）か、レンジごとに分けた提交が必要
 - 証明書ローテーションと namespace RBAC は #34

@@ -42,7 +42,7 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 | `Submit` | 条件付き batch を提出し確定結果を返す | `ConditionalBatchClient.submit` |
 | `Lookup` | 受付記録を照会する（**実行しない**） | `ConditionalBatchClient.lookupResult` |
 | `Scan` | revision 固定の prefix scan 1 ページ | `RevisionScanClient.scanAtRevision` |
-| `RangeScan` | 複数 Range 横断の scan 1 ページ（グループ別固定 revision） | `MultiRangeScanClient`（`MultiRangeKvService` 経由。単一 Group サーバでは既定レンジ `default` で利用可能、複数レンジサーバ配線は未実装） |
+| `RangeScan` | 複数 Range 横断の scan 1 ページ（グループ別固定 revision） | `MultiRangeScanClient`（`MultiRangeKvService` 経由。単一 Group サーバでは既定レンジ `default`、`FORTIS_RANGES` 指定時は構成済みの全レンジを横断） |
 
 リクエストは `requestId`（冪等性）と、条件・変更の正規形 `requestDigest` を持ち、`Submit`/`Lookup` は
 `(principal, requestId)` で受付記録に束縛される。**結果が確認できない書き込みを無条件に再送しては
@@ -101,8 +101,10 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 ## 8. 未対応（この MVP の外）
 
 - Watch / Session / Lease / Election / Lock（#28〜#32、ストリーミング RPC）
-- マルチレンジのルーティングとクライアント側の range 分割（サーバが `RaftGroupManager` で受け持つのは次の段階）
-- 複数 Range 横断 scan は `RangeScan` 操作（プロトコル型・codec・`MultiRangeKvService`）を実装済み。`FortisKvServer` は単一 Group を既定レンジ `default` の 1 レンジとして `RangeScan` に応答する。複数レンジ構成のサーバ配線は未対応。詳細は [multi-range-scan-contract.md](multi-range-scan-contract.md) 9 節を参照
+- 実行中の split / merge・再配置（`FORTIS_RANGES` の静的な複数レンジ構成には対応。
+  単一キーの操作と単一レンジに収まる batch / prefix scan はキーで担当 Group に振り分け、
+  レンジを跨ぐ batch と複数レンジに跨る prefix（空 prefix を含む）の `Scan` は `INVALID_ARGUMENT`）
+- 複数 Range 横断 scan は `RangeScan` 操作（プロトコル型・codec・`MultiRangeKvService`）を実装済み。`FortisKvServer` は単一 Group を既定レンジ `default` の 1 レンジとして、`FORTIS_RANGES` 指定時は複数レンジ構成で `RangeScan` に応答する。詳細は [multi-range-scan-contract.md](multi-range-scan-contract.md) 9・10 節を参照
 - サーバ側 RBAC、証明書ローテーション、監査ログ（#34）
 - クライアント SDK のリトライポリシー・接続プール（#33 の SDK モジュール）
 - gRPC / Protocol Buffers への移行（現状は独自バイナリ。理由: 依存を増やさず既存 codec を再利用するため）
