@@ -138,3 +138,27 @@
   現行内部実装で最大 64 KiB のため、公開 API の cursor 上限（8 KiB）との整合を実装時に決める。
 - SDK（#33）では `Scan` と `RangeScan` を別操作として公開し、`RangeScanPage.revisions` が
   グループごとの revision であって全体の snapshot ではないことを型・ドキュメントで示す。
+
+## 10. 複数レンジサーバ配線の計画（未実装）
+
+現状の `FortisKvServer` は 1 Raft Group だけを起動し、既定レンジ `default` として
+`RangeScan` に応答する。複数レンジ構成にする場合の最小実装計画は次のとおり。
+
+- 設定: `FORTIS_RANGES` に静的なレンジ構成を `rangeId=startHex..endHex` のカンマ区切りで
+  受け付ける（`startHex` / `endHex` は省略で先頭 / 末尾、隣接・重複・ギャップは
+  `RangeTable` で検証）。未指定時は現行どおり単一レンジ `default`。
+- 永続配置: レンジごとに `RaftStorageNamespace(dataDir, nodeId).range(rangeId)` の
+  `raft.log` / `raft.state` / `raft.snapshot` を使い、状態機械はレンジ毎の
+  `StorageEngineStateMachine(MemoryMvccStorageEngine())`（Merkle プロファイルは別段階）。
+- Raft ランタイム: 各レンジに `RaftNodeBuilder` + `RaftRuntime` を生成し、
+  `RaftGroupManager.create(metadata, runtime)` で登録する。election / heartbeat タイマは
+  既存 `ServerConfig` の値を各グループへ適用する。
+- peer RPC: 共有 QUIC サーバを `NettyQuicRaftRpcServer.forGroups(address, manager, tls)` に
+  切り替え、クライアント側は `RpcRaftTransport.forGroup(rangeId, channel)` を使う。
+  単一レンジ構成は現行の単一グループ RPC を維持して互換性を保つ。
+- KV API: `MultiRangeKvService` を主ハンドラに昇格できるよう、`GetWithRevision` / `Submit` /
+  `Lookup` / `Scan` のレンジ配線を段階的に追加する。まずは `RangeScan` と manager の
+  `get` / `put` / `delete` から始める（条件付き batch の 2PC は #24 の既存実装に接続）。
+- テスト: 2 レンジ構成の server 統合テストで、レンジ境界をまたぐ write / read / RangeScan
+  ページング、プロセス再起動での復元、片方レンジの Leader 交代が他レンジの `RangeScan`
+  ページ取得を阻害しないことを検証する。
