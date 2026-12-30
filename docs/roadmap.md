@@ -79,8 +79,8 @@
 
 ### Phase 7 — Hardening (#25): 第一歩＋第二歩完了
 
-- 実装済み: メトリクス基盤（`raft/.../metrics` の `FortisMetrics` / InMemory / NoOp、Applier・Txn フック）、KV サーバの `GET /metrics`（Prometheus text 形式。レンジ別の Raft メトリクス・KV 要求数・リーダー / readiness、[KV サーバ](kv-server.md)）、backup / restore ドリル基盤（`raft/.../backup` の `RaftBackup` 外枠 codec、破損時は例外、メモリ版 5 件・ファイル版 2 件のテスト）。
-- 残件: LSM、本番セキュリティ（認証・認可・証明書ローテーション）、tracing、本格 Chaos（failure injection）、benchmark、運用手順。ネットワーク分断は `RaftNetworkPartitionTest` で仮想タイマーによる決定的検証を追加（3/5 ノードの少数派隔離・旧リーダー降格・log 収束・選挙安全性）。
+- 実装済み: メトリクス基盤（`raft/.../metrics` の `FortisMetrics` / InMemory / NoOp、Applier・Txn フック）、KV サーバの `GET /metrics`（Prometheus text 形式。レンジ別の Raft メトリクス・KV 要求数・リーダー / readiness、[KV サーバ](kv-server.md)）、運用手順（[運用手順](operations.md)・日常確認・警報・障害時の挙動・構成変更・証明書）、backup / restore ドリル基盤（`raft/.../backup` の `RaftBackup` 外枠 codec、破損時は例外、メモリ版 5 件・ファイル版 2 件のテスト）。
+- 残件: LSM、本番セキュリティ（認証・認可・証明書ローテーション）、tracing、本格 Chaos（failure injection）、benchmark。運用手順は [operations.md](operations.md) にまとめた（未対応の操作はそこに明記）。ネットワーク分断は `RaftNetworkPartitionTest` で仮想タイマーによる決定的検証を追加（3/5 ノードの少数派隔離・旧リーダー降格・log 収束・選挙安全性）。
 
 ### Phase 8 — Merkle Storage Engine・KV Engine: コア実装済み
 

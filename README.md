@@ -62,5 +62,6 @@ CI で実行されているタスクと同じものです。
 - [docs/conditional-batch-contract.md](docs/conditional-batch-contract.md) — 条件付きバッチの契約
 - [docs/revision-scan-contract.md](docs/revision-scan-contract.md) — revision 固定 prefix scan の契約
 - [docs/kv-api-protocol.md](docs/kv-api-protocol.md) — 公開 KV API（QUIC + mTLS）のプロトコル
-- [docs/kv-server.md](docs/kv-server.md) — 単一ノード KV サーバの起動と運用手順
+- [docs/kv-server.md](docs/kv-server.md) — KV サーバ（単一ノード / HA / 複数レンジ）の起動と設定
+- [docs/operations.md](docs/operations.md) — KV サーバの運用手順（日常確認・警報・障害時・構成変更・証明書）
 - [docs/backup.md](docs/backup.md) — ダンプ（backup）と書き戻し（restore）の手順と形式
