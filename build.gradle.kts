@@ -1,3 +1,6 @@
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+import org.gradle.api.tasks.testing.logging.TestLogEvent
+
 plugins {
     kotlin("multiplatform") version "2.3.20"
 }
@@ -25,6 +28,17 @@ kotlin {
         }
         val linuxMain = getByName("linuxMain") {
             dependsOn(nativeMain)
+        }
+    }
+}
+
+// 失敗した JVM テストはメッセージとスタックトレースをログに出す。
+// Forgejo の CI では test report の artifact を取得できないため、ログだけで切り分けられるようにする。
+subprojects {
+    tasks.withType<Test>().configureEach {
+        testLogging {
+            events(TestLogEvent.FAILED)
+            exceptionFormat = TestExceptionFormat.FULL
         }
     }
 }

@@ -7,6 +7,8 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 
 class ServerConfigTest {
     private fun env(vararg pairs: Pair<String, String>): Map<String, String> = buildMap {
@@ -170,6 +172,16 @@ class ServerConfigTest {
             }
             assertContains(failure.message.orEmpty(), "FORTIS_RANGES must cover the key space")
         }
+    }
+
+    @Test
+    fun metricsAreServedUnlessDisabled() {
+        assertTrue(ServerConfig.fromEnv(env()).metricsEnabled)
+        assertTrue(ServerConfig.fromEnv(env("FORTIS_METRICS" to "on")).metricsEnabled)
+        assertFalse(ServerConfig.fromEnv(env("FORTIS_METRICS" to "false")).metricsEnabled)
+        assertFalse(ServerConfig.fromEnv(env("FORTIS_METRICS" to "0")).metricsEnabled)
+        assertFalse(ServerConfig.fromEnv(env("FORTIS_METRICS" to "OFF")).metricsEnabled)
+        assertFailsWith<IllegalArgumentException> { ServerConfig.fromEnv(env("FORTIS_METRICS" to "maybe")) }
     }
 
     @Test

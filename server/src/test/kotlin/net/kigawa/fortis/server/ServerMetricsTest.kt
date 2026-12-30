@@ -1,0 +1,97 @@
+package net.kigawa.fortis.server
+
+import kotlinx.coroutines.runBlocking
+import net.kigawa.fortis.raft.batch.KvMutation
+import net.kigawa.fortis.raft.kv.KvConditionalBatch
+import net.kigawa.fortis.raft.kv.KvErrorCode
+import net.kigawa.fortis.raft.kv.KvOutcome
+import net.kigawa.fortis.raft.kv.KvReceipt
+import net.kigawa.fortis.raft.kv.KvRequest
+import net.kigawa.fortis.raft.kv.KvResponse
+import net.kigawa.fortis.raft.metrics.RaftMetrics
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class ServerMetricsTest {
+    @Test
+    fun rendersRaftMetricsPerRangeWithStableNames() = runBlocking<Unit> {
+        val metrics = ServerMetrics("n1")
+        val left = metrics.register("left")
+        val right = metrics.register("right")
+        left.incrementCounter(RaftMetrics.PROPOSALS_SUBMITTED, 3)
+        left.setGauge(RaftMetrics.CURRENT_TERM, 2)
+        right.setGauge(RaftMetrics.CURRENT_ROLE, RaftMetrics.ROLE_FOLLOWER)
+
+        val lines = metrics.render(leader = { it == "left" }, ready = false).lines()
+
+        // カウンタは _total 付き、未記録のレンジは 0 で出る
+        assertTrue("# TYPE fortis_raft_proposals_submitted_total counter" in lines)
+        assertTrue("fortis_raft_proposals_submitted_total{range=\"left\"} 3" in lines)
+        assertTrue("fortis_raft_proposals_submitted_total{range=\"right\"} 0" in lines)
+        assertTrue("fortis_raft_current_term{range=\"left\"} 2" in lines)
+        assertTrue("fortis_raft_current_role{range=\"right\"} 0" in lines)
+        // ヘルプは HELP 行に載る
+        assertTrue("# HELP fortis_raft_current_role 現在のロール（0=フォロワー、1=候補者、2=リーダー）" in lines)
+        // ノード単位のゲージ
+        assertTrue("fortis_kv_is_leader{range=\"left\"} 1" in lines)
+        assertTrue("fortis_kv_is_leader{range=\"right\"} 0" in lines)
+        assertTrue("fortis_kv_ready 0" in lines)
+        assertTrue("fortis_kv_info{node=\"n1\"} 1" in lines)
+        // 要求が無ければ KV の要求数は出ない
+        assertFalse(lines.any { it.startsWith("fortis_kv_requests_total") })
+
+        // 表に無い名前も、記録されていれば同じ規則で出る
+        left.incrementCounter("raft.future_counter")
+        left.setGauge("raft.future_gauge", 7)
+        val extended = metrics.render({ false }, true, mapOf("peers" to "2")).lines()
+        assertTrue("fortis_raft_future_counter_total{range=\"left\"} 1" in extended)
+        assertTrue("fortis_raft_future_gauge{range=\"left\"} 7" in extended)
+        assertTrue("fortis_raft_future_gauge{range=\"right\"} 0" in extended)
+        assertTrue("fortis_kv_info{node=\"n1\",peers=\"2\"} 1" in extended)
+    }
+
+    @Test
+    fun countsKvRequestsByKindAndResponse() = runBlocking<Unit> {
+        val metrics = ServerMetrics("n1")
+        metrics.register("default")
+        val submit = KvRequest.Submit("r1", KvConditionalBatch(emptyList(), listOf(KvMutation.Put(byteArrayOf(1), byteArrayOf(2)))))
+        val get = KvRequest.GetWithRevision("g1", byteArrayOf(1))
+        repeat(3) { metrics.countRequest(submit, KvResponse.Stored(KvReceipt(1, KvOutcome.Applied))) }
+        metrics.countRequest(get, KvResponse.Absent)
+        metrics.countRequest(get, KvResponse.Error(KvErrorCode.NOT_LEADER, "not the group leader"))
+
+        val lines = metrics.render({ true }, true).lines()
+        val requests = lines.filter { it.startsWith("fortis_kv_requests_total") }
+        assertEquals(
+            listOf(
+                "fortis_kv_requests_total{kind=\"GetWithRevision\",response=\"Absent\"} 1",
+                "fortis_kv_requests_total{kind=\"GetWithRevision\",response=\"Error\"} 1",
+                "fortis_kv_requests_total{kind=\"Submit\",response=\"Stored\"} 3",
+            ),
+            requests,
+        )
+    }
+
+    @Test
+    fun prometheusTextEscapesLabelValuesAndHelp() {
+        val text = PrometheusText.render(
+            listOf(
+                Family("demo_quotes", "gauge", "path with \"quotes\" and\nnewline", listOf(Sample(mapOf("path" to "a\"b\\c\nd"), 1))),
+                Family("demo_empty", "gauge", null, emptyList()),
+                Family("demo_plain", "counter", null, listOf(Sample(emptyMap(), 42))),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "# HELP demo_quotes path with \"quotes\" and\\nnewline",
+                "# TYPE demo_quotes gauge",
+                "demo_quotes{path=\"a\\\"b\\\\c\\nd\"} 1",
+                "# TYPE demo_plain counter",
+                "demo_plain 42",
+            ),
+            text.lines().dropLast(1),
+        )
+    }
+}

@@ -123,7 +123,7 @@ Transaction は SQL 実行のためではなく、**複数 key / 複数 shard �
 
 ## 8. 運用・監視の要点
 
-- メトリクス（`RaftMetrics`）: `applied_entries` / `proposals_submitted` / `read_index_requests` / `txn_committed`・`txn_aborted` / `snapshots_taken` / `compactions` / `current_term` / `commit_index` / `last_applied`。
+- メトリクス（`RaftMetrics`）: `applied_entries` / `proposals_submitted` / `read_index_requests` / `txn_committed`・`txn_aborted` / `snapshots_taken` / `compactions` / `current_term` / `commit_index` / `last_applied`。KV サーバはこれらを `GET /metrics`（Prometheus text 形式、`fortis_raft_*` に `range` ラベル）で出す（[KV サーバ](kv-server.md)）。
 - 検証対象: ノード停止、leader 喪失、多数派喪失、QUIC 切断、partial write、snapshot 途中失敗、coordinator 停止、meta 停止。
 - 破損した永続状態を empty state に暗黙変換しない。
 - 性能向上は safety / recovery を優先してから測定・最適化する。

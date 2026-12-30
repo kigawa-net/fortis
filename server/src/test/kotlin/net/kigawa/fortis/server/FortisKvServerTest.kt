@@ -1,5 +1,6 @@
 package net.kigawa.fortis.server
 
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.file.Files
@@ -18,6 +19,7 @@ import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -235,6 +237,54 @@ class FortisKvServerTest {
         }
     }
 
+    @Test
+    fun exposesPrometheusMetricsOnTheHealthPort() = runBlocking<Unit> {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        val server = start(directory, ca, cert, privateKey)
+        val client = client(server, certificates)
+        try {
+            val port = server.healthPort
+            // 起動直後: 単一ノードなのでリーダーで ready。要求はまだ無い
+            val before = httpGet(port, "/metrics")
+            assertEquals(200, before.status)
+            assertEquals("text/plain; version=0.0.4; charset=utf-8", before.contentType)
+            assertTrue("fortis_kv_is_leader{range=\"default\"} 1" in before.body.lines())
+            assertTrue("fortis_kv_ready 1" in before.body.lines())
+            assertTrue("fortis_kv_info{node=\"kv-server\",ranges=\"default\",value_engine=\"mvcc\",peers=\"0\"} 1" in before.body.lines())
+            assertFalse(before.body.contains("fortis_kv_requests_total"))
+            assertEquals(404, status(port, "/not-found"))
+
+            assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.Submit("m1", batch())))
+            assertIs<KvResponse.Value>(client.call(NODE_ID, KvRequest.GetWithRevision("m2", key)))
+
+            // 書き込み 1 件が Raft の提案・適用と KV の要求数の両方に現れる
+            val after = httpGet(port, "/metrics").body.lines()
+            assertTrue("fortis_kv_requests_total{kind=\"Submit\",response=\"Stored\"} 1" in after)
+            assertTrue("fortis_kv_requests_total{kind=\"GetWithRevision\",response=\"Value\"} 1" in after)
+            assertTrue(after.any { it.matches(Regex("fortis_raft_proposals_submitted_total\\{range=\"default\"} [1-9][0-9]*")) })
+            assertTrue(after.any { it.matches(Regex("fortis_raft_applied_entries_total\\{range=\"default\"} [1-9][0-9]*")) })
+            assertTrue("# TYPE fortis_kv_is_leader gauge" in after)
+            // HTTP と renderMetrics() は同じ宣言（値は刻々変わるので本文は比較しない）
+            assertEquals(server.renderMetrics().lines().filter { it.startsWith("#") }, after.filter { it.startsWith("#") })
+        } finally {
+            client.close()
+            server.close()
+        }
+        // FORTIS_METRICS=false なら /metrics だけを出さない。probe と renderMetrics() は使える
+        val disabled = start(directory, ca, cert, privateKey, metricsEnabled = false)
+        try {
+            assertEquals(404, status(disabled.healthPort, "/metrics"))
+            assertEquals(200, status(disabled.healthPort, "/health"))
+            assertEquals(200, status(disabled.healthPort, "/ready"))
+            assertTrue("fortis_kv_ready 1" in disabled.renderMetrics().lines())
+        } finally {
+            disabled.close()
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     private suspend fun start(
         directory: Path,
         ca: Path,
@@ -242,8 +292,9 @@ class FortisKvServerTest {
         privateKey: Path,
         principals: String = "recl",
         ranges: List<KeyRange> = listOf(KeyRange(ServerConfig.DEFAULT_RANGE_ID, null, null)),
+        metricsEnabled: Boolean = true,
     ): FortisKvServer = withContext(Dispatchers.IO) {
-        FortisKvServer.start(serverConfig(directory, ca, cert, privateKey, principals, ranges))
+        FortisKvServer.start(serverConfig(directory, ca, cert, privateKey, principals, ranges, metricsEnabled))
     }
 
     private fun put(key: ByteArray, value: String) = KvConditionalBatch(
@@ -258,6 +309,7 @@ class FortisKvServerTest {
         privateKey: Path,
         principals: String,
         ranges: List<KeyRange> = listOf(KeyRange(ServerConfig.DEFAULT_RANGE_ID, null, null)),
+        metricsEnabled: Boolean = true,
     ) = ServerConfig(
         dataDir = directory.resolve("data"),
         nodeId = NODE_ID,
@@ -280,6 +332,7 @@ class FortisKvServerTest {
         electionTimeoutMax = 300.milliseconds,
         heartbeatInterval = 50.milliseconds,
         ranges = ranges,
+        metricsEnabled = metricsEnabled,
     )
 
     private fun client(server: FortisKvServer, certificates: ServerTestCertificates): NettyQuicKvClient =
@@ -295,12 +348,33 @@ class FortisKvServerTest {
         mutations = listOf(KvMutation.Put(key, value)),
     )
 
-    private fun status(port: Int, path: String): Int {
+    private fun status(port: Int, path: String): Int = httpGet(port, path).status
+
+    private data class HttpResult(val status: Int, val contentType: String?, val body: String)
+
+    /** keep-alive の使い回しで閉じ済みの接続につかむと EOF になることがあるため、失敗したら少し待ってやり直す。 */
+    private fun httpGet(port: Int, path: String): HttpResult {
+        var lastFailure: IOException? = null
+        repeat(3) {
+            try {
+                return httpGetOnce(port, path)
+            } catch (failure: IOException) {
+                lastFailure = failure
+                Thread.sleep(200)
+            }
+        }
+        throw checkNotNull(lastFailure)
+    }
+
+    private fun httpGetOnce(port: Int, path: String): HttpResult {
         val connection = URI("http://127.0.0.1:$port$path").toURL().openConnection() as HttpURLConnection
         return try {
             connection.connectTimeout = 5_000
             connection.readTimeout = 5_000
-            connection.responseCode
+            connection.setRequestProperty("Connection", "close")
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            HttpResult(status, connection.contentType, stream?.use { it.readBytes().decodeToString() } ?: "")
         } finally {
             connection.disconnect()
         }

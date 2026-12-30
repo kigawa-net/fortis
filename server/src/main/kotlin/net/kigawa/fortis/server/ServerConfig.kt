@@ -11,7 +11,8 @@ import kotlin.time.Duration.Companion.seconds
  * KV サーバの起動設定。すべて環境変数から読む（コンテナ前提）。
  *
  * 必須: [dataDir] [nodeId] [tlsCertificatePath] [tlsPrivateKeyPath] [tlsCaPath] [allowedPrincipals]
- * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] [ranges] ほか Raft 関連
+ * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] [ranges] [metricsEnabled]
+ * ほか Raft 関連
  *
  * 必須項目が欠けている場合は fail-closed で [IllegalArgumentException] を投げる。
  *
@@ -47,6 +48,8 @@ data class ServerConfig(
     val heartbeatInterval: Duration,
     /** 起動するレンジ構成。キー順に並び全域を覆う。既定は単一レンジ [DEFAULT_RANGE_ID]。 */
     val ranges: List<KeyRange> = listOf(KeyRange(DEFAULT_RANGE_ID, null, null)),
+    /** Prometheus text 形式のメトリクスを probe ポートの `GET /metrics` で出すか。既定は出す。 */
+    val metricsEnabled: Boolean = true,
 ) {
     companion object {
         const val DEFAULT_KV_HOST = "0.0.0.0"
@@ -127,6 +130,7 @@ data class ServerConfig(
                 electionTimeoutMin = electionMin,
                 electionTimeoutMax = electionMax,
                 heartbeatInterval = heartbeat,
+                metricsEnabled = env.flag("FORTIS_METRICS", true),
             )
         }
 
@@ -148,6 +152,16 @@ data class ServerConfig(
             val seconds = raw.toLongOrNull()?.takeIf { it > 0 }
                 ?: throw IllegalArgumentException("$key must be a positive integer (seconds): $raw")
             return seconds.seconds
+        }
+
+        /** 真偽値。`true/1/yes/on` と `false/0/no/off`（大文字小文字は問わない）を受け付ける。 */
+        private fun Map<String, String>.flag(key: String, default: Boolean): Boolean {
+            val raw = this[key]?.takeIf { it.isNotBlank() } ?: return default
+            return when (raw.lowercase()) {
+                "true", "1", "yes", "on" -> true
+                "false", "0", "no", "off" -> false
+                else -> throw IllegalArgumentException("$key must be a boolean (true/false): $raw")
+            }
         }
 
         private fun Map<String, String>.millis(key: String, default: Duration): Duration {

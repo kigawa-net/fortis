@@ -74,8 +74,8 @@ class MultiRangeHaServerTest {
             }
             try {
                 // レンジごとに独立してリーダーが選出される
-                val leftLeader = withTimeout(90.seconds) { awaitLeader(servers, "left") }
-                val rightLeader = withTimeout(90.seconds) { awaitLeader(servers, "right") }
+                val leftLeader = HaTestSupport.awaitSingleLeader(servers, "left")
+                val rightLeader = HaTestSupport.awaitSingleLeader(servers, "right")
 
                 val clients = servers.mapValues { (_, server) -> client(server, certificates) }
                 try {
@@ -85,10 +85,10 @@ class MultiRangeHaServerTest {
                     assertNotNull(storedRight.receipt.logIndex)
 
                     // リーダーでないノードへの書き込みは NOT_LEADER（ヒント付き）。レンジごとに判定される
-                    val rejected = withTimeout(90.seconds) {
+                    val rejected = withTimeout(HaTestSupport.AWAIT) {
                         var observed: KvResponse.Error? = null
                         while (observed == null || observed.code != KvErrorCode.NOT_LEADER || observed.leaderHint == null) {
-                            val leaderNow = currentLeader(servers, "left") ?: leftLeader
+                            val leaderNow = HaTestSupport.singleLeader(servers, "left") ?: leftLeader
                             val followerNow = nodeIds.first { it != leaderNow }
                             observed = submit(clients.getValue(followerNow), followerNow, "ha-l2", leftKey) as? KvResponse.Error
                             if (observed == null || observed.code != KvErrorCode.NOT_LEADER || observed.leaderHint == null) {
@@ -102,11 +102,11 @@ class MultiRangeHaServerTest {
                     assertEquals(KvErrorCode.NOT_LEADER, rejected.code)
 
                     // 左レンジのリーダーを落としても、残り 2 ノードで新しいリーダーが選ばれデータは残る
-                    val leaderToDrop = currentLeader(servers, "left") ?: leftLeader
+                    val leaderToDrop = HaTestSupport.singleLeader(servers, "left") ?: leftLeader
                     clients.getValue(leaderToDrop).close()
                     servers.getValue(leaderToDrop).close()
                     val survivors = servers.filterKeys { it != leaderToDrop }
-                    withTimeout(90.seconds) { awaitLeader(survivors, "left") }
+                    HaTestSupport.awaitSingleLeader(survivors, "left")
                     val read = readViaLeader(survivors, clients, "left", "ha-g1", leftKey)
                     assertContentEquals(value, read.value)
 
@@ -131,10 +131,10 @@ class MultiRangeHaServerTest {
         rangeId: String,
         requestId: String,
         key: ByteArray,
-    ): KvResponse.Stored = withTimeout(90.seconds) {
+    ): KvResponse.Stored = withTimeout(HaTestSupport.AWAIT) {
         var stored: KvResponse.Stored? = null
         while (stored == null) {
-            val leader = currentLeader(servers, rangeId)
+            val leader = HaTestSupport.singleLeader(servers, rangeId)
             if (leader != null) {
                 stored = submit(clients.getValue(leader), leader, requestId, key) as? KvResponse.Stored
             }
@@ -150,10 +150,10 @@ class MultiRangeHaServerTest {
         rangeId: String,
         requestId: String,
         key: ByteArray,
-    ): KvResponse.Value = withTimeout(90.seconds) {
+    ): KvResponse.Value = withTimeout(HaTestSupport.AWAIT) {
         var value: KvResponse.Value? = null
         while (value == null) {
-            val leader = currentLeader(servers, rangeId)
+            val leader = HaTestSupport.singleLeader(servers, rangeId)
             if (leader != null) {
                 value = clients[leader]?.call(leader, KvRequest.GetWithRevision(requestId, key)) as? KvResponse.Value
             }
@@ -164,18 +164,6 @@ class MultiRangeHaServerTest {
 
     private suspend fun submit(client: NettyQuicKvClient, nodeId: String, requestId: String, key: ByteArray): KvResponse =
         client.call(nodeId, KvRequest.Submit(requestId, KvConditionalBatch(emptyList(), listOf(KvMutation.Put(key, value)))))
-
-    private suspend fun awaitLeader(servers: Map<String, FortisKvServer>, rangeId: String): String {
-        while (true) {
-            val leader = currentLeader(servers, rangeId)
-            if (leader != null) return leader
-            delay(100.milliseconds)
-        }
-    }
-
-    /** そのレンジでリーダーが 1 台だけ立っているときのノード ID。0 / 複数のときは null。 */
-    private fun currentLeader(servers: Map<String, FortisKvServer>, rangeId: String): String? =
-        servers.filterValues { runCatching { it.isLeader(rangeId) }.getOrDefault(false) }.keys.singleOrNull()
 
     private fun freePort(): Int = ServerSocket(0).use { it.localPort }
 
@@ -203,9 +191,11 @@ class MultiRangeHaServerTest {
         peers = peers,
         peerHost = "127.0.0.1",
         peerPort = peerPort,
-        raftConnectTimeout = 5.seconds,
-        raftRequestTimeout = 5.seconds,
-        // CI ランナーは負荷が高く coroutine タイマーが大きく遅れるため余裕を持たせる
+        // CI ランナーは負荷が高く coroutine タイマーも QUIC の接続・応答も大きく遅れる。
+        // 短いタイムアウトのままだとピア RPC が全て失敗して選挙が決まらないため、余裕のある値にする。
+        raftConnectTimeout = 15.seconds,
+        raftRequestTimeout = 15.seconds,
+        // 選挙タイマが遅れると選挙が連鎖してリーダーが安定しないため、これも余裕を見る。
         electionTimeoutMin = 1.seconds,
         electionTimeoutMax = 2.seconds,
         heartbeatInterval = 200.milliseconds,
@@ -216,8 +206,8 @@ class MultiRangeHaServerTest {
         NettyQuicKvClient(
             KvNodeResolver { server.kvAddress },
             NettyRaftTlsConfig(certificates.clientTls(PRINCIPAL), listOf(certificates.caCertificate)),
-            connectTimeout = 5.seconds,
-            requestTimeout = 10.seconds,
+            connectTimeout = 10.seconds,
+            requestTimeout = 20.seconds,
         )
 
     companion object {

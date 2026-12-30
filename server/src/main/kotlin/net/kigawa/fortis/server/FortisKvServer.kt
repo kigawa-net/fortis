@@ -70,7 +70,7 @@ import kotlin.time.Duration.Companion.seconds
  * 1. レプリカディレクトリの writer ロックを取る（[JvmExclusiveFileOwner]）。取れるまで WAL / ログを開かない
  * 2. [ServerConfig.ranges] のレンジごとに Raft Group を構築する。`FORTIS_PEERS` が空なら各 Group は
  *    単一 voter として即座にリーダーになり、空でなければピア RPC を共有チャネルで待ち受けて選挙タイマで選ぶ
- * 3. [NettyQuicKvServer] で KV API を待ち受け、[HealthEndpoint] で probe を出す
+ * 3. [NettyQuicKvServer] で KV API を待ち受け、[HealthEndpoint] で probe と `GET /metrics` を出す
  *
  * 複数レンジでは、単一キーの操作と単一レンジに収まる batch / prefix scan をキーで各 Group へ振り分け、
  * レンジを跨ぐ要求は `INVALID_ARGUMENT` で拒否する（[MultiGroupKvService]）。`RangeScan` は
@@ -85,6 +85,7 @@ class FortisKvServer private constructor(
     private val groups: Map<String, RaftRuntime>,
     val kvServer: NettyQuicKvServer,
     private val health: HealthEndpoint,
+    private val metrics: ServerMetrics,
     private val peerServer: NettyQuicRaftRpcServer?,
     private val peerChannel: NettyQuicRaftRpcChannel?,
     private val job: Job,
@@ -113,6 +114,12 @@ class FortisKvServer private constructor(
 
     /** 指定レンジでリーダーなら true。停止後は false。 */
     fun isLeader(rangeId: String): Boolean = !closed && groups.getValue(rangeId).currentNode is LeaderNode
+
+    /**
+     * `GET /metrics` と同じ本文（Prometheus text 形式）。
+     * [ServerConfig.metricsEnabled] が false のときも HTTP には出さないが、ここからは取得できる。
+     */
+    suspend fun renderMetrics(): String = renderMetricsOf(metrics, config, groups.keys, ::isLeader, isLeaderReady(groups))
 
     @Synchronized
     override fun close() {
@@ -193,6 +200,7 @@ class FortisKvServer private constructor(
                 )
                 val tlsConfig = NettyRaftTlsConfig(tls.identity, tls.trustedCertificates)
                 val raftLogger = SystemRaftLogger.fromEnv()
+                val serverMetrics = ServerMetrics(config.nodeId)
                 val peerAddress: (String) -> RaftPeerAddress = { peerId ->
                     val (host, port) = config.peers[peerId] ?: error("unknown Raft peer: $peerId")
                     RaftPeerAddress(host, port)
@@ -214,6 +222,8 @@ class FortisKvServer private constructor(
                 for (range in ranges) {
                     val rangeId = range.rangeId
                     val machine = newStateMachine(config.valueEngine)
+                    // ランタイム（提案・ReadIndex・タームなど）と applier（適用件数）で同じ集計先を共有する
+                    val groupMetrics = serverMetrics.register(rangeId)
                     val files = storageFiles(directory, config.nodeId, rangeId, legacyLayout)
                     val log = FileRaftLog.open(files.log)
                     val state = FileRaftPersistentStateStore(files.state)
@@ -245,7 +255,7 @@ class FortisKvServer private constructor(
                         log = log,
                         stateMachine = machine,
                         timer = timer,
-                    ).build(snapshots, RaftSnapshotApplier { _, data -> restore(machine, data) })
+                    ).withMetrics(groupMetrics).build(snapshots, RaftSnapshotApplier { _, data -> restore(machine, data) })
                     val transport: RaftTransport = when {
                         peerChannel == null -> RpcRaftTransport(NoPeers)
                         legacyLayout -> RpcRaftTransport(peerChannel)
@@ -258,6 +268,7 @@ class FortisKvServer private constructor(
                         proposalCoroutineContext = Dispatchers.IO + job,
                         snapshotApplier = RaftSnapshotApplier { _, data -> install(machine, data) },
                         logger = raftLogger,
+                        metrics = groupMetrics,
                     )
                     runtimeRef = runtime
                     started += runtime
@@ -315,23 +326,44 @@ class FortisKvServer private constructor(
                 } else {
                     MultiGroupKvService(router, services, rangeScan, config.allowedPrincipals)
                 }
+                // KV API の要求数を種別と応答の型で数えてから処理へ回す
+                val counted: KvService = KvService { principal, request ->
+                    val response = service.handle(principal, request)
+                    serverMetrics.countRequest(request, response)
+                    response
+                }
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),
                     tls,
-                    service,
+                    counted,
                 )
                 kvServer.start()
-                val health = HealthEndpoint(config.healthHost, config.healthPort) { isLeaderReady(groups) }
+                val metricsProvider = if (config.metricsEnabled) {
+                    // probe のスレッドから呼ばれるので、ここでだけ同期待ちする
+                    {
+                        runBlocking {
+                            renderMetricsOf(
+                                serverMetrics, config, groups.keys,
+                                leader = { rangeId -> groups.getValue(rangeId).currentNode is LeaderNode },
+                                ready = isLeaderReady(groups),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                }
+                val health = HealthEndpoint(config.healthHost, config.healthPort, { isLeaderReady(groups) }, metricsProvider)
                 health.start()
 
                 LOGGER.log(
                     System.Logger.Level.INFO,
                     "Fortis KV server listening on ${kvServer.boundAddress} " +
                         "(node ${config.nodeId}, health :${health.boundPort}, ranges ${groups.keys}, " +
+                        "metrics ${if (health.servesMetrics) "on" else "off"}, " +
                         "principals ${config.allowedPrincipals.size}, peers ${config.peers.size})",
                 )
                 return FortisKvServer(
-                    config, owner, groups, kvServer, health, peerServer, peerChannel,
+                    config, owner, groups, kvServer, health, serverMetrics, peerServer, peerChannel,
                     job, config.snapshotInterval,
                 )
             } catch (failure: Throwable) {
@@ -350,6 +382,23 @@ class FortisKvServer private constructor(
 
         private fun isLeaderReady(groups: Map<String, RaftRuntime>): Boolean =
             groups.values.all { it.currentNode is LeaderNode }
+
+        /** `/metrics` の本文。起動中は [FortisKvServer] の生成前に、停止後は HTTP が閉じた後にしか呼ばれない。 */
+        private suspend fun renderMetricsOf(
+            metrics: ServerMetrics,
+            config: ServerConfig,
+            rangeIds: Collection<String>,
+            leader: (String) -> Boolean,
+            ready: Boolean,
+        ): String = metrics.render(
+            leader,
+            ready,
+            info = mapOf(
+                "ranges" to rangeIds.joinToString(","),
+                "value_engine" to config.valueEngine,
+                "peers" to config.peers.size.toString(),
+            ),
+        )
 
         private fun newStateMachine(valueEngine: String): RaftStateMachine = when (valueEngine) {
             "merkle" -> MerkleKvStateMachine(KvEngine(MemoryKvRecordStore(), MemoryMerkleNodeStore()))

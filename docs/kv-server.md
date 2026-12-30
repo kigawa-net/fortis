@@ -43,6 +43,7 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 | `FORTIS_HEALTH_HOST` / `FORTIS_HEALTH_PORT` | | health の待ち受け（既定 `0.0.0.0:8081`、TCP） |
 | `FORTIS_SNAPSHOT_INTERVAL_SECONDS` | | スナップショット間隔（既定 `300`） |
 | `FORTIS_PEERS` | | 自分以外の全 voter を `nodeId=host:port` のカンマ区切りで列挙。空（既定）は単一ノード |
+| `FORTIS_METRICS` | | probe ポートの `GET /metrics` を出すか（既定: 出す）。`false` / `0` / `off` で無効 |
 | `FORTIS_RANGES` | | 複数レンジ構成。`rangeId=startHex..endHex` のカンマ区切り（例: `left=..80,right=80..`）。先頭の start と末尾の end は省略可。隣接・重複・ギャップ・全域カバーを検証する。未指定なら全キー範囲を担う単一レンジ `default` |
 | `FORTIS_PEER_HOST` / `FORTIS_PEER_PORT` | | Raft ピア RPC の待ち受け（既定 `0.0.0.0:7444`、QUIC = UDP。KV とは別ポート） |
 | `FORTIS_RAFT_CONNECT_TIMEOUT_MS` | | ピア接続タイムアウト（既定 `5000`） |
@@ -79,6 +80,19 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 | --- | --- |
 | `GET /health` | 常に `200 ok`（プロセスが応答できること） |
 | `GET /ready` | 全レンジでリーダーになり KV サーバが受け付け中なら `200`、そうでなければ `503` |
+| `GET /metrics` | Prometheus text 形式のメトリクス（`FORTIS_METRICS=false` で無効。既定は有効） |
+
+`/metrics` はレンジごとの値に `range` ラベルを付けて出します。
+
+| 名前 | 種別 | 内容 |
+| --- | --- | --- |
+| `fortis_raft_*` | counter / gauge | `RaftMetrics` の各値（`raft.` → `fortis_raft_`、カウンタは `_total` 付き）。`applied_entries` / `proposals_submitted` / `read_index_requests` / `snapshots_taken` / `snapshots_sent` / `snapshots_installed` / `compactions` / `leader_changes` / `current_term` / `commit_index` / `last_applied` / `current_role`（0=フォロワー、1=候補者、2=リーダー）/ `replication_lag` |
+| `fortis_kv_requests_total{kind,response}` | counter | KV API の要求数。`kind` は要求の型（`Submit` / `GetWithRevision` / `Scan` など）、`response` は応答の型（`Stored` / `Value` / `Error` など） |
+| `fortis_kv_is_leader{range}` | gauge | このノードがそのレンジのリーダーなら `1` |
+| `fortis_kv_ready` | gauge | `/ready` が `200` のとき `1` |
+| `fortis_kv_info{node,ranges,value_engine,peers}` | gauge | 起動構成（常に `1`） |
+
+probe ポートは認証しません。メトリクスに載るのは term・index・件数などの統計だけですが、プローブとスクレイプが届く範囲にだけ公開してください。
 
 ## 挙動
 

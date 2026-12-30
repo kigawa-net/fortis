@@ -66,7 +66,7 @@ class HaServerTest {
                     }
                 }.awaitAll().toMap()
                 try {
-                    val leaderId = withTimeout(90.seconds) { awaitLeader(servers) }
+                    val leaderId = HaTestSupport.awaitSingleLeader(servers, ServerConfig.DEFAULT_RANGE_ID)
                     val followerIds = nodeIds.filter { it != leaderId }
                     assertEquals(2, followerIds.size)
 
@@ -75,7 +75,7 @@ class HaServerTest {
                         // リーダーへの書き込み。負荷の高い CI では heartbeat が遅れてリーダーが
                         // 揺れることがあるため、確定結果（Stored）が得られるまで現在のリーダーを
                         // 取り直して同じ requestId で再送する（受付記録で冪等）。
-                        val stored = withTimeout(90.seconds) {
+                        val stored = withTimeout(HaTestSupport.AWAIT) {
                             var observed: KvResponse.Stored? = null
                             while (observed == null) {
                                 val leaderNow = currentLeader(servers, leaderId)
@@ -92,7 +92,7 @@ class HaServerTest {
                         // フォロワーへの書き込みは NOT_LEADER（ヒント付き）。
                         // リーダーが揺れても NOT_LEADER が観測できるまで現在のリーダーを
                         // 取り直してリトライする。
-                        val rejected = withTimeout(90.seconds) {
+                        val rejected = withTimeout(HaTestSupport.AWAIT) {
                             var observed: KvResponse.Error? = null
                             while (observed == null || observed.code != KvErrorCode.NOT_LEADER ||
                                 observed.leaderHint == null
@@ -120,11 +120,11 @@ class HaServerTest {
                         clients.getValue(leaderId).close()
                         servers.getValue(leaderId).close()
                         val survivors = servers.filterKeys { it != leaderId }
-                        val newLeaderId = withTimeout(90.seconds) { awaitLeader(survivors) }
+                        val newLeaderId = HaTestSupport.awaitSingleLeader(survivors, ServerConfig.DEFAULT_RANGE_ID)
 
                         // データは残っている。新リーダーへの経路が安定するまで Value を待つ
                         // （Absent はデータ喪失なのでリトライしない）。
-                        val read = withTimeout(90.seconds) {
+                        val read = withTimeout(HaTestSupport.AWAIT) {
                             var observed: KvResponse.Value? = null
                             while (observed == null) {
                                 val leaderNow = currentLeader(survivors, newLeaderId)
@@ -149,14 +149,6 @@ class HaServerTest {
             }
         } finally {
             directory.toFile().deleteRecursively()
-        }
-    }
-
-    private suspend fun awaitLeader(servers: Map<String, FortisKvServer>): String {
-        while (true) {
-            val leaders = servers.filterValues { it.isLeader }.keys.toList()
-            if (leaders.size == 1) return leaders.single()
-            delay(100.milliseconds)
         }
     }
 
@@ -190,10 +182,11 @@ class HaServerTest {
         peers = peers,
         peerHost = "127.0.0.1",
         peerPort = peerPort,
-        raftConnectTimeout = 5.seconds,
-        raftRequestTimeout = 5.seconds,
-        // CI ランナーは負荷が高く coroutine タイマーが大きく遅れる。短いタイムアウトのままだと
-        // 選挙が連鎖してリーダーが安定しないため、余裕のある値にする。
+        // CI ランナーは負荷が高く coroutine タイマーも QUIC の接続・応答も大きく遅れる。
+        // 短いタイムアウトのままだとピア RPC が全て失敗して選挙が決まらないため、余裕のある値にする。
+        raftConnectTimeout = 15.seconds,
+        raftRequestTimeout = 15.seconds,
+        // 選挙タイマが遅れると選挙が連鎖してリーダーが安定しないため、これも余裕を見る。
         electionTimeoutMin = 1.seconds,
         electionTimeoutMax = 2.seconds,
         heartbeatInterval = 200.milliseconds,
@@ -203,8 +196,8 @@ class HaServerTest {
         NettyQuicKvClient(
             KvNodeResolver { server.kvAddress },
             NettyRaftTlsConfig(certificates.clientTls(PRINCIPAL), listOf(certificates.caCertificate)),
-            connectTimeout = 5.seconds,
-            requestTimeout = 10.seconds,
+            connectTimeout = 10.seconds,
+            requestTimeout = 20.seconds,
         )
 
     private fun batch(): KvConditionalBatch = KvConditionalBatch(
