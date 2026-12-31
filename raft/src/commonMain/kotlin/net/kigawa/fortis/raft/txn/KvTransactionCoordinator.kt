@@ -5,6 +5,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.batch.BatchMode
 import net.kigawa.fortis.raft.batch.ConditionalBatchClient
@@ -42,6 +43,10 @@ class KvTransactionCoordinator(
     private val ranges = ranges.toMap()
     private val clients = this.ranges.mapValues { (_, runtime) -> ConditionalBatchClient(runtime) }
     private val journal = KvTransactionJournal(journalRuntime)
+    private val trackingMutex = Mutex()
+
+    /** ローカルで開始・未完了のトランザクションの読み取り版（レンジ別）。GC 保護のために保持する。 */
+    private val activeSnapshots = mutableMapOf<TxnId, Map<String, Long>>()
 
     init {
         require(ranges.keys == router.groups.keys) { "Raft runtimes must cover the routed ranges" }
@@ -50,20 +55,37 @@ class KvTransactionCoordinator(
         }
     }
 
+    /**
+     * ローカルで開始・未完了のトランザクションが [rangeId] のレンジで保持する読み取り版の最小値。
+     * 開いているトランザクションがなければ null。
+     * リーダーが GC 境界を決めるとき [net.kigawa.fortis.raft.runtime.RaftRuntime.gcFloorGuard]
+     * に渡し、保持中の版が圧縮されないようにする。
+     */
+    suspend fun minActiveReadRevision(rangeId: String): Long? = trackingMutex.withLock {
+        activeSnapshots.values.mapNotNull { it[rangeId] }.minOrNull()
+    }
+
     /** 一貫した読取版を確保し、開始を Raft に記録する。 */
     @OptIn(ExperimentalUuidApi::class)
     suspend fun begin(): Transaction {
         val id = TxnId(Uuid.random().toString())
-        while (true) {
-            val before = journal.gate()
-            if (before.value != null) {
-                recover()
-                continue
+        try {
+            while (true) {
+                val before = journal.gate()
+                if (before.value != null) {
+                    recover()
+                    continue
+                }
+                val snapshots = snapshotVersions()
+                // 読み取り版の確定から記録までの間に GC が進んでも read が壊れないよう、先に保護を登録する。
+                trackingMutex.withLock { activeSnapshots[id] = snapshots }
+                if (snapshots != snapshotVersions() || before != journal.gate()) continue
+                check(journal.update(id, Versioned(null, 0), JournalRecord(JournalPhase.OPEN)))
+                return Transaction(id, snapshots)
             }
-            val snapshots = snapshotVersions()
-            if (snapshots != snapshotVersions() || before != journal.gate()) continue
-            check(journal.update(id, Versioned(null, 0), JournalRecord(JournalPhase.OPEN)))
-            return Transaction(id, snapshots)
+        } catch (cause: Throwable) {
+            untrack(id)
+            throw cause
         }
     }
 
@@ -114,12 +136,18 @@ class KvTransactionCoordinator(
         }
         var removed = 0
         for (record in completed + staleOpen) {
-            if (journal.deleteRecord(record)) removed += 1
+            if (journal.deleteRecord(record)) {
+                untrack(record.id)
+                removed += 1
+            }
         }
         return removed
     }
 
-    /** 中断した確定処理を再開し、全参加者への適用まで進める。 */
+    /**
+     * 中断した確定処理を再開し、全参加者への適用まで進める。
+     * 確定が完了したトランザクションの読み取り版の保護を解除する。
+     */
     suspend fun recover(): KvTransactionRecord? {
         var active = journal.active()
         val id = active.first.value ?: return null
@@ -127,17 +155,27 @@ class KvTransactionCoordinator(
             resolveActive(id, active.first, active.second)
             active = journal.active()
         }
-        return record(id)
+        val record = record(id)
+        if (record?.complete == true) untrack(id)
+        return record
     }
 
     /** ID で未着手の取引を破棄する。確定処理中なら決定に従って復旧する。 */
     suspend fun abort(id: TxnId): KvTransactionState? {
         while (true) {
             val current = journal.record(id)
-            val phase = current.value?.phase ?: return null
-            if (phase.complete) return phase.publicState
+            val phase = current.value?.phase ?: run {
+                // 記録が GC で消えた取引は結果を復元できず、読み取り版の保護も不要になる。
+                untrack(id)
+                return null
+            }
+            if (phase.complete) {
+                untrack(id)
+                return phase.publicState
+            }
             if (phase == JournalPhase.OPEN) {
                 if (journal.update(id, current, JournalRecord(JournalPhase.ABORTED))) {
+                    untrack(id)
                     metrics?.incrementCounter(RaftMetrics.TXN_ABORTED)
                 }
             } else {
@@ -208,7 +246,10 @@ class KvTransactionCoordinator(
         /** 版競合があれば false を返す。確定結果が不明な場合は同じ操作を再試行できる。 */
         suspend fun commit(): Boolean = withTxnLock {
             sealing = true
-            commitSealed()
+            val result = commitSealed()
+            // 確定完了後は読み取り版を保護する必要がない。結果不明（例外）では保護を維持する。
+            untrack(id)
+            result
         }
 
         private suspend fun commitSealed(): Boolean {
@@ -358,6 +399,9 @@ class KvTransactionCoordinator(
     }
 
     private fun JournalRecord.view(id: TxnId) = KvTransactionRecord(id, phase.publicState, phase.complete)
+
+    /** トランザクションの読み取り版の保護を解除する。 */
+    private suspend fun untrack(id: TxnId) = trackingMutex.withLock { activeSnapshots.remove(id) }
 
     private fun checkedKey(key: ByteArray): ByteArrayKey {
         require(key.size in 1..ConditionalBatchRequest.MAX_KEY_BYTES)

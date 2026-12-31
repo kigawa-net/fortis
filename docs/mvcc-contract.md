@@ -35,6 +35,13 @@
 - Raft 管理下の floor は確定済みログとスナップショットで決まる。各レプリカは記録された safe point 未満を対象とし、適用済み最大 MVCC 版まで圧縮する。pin はローカル読み取り用であり、Raft GC は pin を参照せず適用される。floor 未満になった pin の版で `getAt` は例外、`scanPrefixAt` は `Compacted` を返す。失効した pin も `release` できる。
 - 3 レプリカで pin の有無、ログ追従、リーダー交代、再起動、InstallSnapshot をまたいで履歴・floor・スナップショットの一致を検証する。未コミットの末尾が切り詰められた場合の版の単調性と、`PREPARE` の受付記録の復元も検証する。
 
+## active transaction の読み取り版の保護
+
+- `KvTransactionCoordinator` はローカルで開始・未完了のトランザクションの読み取り版（`begin()` 時に各レンジで確定した `latestRevision`）を追跡し、`minActiveReadRevision(rangeId)` でレンジ別の最小値を返す。
+- `RaftRuntime.gcFloorGuard` にこの関数を設定すると、リーダーは `proposeCollectGarbage` の safe point を保護版まで下げる（`min(guard, safePoint)`）。safe point は 1 エントリのログで複製されるため、各レプリカの floor は決定論的に同じ値に収束する。
+- 保護は `commit()` / `abort()` が確定した時点、またはジャーナル記録が完了済みに進んだ・削除された時点で解除される。結果不明（`KvTransactionOutcomeUnknownException`）のトランザクションは保護を維持し、記録の GC で解除する。`begin()` が開始を記録できなかった場合は保護を登録しない。
+- 保護はリーダー上の active transaction を対象とする。フォロワーの active read（quorum read の返答待ち）と、跨レンジスキャンのカーソルが保持する版は保護対象外であり、GC が版を失った場合は `ScanResult.RevisionCompacted`（部分結果は返さない）で fail closed とし、新しい revision で最初から再スキャンする責務をクライアントに持たせる。リーダー交代後の未確定トランザクションの確定自体は `PREPARE` 受付記録（GC されない）で完結するため、floor の進行で壊れない。
+
 ## 後課題
 
-複数グループをまたぐ順序付け（HLC を含む）と、レプリカをまたぐ active read・transaction による GC 境界の調整は、別 issue に切り出す。
+複数グループをまたぐ順序付け（HLC を含む）と、フォロワーの active read を含むレプリカ横断の保持版の伝播（lease / epoch 等）は、別 issue に切り出す。

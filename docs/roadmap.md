@@ -45,7 +45,7 @@
 - 版の発行と順序はグループ内の Raft log index に統一した。Raft 管理下ではローカル counter の発行を拒否し、未コミットの末尾切り詰め後もキーごとの確定版は厳密に増加する。
 - ローカル write intent はエンジン内で管理する。Raft は PREPARE の受付記録を複製し、COMMIT_PREPARED の適用まで値の変更を公開しない。v2 スナップショットは確定履歴・floor・発行済み timestamp 上限・受付記録を復元し、v1 の読み取りにも対応する。
 - リーダーが保持窓を含めて決めた GC 境界をログで複製する。各レプリカはローカル pin に関わらず同じ floor に進む。3 レプリカでログ追従、リーダー交代、GC 後の再起動と InstallSnapshot をまたぐ履歴・floor・スナップショットの一致を検証した。[MVCC 契約](mvcc-contract.md)
-- グループ間の順序付け（HLC を含む）と、レプリカをまたぐ active read・transaction を考慮した GC 境界の調整は別 issue に切り出す。
+- グループ間の順序付け（HLC を含む）と、レプリカをまたぐ active read・transaction を考慮した GC 境界の調整は別 issue に切り出す。GC 境界の調整の最小スライスとして、リーダーが `RaftRuntime.gcFloorGuard` で active transaction の読み取り版の最小値を safe point に織り込み、保持中の版の圧縮を防ぐことを実装（[MVCC 契約](mvcc-contract.md) の active transaction の節）。フォロワーの active read と跨レンジスキャンの中間状態は `RevisionCompacted` の fail closed 契約で明示化済み。
 
 ### Phase 4 — Range Sharding (#22): 複数レンジで実装済み
 

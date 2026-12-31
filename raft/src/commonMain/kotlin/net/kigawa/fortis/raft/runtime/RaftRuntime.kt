@@ -405,16 +405,37 @@ class RaftRuntime(
     suspend fun propose(command: RaftCommand, timeout: Duration = 5.seconds): RaftLogEntry =
         propose(timeout) { it.appendCommand(command) }
 
+    /**
+     * リーダーが GC 境界を決める際に織り込む下限を返す関数。
+     * 例: active transaction の最小読み取り版。null を返すか未設定なら制約なし。
+     * 境界はこの値未満を圧縮しないよう、[proposeCollectGarbage] で safePoint との小さい方を採用する。
+     */
+    var gcFloorGuard: (suspend () -> Long?)? = null
+
     /** リーダーのメモリ MVCC で GC 境界を決め、Raft ログで提案する。 */
     suspend fun proposeCollectGarbage(timeout: Duration = 5.seconds): RaftLogEntry =
-        propose(timeout) { leader -> leader.appendGarbageCollection(storageStateMachine(leader).gcSafePoint(null)) }
+        propose(timeout) { leader ->
+            val safePoint = storageStateMachine(leader).gcSafePoint(null)
+            leader.appendGarbageCollection(applyFloorGuard(safePoint))
+        }
 
     /** 適用済みの最大 MVCC 版から retainRevisions を引いた値を GC の上限（対象外）にする。 */
     suspend fun proposeCollectGarbage(retainRevisions: Long, timeout: Duration = 5.seconds): RaftLogEntry {
         require(retainRevisions >= 0) { "Retention window must be non-negative" }
         return propose(timeout) { leader ->
-            leader.appendGarbageCollection(storageStateMachine(leader).gcSafePoint(retainRevisions))
+            val safePoint = storageStateMachine(leader).gcSafePoint(retainRevisions)
+            leader.appendGarbageCollection(applyFloorGuard(safePoint))
         }
+    }
+
+    /**
+     * [gcFloorGuard] を safePoint に織り込む。保護版未満を圧縮しないよう safePoint を保護版まで下げる。
+     * propose の mutex 内から呼ばれるため、ここでは mutex を再取得しない。
+     */
+    private suspend fun applyFloorGuard(safePoint: Long): Long {
+        val guard = gcFloorGuard ?: return safePoint
+        val minimum = guard() ?: return safePoint
+        return minOf(safePoint, minimum.coerceAtLeast(0))
     }
 
     private fun storageStateMachine(node: RaftNode): StorageEngineStateMachine =

@@ -30,6 +30,9 @@ import net.kigawa.fortis.raft.metrics.RaftMetrics
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
 import net.kigawa.fortis.raft.runtime.RaftProposalNotLeaderException
 import net.kigawa.fortis.raft.runtime.RaftRuntime
+import net.kigawa.fortis.raft.scan.RevisionScanClient
+import net.kigawa.fortis.raft.scan.ScanRequest
+import net.kigawa.fortis.raft.scan.ScanResult
 import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RangeMetadata
@@ -81,6 +84,106 @@ class KvTransactionCoordinatorTest {
             assertEquals(1L, snapshot.counters[RaftMetrics.TXN_PREPARED])
             assertEquals(1L, snapshot.counters[RaftMetrics.TXN_COMMITTED])
             assertEquals(1L, snapshot.counters[RaftMetrics.TXN_ABORTED])
+        } finally {
+            cluster.stop()
+        }
+    }
+
+
+
+
+
+
+
+    // issue #80: active transaction が保持する読み取り版を GC 境界決定が保護することを確認する
+
+
+    @Test
+    fun gcFloorGuardProtectsActiveTransactionReads() = runTest {
+        val cluster = cluster()
+        try {
+            val coordinator = cluster.coordinator()
+            // 各レンジのランタイムに GC 下限 guard を設定する（単独リーダーなので各ノードが決定する）
+            for ((rangeId, runtime) in mapOf("left" to cluster.left.runtime, "right" to cluster.right.runtime)) {
+                runtime.gcFloorGuard = { coordinator.minActiveReadRevision(rangeId) }
+            }
+
+            cluster.left.runtime.propose(RaftCommand.Put(first, old))
+            cluster.left.runtime.propose(RaftCommand.Put(first, updated))
+            val txn = coordinator.begin()
+            val readRevision = coordinator.minActiveReadRevision("left")!!
+            assertContentEquals(updated, txn.read(first))
+
+            // トランザクションが触らないキーで版を進め、保有版より先に GC 境界を提案しても
+            // 保有版の読み取りは壊れない
+            cluster.left.runtime.propose(RaftCommand.Put(second, old))
+            cluster.left.runtime.proposeCollectGarbage(retainRevisions = 0)
+            assertContentEquals(updated, txn.read(first))
+            assertIs<ScanResult.Page>(
+                RevisionScanClient(cluster.left.runtime)
+                    .scanAtRevision(ScanRequest(first, readRevision, null, 10)),
+            )
+
+            // 確定後は保護が解除され、読み取り版は圧縮対象に戻る
+            assertTrue(txn.commit())
+            cluster.left.runtime.propose(RaftCommand.Put(second, updated))
+            cluster.left.runtime.proposeCollectGarbage(retainRevisions = 0)
+            assertNull(coordinator.minActiveReadRevision("left"))
+            assertIs<ScanResult.RevisionCompacted>(
+                RevisionScanClient(cluster.left.runtime)
+                    .scanAtRevision(ScanRequest(first, readRevision, null, 10)),
+            )
+        } finally {
+            cluster.stop()
+        }
+    }
+
+    @Test
+    fun minActiveReadRevisionTracksTransactionsPerRange() = runTest {
+        val cluster = cluster()
+        try {
+            val coordinator = cluster.coordinator()
+            assertNull(coordinator.minActiveReadRevision("left"))
+            assertNull(coordinator.minActiveReadRevision("right"))
+
+            cluster.left.runtime.propose(RaftCommand.Put(first, old))
+            val txn = coordinator.begin()
+            val firstRevision = coordinator.minActiveReadRevision("left")!!
+            assertTrue(firstRevision > 0)
+            // 書き込みのないレンジの読み取り版は 0 のままで GC を止めない
+            assertEquals(0L, coordinator.minActiveReadRevision("right"))
+
+            cluster.left.runtime.propose(RaftCommand.Put(first, updated))
+            val newer = coordinator.begin()
+            // 保有中のトランザクションが複数あっても最小の版を返す
+            assertEquals(firstRevision, coordinator.minActiveReadRevision("left"))
+            assertTrue(newer.commit())
+
+            assertTrue(txn.commit())
+            assertNull(coordinator.minActiveReadRevision("left"))
+        } finally {
+            cluster.stop()
+        }
+    }
+
+    @Test
+    fun unguardedGcRejectsCompactedTransactionReads() = runTest {
+        // guard 未設定では active transaction の読み取り版が GC で失われ得る。
+        // getAt は明示的な例外で拒否する（再試行契約）。このテストはその契約の観察である。
+        val cluster = cluster()
+        try {
+            val coordinator = cluster.coordinator()
+            cluster.left.runtime.propose(RaftCommand.Put(first, old))
+            cluster.left.runtime.propose(RaftCommand.Put(first, updated))
+            val txn = coordinator.begin()
+            assertContentEquals(updated, txn.read(first))
+
+            // トランザクションが触らないキーで版を進め、GC で保有版より先に floor を進める
+            cluster.left.runtime.propose(RaftCommand.Put(second, old))
+            cluster.left.runtime.proposeCollectGarbage(retainRevisions = 0)
+            cluster.left.runtime.propose(RaftCommand.Put(second, updated))
+            cluster.left.runtime.proposeCollectGarbage(retainRevisions = 0)
+            assertFailsWith<IllegalArgumentException> { txn.read(first) }
         } finally {
             cluster.stop()
         }
