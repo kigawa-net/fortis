@@ -793,6 +793,34 @@ class KvTransactionCoordinatorTest {
         assertEquals(rightVersion, cluster.right.machine.versionOf(remote))
     }
 
+    @Test
+    fun drainForReconfigurationRecoversActiveAndAbortsOpen() = runTest {
+        val cluster = cluster()
+        val service = cluster.coordinator()
+        val abandoned = service.begin()
+        abandoned.write(first, old)
+        val txn = service.begin()
+        txn.write(first, updated)
+        txn.write(remote, updated)
+        cluster.journal.log.beforeAppend = { entry ->
+            if (entry.journalPhase() == JournalPhase.COMMIT_DECIDED) throw SimulatedCrash()
+        }
+        assertFailsWith<SimulatedCrash> { txn.commit() }
+        assertNull(cluster.left.machine.get(first))
+        assertNull(cluster.right.machine.get(remote))
+        cluster.journal.log.beforeAppend = {}
+
+        assertEquals(1, service.drainForReconfiguration())
+        assertEquals(KvTransactionRecord(txn.id, KvTransactionState.COMMITTED, true), service.record(txn.id))
+        assertEquals(KvTransactionRecord(abandoned.id, KvTransactionState.ABORTED, true), service.record(abandoned.id))
+        assertNull(service.activeRecord())
+        assertContentEquals(updated, cluster.left.machine.get(first))
+        assertContentEquals(updated, cluster.right.machine.get(remote))
+        assertNull(cluster.left.machine.get(second))
+        assertEquals(0, service.drainForReconfiguration())
+        assertFalse(abandoned.commit())
+    }
+
     private fun RaftLogEntry.journalPhase(): JournalPhase? {
         val batch = command as? RaftCommand.ConditionalBatch ?: return null
         val mutation = batch.request.mutations.first() as KvMutation.Put

@@ -88,6 +88,7 @@ QUIC は UDP なので kubelet から直接は確かめられません。TCP で
 | --- | --- | --- |
 | `fortis_raft_*` | counter / gauge | `RaftMetrics` の各値（`raft.` → `fortis_raft_`、カウンタは `_total` 付き）。`applied_entries` / `proposals_submitted` / `read_index_requests` / `snapshots_taken` / `snapshots_sent` / `snapshots_installed` / `compactions` / `leader_changes` / `current_term` / `commit_index` / `last_applied` / `current_role`（0=フォロワー、1=候補者、2=リーダー）/ `replication_lag` |
 | `fortis_kv_requests_total{kind,response}` | counter | KV API の要求数。`kind` は要求の型（`Submit` / `GetWithRevision` / `Scan` など）、`response` は応答の型（`Stored` / `Value` / `Error` など） |
+| `fortis_kv_errors_total{kind,code}` | counter | 型付きエラー（[KvResponse.Error](kv-api-protocol.md)）の応答数。`code` は `KvErrorCode`（`NOT_LEADER` / `UNAVAILABLE` / `DEADLINE_EXCEEDED` / `INVALID_ARGUMENT` / `UNAUTHENTICATED` / `PERMISSION_DENIED` / `PROTOCOL_VERSION_UNSUPPORTED` / `INTERNAL`）。エラーが無いときは family ごと出ない |
 | `fortis_kv_is_leader{range}` | gauge | このノードがそのレンジのリーダーなら `1` |
 | `fortis_kv_ready` | gauge | `/ready` が `200` のとき `1` |
 | `fortis_kv_info{node,ranges,value_engine,peers}` | gauge | 起動構成（常に `1`） |

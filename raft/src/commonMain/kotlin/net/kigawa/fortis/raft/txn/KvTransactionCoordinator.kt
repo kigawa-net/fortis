@@ -103,6 +103,29 @@ class KvTransactionCoordinator(
     }
 
     /**
+     * レンジ再構成の前に未確定トランザクションを片付ける。
+     *
+     * gate が指す確定処理は [recover] で確定まで進め、未着手の OPEN 記録はすべて ABORTED
+     * にする。削除済みの OPEN 記録は対象外とする。呼び出し側は、新しい [begin] を止めた
+     * 状態で全 coordinator インスタンスに対して呼ぶこと。
+     *
+     * @return この呼び出しで ABORTED にした OPEN 記録数。
+     */
+    suspend fun drainForReconfiguration(): Int {
+        var aborted = 0
+        while (true) {
+            recover()
+            val open = journal.entries().filter { it.phase == JournalPhase.OPEN }
+            if (open.isEmpty()) return aborted
+            for (entry in open) {
+                if (abort(entry.id) == KvTransactionState.ABORTED) {
+                    aborted += 1
+                }
+            }
+        }
+    }
+
+    /**
      * トランザクション記録を GC する。
      *
      * - 完了済み（COMMITTED / ABORTED）は新しい順に [retainCompleted] 件を状態照会用に残す。
