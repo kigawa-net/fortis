@@ -75,6 +75,36 @@ class ServerMetricsTest {
     }
 
     @Test
+    fun countsKvErrorsByCodeAndOmitsFamilyWithoutErrors() = runBlocking<Unit> {
+        val metrics = ServerMetrics("n1")
+        metrics.register("default")
+        val get = KvRequest.GetWithRevision("g1", byteArrayOf(1))
+        val submit = KvRequest.Submit("r1", KvConditionalBatch(emptyList(), listOf(KvMutation.Put(byteArrayOf(1), byteArrayOf(2)))))
+
+        // エラーが無ければ family ごと出ない
+        metrics.countRequest(get, KvResponse.Absent)
+        assertFalse(metrics.render({ true }, true).lines().any { it.startsWith("fortis_kv_errors_total") })
+
+        metrics.countRequest(get, KvResponse.Error(KvErrorCode.NOT_LEADER, "not the group leader"))
+        repeat(2) {
+            metrics.countRequest(submit, KvResponse.Error(KvErrorCode.PERMISSION_DENIED, "denied"))
+        }
+        // 型付きエラー以外は数えない
+        metrics.countRequest(get, KvResponse.Unavailable("quorum lost"))
+
+        val lines = metrics.render({ true }, true).lines()
+        assertTrue("# HELP fortis_kv_errors_total KV API の型付きエラー応答数（kind=要求の型、code=[KvErrorCode]。[KvResponse.Error] のみ）" in lines)
+        assertTrue("# TYPE fortis_kv_errors_total counter" in lines)
+        assertEquals(
+            listOf(
+                "fortis_kv_errors_total{kind=\"GetWithRevision\",code=\"NOT_LEADER\"} 1",
+                "fortis_kv_errors_total{kind=\"Submit\",code=\"PERMISSION_DENIED\"} 2",
+            ),
+            lines.filter { it.startsWith("fortis_kv_errors_total{") },
+        )
+    }
+
+    @Test
     fun prometheusTextEscapesLabelValuesAndHelp() {
         val text = PrometheusText.render(
             listOf(
