@@ -15,6 +15,7 @@ Fortis KV サーバ（単一ノード / 3 voter の HA / 複数レンジ）の�
 | `GET /ready`（TCP） | そのノードが**全レンジで**リーダーなら `200`、それ以外は `503`。フォロワーが `503` なのは正常 |
 | `GET /metrics`（TCP） | Prometheus text 形式。内容は [kv-server.md](kv-server.md) の「health probe」 |
 | ログ | 既定は WARN / ERROR のみ。`FORTIS_RAFT_LOG=true` で DEBUG まで出す（選挙・複製の切り分け用。流量に注意） |
+| 要求ログ | 既定は出さない。`FORTIS_REQUEST_LOG=true` で要求 1 件ごとに `kv request request_id=... response=... code=... duration_ms=...` を INFO で出す（流量に注意）。クライアントの `requestId` と突き合わせて、失敗した要求がサーバでどう扱われたかを追える。key / value は出さない |
 
 主要なシリーズと読み方:
 
@@ -199,7 +200,7 @@ voter かどうかを検証しない）。取り除いた `nodeId` を別のデ�
 | `PERMISSION_DENIED` | クライアント証明書の principal が `FORTIS_ALLOWED_PRINCIPALS` に無い |
 | `UNAUTHENTICATED` | クライアント証明書に `fortis://client/<principal>` SAN が無い、または複数ある |
 | `INVALID_ARGUMENT` | key / value / batch のサイズ上限（[kv-api-protocol.md](kv-api-protocol.md) 4.1）、レンジを跨ぐ batch、複数レンジに跨る `Scan`、形式の不正なカーソル |
-| `DigestMismatch` | 同じ `requestId` に別の内容を再利用した。`requestId` は内容ごとに新しくする |
+| `DigestMismatch` | 同じ `requestId` に別の内容を再利用した。`requestId` は内容ごとに新しくする。`FORTIS_REQUEST_LOG=true` なら同じ `requestId` の扱い（応答の型・コード・所要時間）がサーバログで追える |
 | `OutcomeUnknown` が続く | 過半数の喪失かディスク満杯、タイムアウトが短すぎる。同じ内容で再送し、`Lookup` で照合する |
 | `RevisionCompacted` / `RangeRevisionCompacted` | 指定 revision がスナップショット・圧縮で失われた。最新版で読み直す |
 | `Refused to start` で起動しない | 3.1 の表 |
@@ -212,4 +213,4 @@ voter かどうかを検証しない）。取り除いた `nodeId` を別のデ�
 - 証明書のホットリロード、失効（CRL / OCSP）なし（7 節）
 - トランザクション API（#24）はライブラリとしては実装済みだが、KV サーバからは使えない。レンジを跨ぐ一括更新は不可
 - Merkle エンジンのサーバはバックアップ CLI の対象外（走査を提供しない）
-- tracing は未実装
+- 分散 tracing（span の伝播）は未実装。要求単位の構造化ログ（`FORTIS_REQUEST_LOG`）で `requestId` による突き合わせのみ

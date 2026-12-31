@@ -11,7 +11,7 @@ import kotlin.time.Duration.Companion.seconds
  * KV サーバの起動設定。すべて環境変数から読む（コンテナ前提）。
  *
  * 必須: [dataDir] [nodeId] [tlsCertificatePath] [tlsPrivateKeyPath] [tlsCaPath] [allowedPrincipals]
- * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] [ranges] [metricsEnabled]
+ * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] [ranges] [metricsEnabled] [requestLogEnabled]
  * ほか Raft 関連
  *
  * 必須項目が欠けている場合は fail-closed で [IllegalArgumentException] を投げる。
@@ -50,6 +50,8 @@ data class ServerConfig(
     val ranges: List<KeyRange> = listOf(KeyRange(DEFAULT_RANGE_ID, null, null)),
     /** Prometheus text 形式のメトリクスを probe ポートの `GET /metrics` で出すか。既定は出す。 */
     val metricsEnabled: Boolean = true,
+    /** KV API の要求単位の構造化ログ（`FORTIS_REQUEST_LOG`）を出すか。流量が多いため既定は出さない。 */
+    val requestLogEnabled: Boolean = false,
 ) {
     companion object {
         const val DEFAULT_KV_HOST = "0.0.0.0"
@@ -131,6 +133,7 @@ data class ServerConfig(
                 electionTimeoutMax = electionMax,
                 heartbeatInterval = heartbeat,
                 metricsEnabled = env.flag("FORTIS_METRICS", true),
+                requestLogEnabled = env.flag("FORTIS_REQUEST_LOG", false),
             )
         }
 

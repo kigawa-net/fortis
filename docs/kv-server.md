@@ -44,6 +44,7 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 | `FORTIS_SNAPSHOT_INTERVAL_SECONDS` | | スナップショット間隔（既定 `300`） |
 | `FORTIS_PEERS` | | 自分以外の全 voter を `nodeId=host:port` のカンマ区切りで列挙。空（既定）は単一ノード |
 | `FORTIS_METRICS` | | probe ポートの `GET /metrics` を出すか（既定: 出す）。`false` / `0` / `off` で無効 |
+| `FORTIS_REQUEST_LOG` | | KV API の要求単位の構造化ログを出すか（既定: 出さない）。要求 1 件ごとに `kv request request_id=... kind=... response=... code=... duration_ms=... principal=...` を INFO で出す。`true` / `1` で有効。流量に注意。key / value は出さない |
 | `FORTIS_RANGES` | | 複数レンジ構成。`rangeId=startHex..endHex` のカンマ区切り（例: `left=..80,right=80..`）。先頭の start と末尾の end は省略可。隣接・重複・ギャップ・全域カバーを検証する。未指定なら全キー範囲を担う単一レンジ `default` |
 | `FORTIS_PEER_HOST` / `FORTIS_PEER_PORT` | | Raft ピア RPC の待ち受け（既定 `0.0.0.0:7444`、QUIC = UDP。KV とは別ポート） |
 | `FORTIS_RAFT_CONNECT_TIMEOUT_MS` | | ピア接続タイムアウト（既定 `5000`） |

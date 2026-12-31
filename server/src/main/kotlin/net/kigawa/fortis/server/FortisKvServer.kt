@@ -33,6 +33,7 @@ import net.kigawa.fortis.raft.kv.MultiRangeKvService
 import net.kigawa.fortis.raft.kv.NettyQuicKvServer
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
 import net.kigawa.fortis.raft.leader.LeaderNode
+import net.kigawa.fortis.raft.logging.LogLevel
 import net.kigawa.fortis.raft.log.FileRaftLog
 import net.kigawa.fortis.raft.node.CoroutineRaftTimer
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
@@ -332,10 +333,17 @@ class FortisKvServer private constructor(
                     serverMetrics.countRequest(request, response)
                     response
                 }
+                // 要求単位の構造化ログは FORTIS_REQUEST_LOG=true のときだけ。Raft ログとは別の
+                // ロガー名と水位にして、FORTIS_RAFT_LOG の既定（WARN 以上）に握りつぶされないようにする
+                val served: KvService = if (config.requestLogEnabled) {
+                    RequestLoggingKvService(counted, SystemRaftLogger("net.kigawa.fortis.kv", LogLevel.INFO))
+                } else {
+                    counted
+                }
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),
                     tls,
-                    counted,
+                    served,
                 )
                 kvServer.start()
                 val metricsProvider = if (config.metricsEnabled) {

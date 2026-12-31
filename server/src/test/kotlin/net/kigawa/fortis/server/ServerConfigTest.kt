@@ -175,6 +175,15 @@ class ServerConfigTest {
     }
 
     @Test
+    fun requestLogIsOffUnlessEnabled() {
+        assertFalse(ServerConfig.fromEnv(env()).requestLogEnabled)
+        assertTrue(ServerConfig.fromEnv(env("FORTIS_REQUEST_LOG" to "true")).requestLogEnabled)
+        assertTrue(ServerConfig.fromEnv(env("FORTIS_REQUEST_LOG" to "1")).requestLogEnabled)
+        assertFalse(ServerConfig.fromEnv(env("FORTIS_REQUEST_LOG" to "false")).requestLogEnabled)
+        assertFailsWith<IllegalArgumentException> { ServerConfig.fromEnv(env("FORTIS_REQUEST_LOG" to "maybe")) }
+    }
+
+    @Test
     fun metricsAreServedUnlessDisabled() {
         assertTrue(ServerConfig.fromEnv(env()).metricsEnabled)
         assertTrue(ServerConfig.fromEnv(env("FORTIS_METRICS" to "on")).metricsEnabled)
