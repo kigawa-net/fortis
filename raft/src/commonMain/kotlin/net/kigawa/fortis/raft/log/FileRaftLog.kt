@@ -8,6 +8,8 @@ import net.kigawa.fortis.io.fs.openRead
 import net.kigawa.fortis.io.fs.openWrite
 import net.kigawa.fortis.raft.log.codec.RaftLogCodec
 import net.kigawa.fortis.raft.log.codec.RaftLogDecodeResult
+import net.kigawa.fortis.raft.metrics.FortisMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 
 import net.kigawa.fortis.raft.snapshot.SnapshotMetadata
 import net.kigawa.fortis.raft.snapshot.replaceSnapshotFile
@@ -20,6 +22,7 @@ class FileRaftLog private constructor(
     private val index: MutableMap<Long, RaftLogIndexEntry>,
     private var fileSize: Long,
     private var base: SnapshotMetadata? = null,
+    private val metrics: FortisMetrics? = null,
 ) : RaftLog {
     private val mutex = Mutex()
     private var publicationFailed = false
@@ -119,6 +122,10 @@ class FileRaftLog private constructor(
         }
         index[entry.index] = RaftLogIndexEntry(offset, bytes.size)
         fileSize += bytes.size
+        metrics?.incrementCounter(RaftMetrics.LOG_ENTRIES_APPENDED)
+        metrics?.incrementCounter(RaftMetrics.LOG_BYTES_WRITTEN, bytes.size.toLong())
+        metrics?.incrementCounter(RaftMetrics.LOG_FSYNCS)
+        Unit
     }
 
     override suspend fun truncateFrom(index: Long) = mutex.withLock {
@@ -134,6 +141,9 @@ class FileRaftLog private constructor(
             this.index.remove(removedIndex)
         }
         fileSize = firstRemoved.offset
+        metrics?.incrementCounter(RaftMetrics.LOG_TRUNCATIONS)
+        metrics?.incrementCounter(RaftMetrics.LOG_FSYNCS)
+        Unit
     }
 
     private suspend fun readExact(offset: Long, length: Int): ByteArray {
@@ -174,10 +184,11 @@ class FileRaftLog private constructor(
         suspend fun open(
             file: FortisFile,
             codec: RaftLogCodec = RaftLogCodec(),
+            metrics: FortisMetrics? = null,
         ): FileRaftLog {
             val data = readAll(file) ?: run {
                 file.openWrite(isCreate = true) { output -> output.sync() }
-                return FileRaftLog(file, codec, mutableMapOf(), 0)
+                return FileRaftLog(file, codec, mutableMapOf(), 0, metrics = metrics)
             }
             val index = linkedMapOf<Long, RaftLogIndexEntry>()
             var base: SnapshotMetadata? = null
@@ -227,7 +238,7 @@ class FileRaftLog private constructor(
                 }
             }
             if (base != null) syncSnapshotFile(file)
-            return FileRaftLog(file, codec, index, offset.toLong(), base)
+            return FileRaftLog(file, codec, index, offset.toLong(), base, metrics)
         }
 
         private suspend fun readAll(file: FortisFile): ByteArray? {

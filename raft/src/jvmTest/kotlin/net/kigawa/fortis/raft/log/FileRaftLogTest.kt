@@ -10,6 +10,8 @@ import net.kigawa.fortis.io.fs.FortisFile
 import net.kigawa.fortis.io.fs.FsPath
 import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.log.codec.RaftLogCodec
+import net.kigawa.fortis.raft.metrics.InMemoryMetrics
+import net.kigawa.fortis.raft.metrics.RaftMetrics
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -172,6 +174,31 @@ class FileRaftLogTest {
         }
     }
 
+    @Test
+    fun appendAndTruncateCountLogMetrics() = runTest {
+        withLogPath { path ->
+            val metrics = InMemoryMetrics()
+            val log = open(path, metrics)
+            val entries = listOf(put(1, 1), put(2, 1))
+            for (entry in entries) log.append(entry)
+
+            var snapshot = metrics.snapshot()
+            assertEquals(2L, snapshot.counters[RaftMetrics.LOG_ENTRIES_APPENDED])
+            assertEquals(
+                entries.sumOf { codec.encode(it).size.toLong() },
+                snapshot.counters[RaftMetrics.LOG_BYTES_WRITTEN],
+            )
+            assertEquals(2L, snapshot.counters[RaftMetrics.LOG_FSYNCS])
+            assertNull(snapshot.counters[RaftMetrics.LOG_TRUNCATIONS])
+
+            log.truncateFrom(2)
+
+            snapshot = metrics.snapshot()
+            assertEquals(1L, snapshot.counters[RaftMetrics.LOG_TRUNCATIONS])
+            assertEquals(3L, snapshot.counters[RaftMetrics.LOG_FSYNCS])
+        }
+    }
+
     private suspend fun logWithEntries(path: Path, count: Int): FileRaftLog {
         val log = open(path)
         for (index in 1L..count.toLong()) {
@@ -192,8 +219,8 @@ class FileRaftLogTest {
         RaftCommand.Delete(byteArrayOf(index.toByte())),
     )
 
-    private suspend fun open(path: Path): FileRaftLog =
-        FileRaftLog.open(path.toFortisFile(), codec)
+    private suspend fun open(path: Path, metrics: InMemoryMetrics? = null): FileRaftLog =
+        FileRaftLog.open(path.toFortisFile(), codec, metrics)
 
     private suspend fun write(path: Path, bytes: ByteArray) {
         withContext(Dispatchers.IO) { Files.write(path, bytes) }

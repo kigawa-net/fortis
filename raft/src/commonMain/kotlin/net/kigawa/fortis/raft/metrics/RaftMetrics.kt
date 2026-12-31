@@ -50,6 +50,18 @@ object RaftMetrics {
     /** 新リーダー就任の回数（カウンタ）。 */
     const val LEADER_CHANGES = "raft.leader_changes"
 
+    /** 追記したログエントリ数（カウンタ）。 */
+    const val LOG_ENTRIES_APPENDED = "raft.log_entries_appended"
+
+    /** ログへ書き込んだバイト数（カウンタ）。 */
+    const val LOG_BYTES_WRITTEN = "raft.log_bytes_written"
+
+    /** ログの fsync 実行回数（カウンタ）。 */
+    const val LOG_FSYNCS = "raft.log_fsyncs"
+
+    /** ログの切り詰め回数（カウンタ）。 */
+    const val LOG_TRUNCATIONS = "raft.log_truncations"
+
     /** リーダーから見たフォロワーの最大複製遅延（ゲージ）。 */
     const val REPLICATION_LAG = "raft.replication_lag"
 
