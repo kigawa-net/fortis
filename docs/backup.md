@@ -1,6 +1,7 @@
 # バックアップ / リストア（`backup` モジュール）
 
 フルスキャンでダンプを取り、空のサーバに書き戻す CLI。サーバを止めない。
+単一レンジ・複数レンジ（`FORTIS_RANGES`）のどちらのサーバにも対応する。
 mTLS と revision 固定 scan の契約は [kv-api-protocol.md](kv-api-protocol.md) と
 [revision-scan-contract.md](revision-scan-contract.md) を参照。
 
@@ -38,22 +39,30 @@ FORTIS_NODES=kv-server=fortis-test:7443 ... FORTIS_BACKUP_INPUT=/backup/fortis-2
 
 ## ダンプ形式 `fortis-backup/1`（JSON Lines、UTF-8）
 
-- 1 行目: ヘッダ（`format`・`mode: full`・ダンプ開始時の revision・nodeId・作成時刻・件数）
+- 1 行目: ヘッダ（`format`・`mode: full`・ダンプ開始時の revision・nodeId・作成時刻・件数）。
+  複数レンジのサーバから取ったダンプは `revisions`（レンジ別の固定版）も持つ。このとき
+  `revision` はその最大値。単一レンジのダンプは `revisions` 無しで、旧 CLI が書いた形と同じ
 - 中間行: エントリ（key / value は base64、revision は取得時の版）
 - 最終行: 完了マーカー（`complete: true` と件数。無いものは不完全とみなす）
 
 revision は取得時の版の記録であり、リストアで再現はされない（新しい版で書き直す）。
 値のバイト列が一致することが保証の内容。読み込み時は形式・件数・完了マーカー・
-key/value の上限（key `1..1024` B、value `<= 1MiB`）・revision の範囲を検証する。
+key/value の上限（key `1..1024` B、value `<= 1MiB`）・revision の範囲を検証する
+（`revisions` があるときは `revision` がその最大値であることも検証する）。
 
 ## 挙動
 
-- **backup**: 1 ページ目で版を固定（`readRevision = 0` は最新版に固定する指定）し、
-  以降のページはその版を指定して走査する。書き出したファイルは即座に読み直して検証する。
-  版がページ間で動いたら失敗させる（再実行する）。
+- **backup**: まず `RangeScan` で走査する（複数レンジ構成に対応。単一レンジのサーバは既定レンジ
+  `default` で応答する）。版はレンジごとに固定され、カーソルが運ぶので、ページ間で版や
+  レンジ構成が動いたら失敗させる（再実行する）。`RangeScan` を提供しない旧サーバだけ
+  単一レンジの `Scan` に落ちる。Merkle エンジン（`FORTIS_VALUE_ENGINE=merkle`）のサーバは
+  どちらの走査も提供しないため、バックアップ CLI の対象外。
 - **restore**: 条件なし Put のみで書き戻す（受付記録は作り直す）。requestId は決定的
-  （`restore-<batchIndex>`、1 batch 最大 64 件）なので、失敗時の再実行は受付記録の照合で
-  安全に再開できる。終了後に全キーを読み直して値を照合する（版は比較しない）。
+  （`restore-<batchIndex>`、1 batch 最大 64 件。レンジを跨いで `INVALID_ARGUMENT` になった
+  batch は半分ずつ `restore-<batchIndex>-a/b` に分割する）なので、失敗時の再実行は受付記録の照合で
+  安全に再開できる。**同じダンプと同じレンジ構成**に対して再実行すること（構成を変えると
+  分割位置が変わり、同じ requestId に別の内容が届いて `DigestMismatch` になる）。
+  終了後に全キーを読み直して値を照合する（版は比較しない）。
 - どちらもネットワーク越しの読み書きのみで、サーバは止めない。
 
 ## k8s へのデプロイ

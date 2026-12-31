@@ -32,7 +32,10 @@ fun main(args: Array<String>) {
         when (args[0]) {
             "backup" -> {
                 val summary = BackupRunner.run(config)
-                println("BACKUP_OK path=${summary.path} revision=${summary.revision} keys=${summary.keys} pages=${summary.pages}")
+                println(
+                    "BACKUP_OK path=${summary.path} revision=${summary.revision} keys=${summary.keys} pages=${summary.pages}" +
+                        if (summary.ranges.isEmpty()) "" else " ranges=${summary.ranges.joinToString(",")}",
+                )
             }
             else -> {
                 val summary = RestoreRunner.run(config)

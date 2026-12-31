@@ -19,6 +19,10 @@ import kotlinx.serialization.json.Json
  *
  * revision は「取得時の版」の記録であり、リストアで再現される保証はない
  * （リストアは新しい版で書き直す）。値のバイト列が一致することが保証の内容。
+ *
+ * 複数レンジのサーバからは [revisions] にレンジ別の固定版を記録する（このとき
+ * [revision] はその最大値）。単一レンジの Scan で取ったダンプは空のままで、旧 CLI との
+ * 互換を保つ（旧 CLI が書いた `revisions` 無しのダンプもそのまま読める）。
  */
 @Serializable
 data class BackupHeader(
@@ -28,6 +32,8 @@ data class BackupHeader(
     val nodeId: String,
     val createdAt: String,
     val count: Int,
+    /** レンジ別の固定版。単一レンジの Scan で取ったダンプでは空。 */
+    val revisions: Map<String, Long> = emptyMap(),
 )
 
 @Serializable
@@ -88,6 +94,15 @@ fun readBackup(path: Path): BackupFile {
     }
     require(footer.count == header.count) {
         "backup footer count ${footer.count} does not match header ${header.count}: $path"
+    }
+    for ((rangeId, pinned) in header.revisions) {
+        require(rangeId.isNotBlank()) { "header has an empty rangeId in revisions: $path" }
+        require(pinned >= 0) { "header has a negative revision for range $rangeId: $path" }
+    }
+    if (header.revisions.isNotEmpty()) {
+        require(header.revision == header.revisions.values.max()) {
+            "header revision ${header.revision} is not the max of revisions ${header.revisions}: $path"
+        }
     }
     for ((index, entry) in entries.withIndex()) {
         val key = entry.key.fromBase64()
