@@ -1,0 +1,65 @@
+# ベースライン計測（benchmark）
+
+issue #58 の最小スライス。単一 Raft Group の KV API について、再実行可能なランナーと
+機械可読な成果物（JSON）を提供する。**この成果物から SLO を導かない。** 数値は記録した
+環境とセットでしか意味を持たない。
+
+## 実行方法
+
+```console
+$ ./gradlew :benchmark:run --args="--ops 2000 --concurrency 4 --value-bytes 1024 --keys 1024 --output bench-result.json"
+```
+
+| 引数 | 既定 | 内容 |
+| --- | --- | --- |
+| `--config` | 全部 | `memory` か `file-log` を指定して 1 構成だけ計測する |
+| `--ops` | 2000 | 1 フェーズの測定対象操作数 |
+| `--concurrency` | 4 | 並列フェーズのワーカー数 |
+| `--value-bytes` | 1024 | PUT する値のバイト数 |
+| `--keys` | 1024 | 使用するキー数（この個数で輪番する。キーを無制限に増やさない） |
+| `--warmup` | 64 | 測定前に捨てる操作数（成果物には件数だけ記録） |
+| `--output` | 無し | JSON の書き出し先。未指定なら標準出力だけ |
+| `--commit-sha` | 環境変数 / git | 記録するコミット SHA。`FORTIS_BENCHMARK_COMMIT_SHA` → `git rev-parse HEAD` の順で決める |
+
+結果は常に標準出力にも JSON で出る。CI では `:benchmark:test` のスモーク
+（小規模パラメータでランナーが完了し成果物の形式を満たすこと）だけを検証する。
+
+## 構成の定義
+
+| 構成 | Raft ログ | term/vote | KV エンジン | 意味 |
+| --- | --- | --- | --- | --- |
+| `memory` | メモリ | メモリ | メモリ | 同期 I/O の影響が無い、この API の上限に近い値 |
+| `file-log` | 1 提案ごとに fsync | 1 保存ごとに fsync | メモリ | 耐久ログ込みの単一ノード値。KV エンジンは耐久でない |
+
+2 つの構成は**別々の実行として**出力され、混ぜて比較しない。`file-log` は耐久 KV エンジン
+（Merkle / MVCC のディスク書き込み）を含まない点に注意。3 voter・WAN・耐久エンジンの計測は
+未対応で、issue #58 の残りを受入とする。
+
+## 計測フェーズ
+
+`sequential_put` / `concurrent_put` / `sequential_get` / `concurrent_get` の 4 フェーズ。
+PUT は条件無し batch（1 ミューテーション）、GET は ReadIndex による線形化可能読み取り。
+レイテンシは KV API（`SingleGroupKvService.handle`）の壁時計時間で、p50 / p95 / p99 / max
+（nearest-rank、ミリ秒小数 3 桁）とスループット（ops/sec）を出す。
+
+## 成果物のスキーマ
+
+| フィールド | 内容 |
+| --- | --- |
+| `config` / `started_at` | 構成 ID と実行開始時刻（UTC） |
+| `jvm_version` / `os` / `available_cores` | 実行環境。記録時にハードウェアと FS / PV も併記すること |
+| `payload_bytes` / `distinct_keys` / `ops_per_phase` / `warmup_ops` / `concurrency` | 負荷の形状 |
+| `commit_sha` | 計測対象のコミット |
+| `notes` | 構成の解釈に関する固定文言 |
+| `phases[]` | `name` / `ops` / `errors` / `concurrency` / `p50_ms` / `p95_ms` / `p99_ms` / `max_ms` / `ops_per_sec` |
+
+## baseline の記録テンプレート
+
+数値は例示ではない（実測値をここに書くときは、環境を必ずセットで記録する）。
+
+| 日付 | commit | 構成 | 環境 | payload | phase | p50 | p95 | p99 | ops/sec |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| | | memory / file-log | （CPU・メモリ・FS・PV） | | | | | | |
+
+回帰のしきい値は baseline のレビュー後に決める（issue #58 の受入）。この文書に
+しきい値を先に書かない。

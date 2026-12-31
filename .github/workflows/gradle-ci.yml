@@ -23,8 +23,8 @@ jobs:
           java-version: "25"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-      - name: Run JVM tests
-        run: ./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test :backup:test --console=plain
+      - name: Run JVM tests (Forgejo / GitHub Actions 両方で同じ内容)
+        run: ./gradlew :io:jvmTest :storage-engine:jvmTest :raft:jvmTest :server:test :backup:test :benchmark:test --console=plain
       - name: Upload test reports on failure
         if: failure()
         uses: actions/upload-artifact@v4
