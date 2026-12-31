@@ -1,9 +1,11 @@
 package net.kigawa.fortis.raft.scan
 
+import net.kigawa.fortis.raft.sharding.GroupVersion
 import net.kigawa.fortis.raft.sharding.KeyOrder
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RaftGroupManager
 import net.kigawa.fortis.raft.sharding.RangeFixedScanResult
+import net.kigawa.fortis.raft.sharding.RangeId
 import net.kigawa.fortis.raft.sharding.RangeScanSlice
 import net.kigawa.fortis.raft.sharding.RangeResponse
 import net.kigawa.fortis.raft.sharding.RedirectResponse
@@ -58,6 +60,9 @@ class RangeScanEntry(
     val key: ByteArray = key.copyOf()
     val value: ByteArray = value.copyOf()
 
+    /** このエントリの跨レンジ比較可能な版。キー順とは独立した安定した全順序を与える。 */
+    fun groupVersion(): GroupVersion = GroupVersion(RangeId(rangeId), revision)
+
     override fun equals(other: Any?): Boolean =
         other is RangeScanEntry && key.contentEquals(other.key) && value.contentEquals(other.value) &&
             revision == other.revision && rangeId == other.rangeId
@@ -72,6 +77,11 @@ class RangeScanEntry(
 
     override fun toString(): String =
         "RangeScanEntry(rangeId='$rangeId', revision=$revision, keySize=${key.size}, valueSize=${value.size})"
+
+    companion object {
+        /** エントリを跨レンジ比較可能な版（[groupVersion]）の安定した全順序で並べる比較関数。 */
+        val stableGroupVersionOrder: Comparator<RangeScanEntry> = compareBy { it.groupVersion() }
+    }
 }
 
 sealed interface RangeScanResult {
