@@ -40,7 +40,9 @@ KV サーバ（`FORTIS_VALUE_ENGINE=mvcc`）の履歴は Raft ログとスナッ
   メモリ実装と同じ（履歴・floor・発行済み版・pin・予約）を保持し、適用を tail に追記する。
   読み取りコストはメモリ実装と変わらない。共通ロジックの抽出は実装段階 2 以降で判断する
 - ファイルはレンジごとの名前空間に置く（既存の `GroupStorageNamespace` に従い
-  `ranges/<rangeId>/mvcc/`）。`base`（checkpoint）と `tail-<seq>`（追記 WAL）を持つ
+  `ranges/<rangeId>/mvcc/`）。固定名の `base`（checkpoint）と `tail`（追記 WAL）を持ち、
+  それぞれのヘッダに generation を記録する（io/fs にディレクトリ列挙がないため連番ファイル
+  ではなく固定名 + 世代で整合を取る）
 - 受付記録（`RequestReceiptLedger`）は状態機械層の責務であり、スナップショットに含まれる。
   エンジン層のファイルは履歴・floor・発行済み版・未確定予約のみを扱う
 
@@ -67,7 +69,10 @@ record: kind:u8 | version:i64(BE) | keyLen:u16 | key | valueLen:i32(BE) | value 
 - `FLOOR` レコードは sync する（floor を先に durable にしてから物理削除をする）
 - スタンドアロン（Raft 管理外）では sync ポリシーを builder で選ぶ。既定は書き込みごと sync。
   ローカル timestamp は復元した `issuedTimestamp` から継続する
-- tail は容量閾値でローテーションする（`tail-<seq>` を進め、base 更新後に古い tail を削除）
+- base 書き直し（`rewriteBase`）の契機は (a) スナップショット publish、(b) tail 容量閾値。
+  手順は「base を一時ファイル → sync → 読み戻し検証 → 原子的置換 → 親 dir sync」の後に
+  「tail を次世代の空 header で原子的置換」の順で行う。復旧時に tail の generation が base より
+  古ければ「base 置換後の中断」とみなして tail を破棄する（§7。段階 1 で実装済み）
 
 ## 6. compaction（floor）と物理削除
 
@@ -86,12 +91,13 @@ record: kind:u8 | version:i64(BE) | keyLen:u16 | key | valueLen:i32(BE) | value 
 起動時（`FileMvccStorageEngine.open`）は次の順で決定論的に復元する。破損は例外とし、
 empty state に暗黙変換しない。
 
-1. base があれば空エンジンへ `restoreCheckpoint`（旧プロセスの pin は破棄、
-   未確定予約は stale）。なければ空から開始
-2. tail を version 順に再生する。`PUT` / `DELETE` は `version <= 復元済み最大 version` の
-   適用を無視する（同じ log index は同じ内容であることが Raft の不変条件なので冪等）。
-   `FLOOR` は floor を引き上げる
-3. スナップショットが存在する場合は Raft 側の復元が優先される: スナップショットの
+1. base があれば復元する（旧プロセスの pin は破棄）。なければ空から開始
+2. tail を再生する。tail の generation が base より古ければ「base 置換後の中断」とみなして
+   tail を破棄し、新しければ破損として例外にする。base と同世代なら連続再生し、
+   引き裂かれた末尾レコードは切り捨てる（段階 1 で実装済み）。
+   Raft 管理下（段階 3）では `version <= 復元済み最大 version` の適用を無視する冪等性で
+   二重適用を防ぐ（同じ log index は同じ内容であることが Raft の不変条件）
+3. スナップショットが存在する場合は（段階 3 で実装） Raft 側の復元が優先される: スナップショットの
    `lastIncludedIndex` が engine の復元済み最大 version 以上なら、スナップショットで
    エンジンを置き換えた後に tail を破棄する（InstallSnapshot と同じ意味論）。
    逆に engine がスナップショットより新しければ engine の状態を維持し、Raft ログの
