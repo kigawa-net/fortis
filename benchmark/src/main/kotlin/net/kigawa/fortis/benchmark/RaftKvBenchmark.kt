@@ -17,6 +17,7 @@ import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.kv.KvService
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
+import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.FileRaftLog
 import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
@@ -31,18 +32,25 @@ import kotlin.math.roundToLong
 /**
  * 単一 Raft Group の KV API ベースライン計測ランナー（issue #58 の最小スライス）。
  *
- * 2 つの構成を**別々の実行として**計測し、混ぜて比較しない:
- * - `memory` : ログ・永続状態・KV エンジンがすべてメモリ（同期 I/O の影響が無い上限に近い値）
- * - `file-log` : Raft ログと term/vote だけ 1 提案ごとにディスクへ fsync する構成。KV エンジンはメモリ
+ * 構成ごとに**別々の実行として**計測し、混ぜて比較しない:
+ * - `memory` / `file-log` : 単一 voter。後者は Raft ログと term/vote だけ 1 提案ごとに fsync する
+ * - `memory-3voter` / `file-log-3voter` : 同一プロセス内の 3 voter（[LocalRaftTransport]）。
+ *   過半数の承認で確定する**本物の合意パス**を、ネットワーク（QUIC）を介さずに計測する
  *
- * 計測は KV API（[SingleGroupKvService.handle]）越しに行う。3 voter・WAN・耐久 KV エンジンの
- * 計測と SLO の決定はこのランナーの対象外（docs/benchmark.md を参照）。
+ * いずれも KV エンジンはメモリ。タイマーは動かさず、選挙は 1 回だけ手動で起こす
+ * （ハートビート無し）。WAN・QUIC・耐久 KV エンジンの計測と SLO の決定は対象外（docs/benchmark.md）。
  */
 object RaftKvBenchmark {
-    /** 計測構成。 */
-    enum class Config(val id: String) {
-        MEMORY("memory"),
-        FILE_LOG("file-log"),
+    /** 計測構成。[voters] と [durableLog] は成果物にも載せる。 */
+    enum class Config(
+        val id: String,
+        val voters: Int,
+        val durableLog: Boolean,
+    ) {
+        MEMORY("memory", voters = 1, durableLog = false),
+        FILE_LOG("file-log", voters = 1, durableLog = true),
+        MEMORY_3_VOTER("memory-3voter", voters = 3, durableLog = false),
+        FILE_LOG_3_VOTER("file-log-3voter", voters = 3, durableLog = true),
         ;
 
         companion object {
@@ -66,6 +74,8 @@ object RaftKvBenchmark {
     /** 実行環境と結果をまとめた機械可読な成果物。 */
     data class Report(
         val config: String,
+        val voters: Int,
+        val durableLog: Boolean,
         val startedAt: String,
         val jvmVersion: String,
         val osName: String,
@@ -75,13 +85,14 @@ object RaftKvBenchmark {
         val opsPerPhase: Int,
         val warmupOps: Int,
         val commitSha: String,
+        val workdirRoot: String,
         val notes: List<String>,
         val phases: List<PhaseResult>,
     )
 
     private const val PRINCIPAL = "benchmark"
 
-    /** 実行する。 */
+    /** 実行する。[workdirRoot] を渡すとその下に構成ごとの作業ディレクトリを作る（既定はシステムの一時領域）。 */
     suspend fun run(
         configs: List<Config>,
         opsPerPhase: Int,
@@ -90,17 +101,24 @@ object RaftKvBenchmark {
         distinctKeys: Int,
         warmupOps: Int,
         commitSha: String,
+        workdirRoot: Path? = null,
     ): List<Report> {
         require(opsPerPhase > 0) { "ops must be positive" }
         require(concurrency > 0) { "concurrency must be positive" }
         require(valueBytes > 0) { "value-bytes must be positive" }
         require(distinctKeys > 0) { "keys must be positive" }
+        workdirRoot?.let { Files.createDirectories(it) }
+        val workdirLabel = workdirRoot?.toAbsolutePath().toString() ?: "system temp"
         return configs.map { config ->
-            // memory 構成ではディスクを使わない。file-log 構成だけが workdir に log / state を書く
-            val workdir = Files.createTempDirectory("fortis-benchmark-${config.id}-")
-            val benchmark = SingleNodeBenchmark.open(config, workdir, valueBytes, distinctKeys)
+            // ログを永続化する構成だけが workdir に log / state を書く
+            val workdir = if (workdirRoot == null) {
+                Files.createTempDirectory("fortis-benchmark-${config.id}-")
+            } else {
+                Files.createTempDirectory(workdirRoot, "fortis-benchmark-${config.id}-")
+            }
+            val benchmark = BenchmarkGroup.open(config, workdir, valueBytes, distinctKeys)
             try {
-                runPhases(benchmark, config, opsPerPhase, concurrency, warmupOps, commitSha)
+                runPhases(benchmark, config, opsPerPhase, concurrency, warmupOps, commitSha, workdirLabel)
             } finally {
                 benchmark.close()
                 Files.walk(workdir).use { paths ->
@@ -111,12 +129,13 @@ object RaftKvBenchmark {
     }
 
     private suspend fun runPhases(
-        benchmark: SingleNodeBenchmark,
+        benchmark: BenchmarkGroup,
         config: Config,
         opsPerPhase: Int,
         concurrency: Int,
         warmupOps: Int,
         commitSha: String,
+        workdirRoot: String,
     ): Report {
         // 慣らし運転: 測定対象外（JIT と内部状態の慣らし）
         repeat(warmupOps) { index -> benchmark.put("warmup", index) }
@@ -129,6 +148,8 @@ object RaftKvBenchmark {
         )
         return Report(
             config = config.id,
+            voters = config.voters,
+            durableLog = config.durableLog,
             startedAt = java.time.Instant.now().toString(),
             jvmVersion = System.getProperty("java.version"),
             osName = "${System.getProperty("os.name")}/${System.getProperty("os.arch")}",
@@ -138,13 +159,25 @@ object RaftKvBenchmark {
             opsPerPhase = opsPerPhase,
             warmupOps = warmupOps,
             commitSha = commitSha,
-            notes = listOf(
-                "single voter, single group; the KV engine stays in memory in every config",
-                "file-log fsyncs the raft log and term/vote per proposal; the value engine is not durable",
-                "no SLO is derived from this artifact; record the environment together with results",
-            ),
+            workdirRoot = workdirRoot,
+            notes = notesFor(config),
             phases = phases,
         )
+    }
+
+    /** 構成の解釈に必要な固定文言。数値は構成間で比較しない方針もここに書く。 */
+    private fun notesFor(config: Config): List<String> = buildList {
+        add("single group, ${config.voters} voter(s); the KV engine stays in memory in every config")
+        if (config.durableLog) {
+            add("the raft log and term/vote are fsynced on every append and vote; the value engine is not durable")
+        } else {
+            add("the raft log and term/vote are not persisted; no fsync is involved")
+        }
+        if (config.voters > 1) {
+            add("voters run in one process over LocalRaftTransport: quorum agreement without QUIC or a network")
+            add("timers are not driven: one manual election, no heartbeats, followers never time out")
+        }
+        add("no SLO is derived from this artifact; record the environment together with results")
     }
 
     private suspend fun runPhase(
@@ -204,13 +237,14 @@ object RaftKvBenchmark {
         return sortedNanos[position.coerceIn(0, sortedNanos.lastIndex)] / 1_000_000.0
     }
 
-    /** 1 構成 1 実行のベンチマーク対象。使い終わったら [close] で Raft を停止する。 */
-    class SingleNodeBenchmark private constructor(
-        private val runtime: RaftRuntime,
+    /** 1 構成 1 実行のベンチマーク対象。要求は先頭ノード（リーダー）へ送る。使い終わったら [close] で Raft を停止する。 */
+    class BenchmarkGroup private constructor(
+        private val runtimes: List<RaftRuntime>,
+        leader: RaftRuntime,
         val valueBytes: Int,
         val distinctKeys: Int,
     ) {
-        private val service = SingleGroupKvService(runtime)
+        private val service = SingleGroupKvService(leader)
         private val payload = ByteArray(valueBytes) { (it % 251).toByte() }
 
         suspend fun put(tag: String, index: Int): KvResponse {
@@ -230,37 +264,63 @@ object RaftKvBenchmark {
         }
 
         suspend fun close() {
-            runtime.stop()
+            runtimes.forEach { it.stop() }
         }
 
         companion object {
-            /** 構成に応じて単一 voter の Raft Group を組み、即座にリーダーにする。`file-log` 構成は [workdir] に log と state を書く。 */
+            /**
+             * 構成に応じて Raft Group を組み、先頭ノードをリーダーにする。
+             * ログを永続化する構成は [workdir] のノード別ディレクトリに log と state を書く。
+             * タイマーは動かさず、選挙は先頭ノードの [RaftRuntime.onElectionTimeout] を 1 回だけ呼んで決める。
+             */
             suspend fun open(
                 config: Config,
                 workdir: Path,
                 valueBytes: Int,
                 distinctKeys: Int,
-            ): SingleNodeBenchmark {
-                val (log, store) = when (config) {
-                    Config.MEMORY -> MemoryRaftLog() to MemoryRaftPersistentStateStore(RaftPersistentState(0))
-                    Config.FILE_LOG -> FileRaftLog.open(workdir.resolve("raft.log").toFortisFile()) to
-                        FileRaftPersistentStateStore(workdir.resolve("raft.state").toFortisFile())
+            ): BenchmarkGroup {
+                val transport = LocalRaftTransport()
+                val nodeIds = (1..config.voters).map { "bench-$it" }
+                val context = CoroutineScope(Dispatchers.Default + SupervisorJob()).coroutineContext
+                val runtimes = nodeIds.map { nodeId ->
+                    buildRuntime(config, nodeId, nodeIds, workdir, transport, context)
+                }
+                // 全ノードの生成後に登録する（転送先は実行中の runtime を参照するため）
+                nodeIds.zip(runtimes).forEach { (nodeId, runtime) -> transport.register(nodeId, runtime) }
+                runtimes.forEach { it.start() }
+                val leader = runtimes.first()
+                leader.onElectionTimeout()
+                check(leader.currentNode is LeaderNode) {
+                    "leader election did not complete for ${config.id}: ${leader.currentNode}"
+                }
+                return BenchmarkGroup(runtimes, leader, valueBytes, distinctKeys)
+            }
+
+            private suspend fun buildRuntime(
+                config: Config,
+                nodeId: String,
+                nodeIds: List<String>,
+                workdir: Path,
+                transport: LocalRaftTransport,
+                context: kotlin.coroutines.CoroutineContext,
+            ): RaftRuntime {
+                val nodeDir = workdir.resolve(nodeId).also { Files.createDirectories(it) }
+                val (log, store) = if (config.durableLog) {
+                    FileRaftLog.open(nodeDir.resolve("raft.log").toFortisFile()) to
+                        FileRaftPersistentStateStore(nodeDir.resolve("raft.state").toFortisFile())
+                } else {
+                    MemoryRaftLog() to MemoryRaftPersistentStateStore(RaftPersistentState(0))
                 }
                 val machine = StorageEngineStateMachine(MemoryMvccStorageEngine())
                 val node = RaftNodeBuilder(
-                    nodeId = "bench-1",
-                    peerIds = emptySet(),
+                    nodeId = nodeId,
+                    peerIds = nodeIds.filter { it != nodeId }.toSet(),
                     persistentStateStore = store,
                     volatileState = RaftVolatileState(),
                     log = log,
                     stateMachine = machine,
                 ).build()
-                val context = CoroutineScope(Dispatchers.Default + SupervisorJob()).coroutineContext
-                val runtime = RaftRuntime(node, LocalRaftTransport(), context)
-                runtime.start()
-                // 単一 voter なので即座に選挙を決めてリーダーにする
-                runtime.onElectionTimeout()
-                return SingleNodeBenchmark(runtime, valueBytes, distinctKeys)
+                return RaftRuntime(node, transport, context)
             }
         }
     }

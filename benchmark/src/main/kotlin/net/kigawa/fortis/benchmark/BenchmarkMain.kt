@@ -32,6 +32,7 @@ suspend fun main(args: Array<String>) {
         distinctKeys = options.keys,
         warmupOps = options.warmup,
         commitSha = commitSha,
+        workdirRoot = options.workdir?.let { Paths.get(it) },
     )
     val json = BenchmarkJson.render(reports)
     print(json)
@@ -50,6 +51,7 @@ private data class Options(
     val warmup: Int = 64,
     val output: String? = null,
     val commitSha: String? = null,
+    val workdir: String? = null,
 )
 
 private fun parseArgs(args: Array<String>): Options {
@@ -69,6 +71,7 @@ private fun parseArgs(args: Array<String>): Options {
             "--warmup" -> options = options.copy(warmup = next("--warmup").toInt())
             "--output" -> options = options.copy(output = next("--output"))
             "--commit-sha" -> options = options.copy(commitSha = next("--commit-sha"))
+            "--workdir" -> options = options.copy(workdir = next("--workdir"))
             else -> error("unknown argument: ${args[index]}")
         }
         index += 1

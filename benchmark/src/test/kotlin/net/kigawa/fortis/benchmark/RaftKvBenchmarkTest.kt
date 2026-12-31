@@ -7,7 +7,7 @@ import kotlin.test.assertTrue
 /** ベンチマークランナーが小規模パラメータで完了し、成果物の形式を満たすことを確認する（CI 用スモーク）。 */
 class RaftKvBenchmarkTest {
     @Test
-    fun runsBothConfigsWithSmallParameters() = kotlinx.coroutines.runBlocking {
+    fun runsAllConfigsWithSmallParameters() = kotlinx.coroutines.runBlocking {
         val reports = RaftKvBenchmark.run(
             configs = RaftKvBenchmark.Config.entries,
             opsPerPhase = 24,
@@ -18,8 +18,12 @@ class RaftKvBenchmarkTest {
             commitSha = "0".repeat(40),
         )
 
-        assertEquals(2, reports.size)
-        assertEquals(listOf("memory", "file-log"), reports.map { it.config })
+        assertEquals(
+            listOf("memory", "file-log", "memory-3voter", "file-log-3voter"),
+            reports.map { it.config },
+        )
+        assertEquals(listOf(1, 1, 3, 3), reports.map { it.voters })
+        assertEquals(listOf(false, true, false, true), reports.map { it.durableLog })
         for (report in reports) {
             assertEquals(
                 listOf("sequential_put", "concurrent_put", "sequential_get", "concurrent_get"),
@@ -28,13 +32,39 @@ class RaftKvBenchmarkTest {
             for (phase in report.phases) {
                 assertEquals(24, phase.ops)
                 assertEquals(0, phase.errors)
-                assertTrue(phase.p50Ms >= 0)
+                assertTrue(phase.p50Ms >= 0.0)
                 assertTrue(phase.p99Ms >= phase.p50Ms)
                 assertTrue(phase.opsPerSec > 0.0)
             }
-            // PUT で書いたキーは読み戻せる（GET が Absent や Error で握りつぶされていないかの間接確認）
             assertTrue(report.notes.isNotEmpty())
             assertTrue(report.commitSha == "0".repeat(40))
+        }
+        // 3 voter 構成だけがクォーラムと手動選挙について明記する
+        val threeVoterNotes = reports.last().notes.joinToString("\n")
+        assertTrue("quorum" in threeVoterNotes && "manual election" in threeVoterNotes)
+        assertTrue(reports.first().notes.none { "quorum" in it })
+    }
+
+    @Test
+    fun threeVoterReplicatesToFollowersThroughQuorum() = kotlinx.coroutines.runBlocking<Unit> {
+        // リーダーへの PUT が過半数の承認を経てフォロワーまで複製されることを確認する
+        val workdir = java.nio.file.Files.createTempDirectory("fortis-benchmark-test-3voter-")
+        val group = RaftKvBenchmark.BenchmarkGroup.open(
+            RaftKvBenchmark.Config.MEMORY_3_VOTER,
+            workdir,
+            valueBytes = 32,
+            distinctKeys = 4,
+        )
+        try {
+            val stored = group.put("quorum", 0)
+            assertTrue(stored is net.kigawa.fortis.raft.kv.KvResponse.Stored, "unexpected: $stored")
+            val read = group.get("quorum", 0)
+            assertTrue(read is net.kigawa.fortis.raft.kv.KvResponse.Value, "unexpected: $read")
+        } finally {
+            group.close()
+            java.nio.file.Files.walk(workdir).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { java.nio.file.Files.deleteIfExists(it) }
+            }
         }
     }
 
@@ -60,6 +90,8 @@ class RaftKvBenchmarkTest {
         )
         val json = BenchmarkJson.render(reports)
         assertTrue("\"config\": \"memory\"" in json)
+        assertTrue("\"voters\": 1" in json)
+        assertTrue("\"durable_log\": false" in json)
         assertTrue("\"commit_sha\": \"abc123\"" in json)
         assertTrue("\"name\": \"sequential_put\"" in json)
         assertTrue("\"ops_per_sec\":" in json)

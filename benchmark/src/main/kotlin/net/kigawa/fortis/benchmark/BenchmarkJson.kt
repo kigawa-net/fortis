@@ -14,6 +14,8 @@ object BenchmarkJson {
         reports.forEachIndexed { reportIndex, report ->
             append("  {\n")
             append("    \"config\": \"${report.config}\",\n")
+            append("    \"voters\": ${report.voters},\n")
+            append("    \"durable_log\": ${report.durableLog},\n")
             append("    \"started_at\": \"${report.startedAt}\",\n")
             append("    \"jvm_version\": \"${report.jvmVersion}\",\n")
             append("    \"os\": \"${escape(report.osName)}\",\n")
@@ -23,6 +25,7 @@ object BenchmarkJson {
             append("    \"ops_per_phase\": ${report.opsPerPhase},\n")
             append("    \"warmup_ops\": ${report.warmupOps},\n")
             append("    \"commit_sha\": \"${report.commitSha}\",\n")
+            append("    \"workdir_root\": \"${escape(report.workdirRoot)}\",\n")
             append("    \"notes\": [")
             report.notes.forEachIndexed { index, note ->
                 if (index > 0) append(", ")
