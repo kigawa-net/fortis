@@ -14,6 +14,7 @@ import net.kigawa.fortis.raft.metrics.RaftMetrics
  *
  * - レンジごとに [FortisMetrics] を持ち、Raft ランタイムのカウンタ・ゲージを `range` ラベルで出す
  * - KV API の要求数を `kind`（要求の型）と `response`（応答の型）で数える
+ * - 型付きエラー（[KvResponse.Error]）は `fortis_kv_errors_total{kind,code}` でエラーコード別にも数える
  * - リーダー状態と readiness は書き出し時に [FortisKvServer] から聞いた値で出す
  *
  * 名前は `fortis_` + [RaftMetrics] の名前（`.` は `_`、カウンタは `_total` 付き）。
@@ -21,16 +22,20 @@ import net.kigawa.fortis.raft.metrics.RaftMetrics
 internal class ServerMetrics(private val nodeId: String) {
     private val groups = LinkedHashMap<String, FortisMetrics>()
     private val requests = ConcurrentHashMap<String, LongAdder>()
+    private val errors = ConcurrentHashMap<String, LongAdder>()
 
     /** レンジの Raft ランタイムに渡す [FortisMetrics] を作って登録する。 */
     @Synchronized
     fun register(rangeId: String): FortisMetrics = InMemoryMetrics().also { groups[rangeId] = it }
 
-    /** KV API の要求と応答を 1 件数える。 */
+    /** KV API の要求と応答を 1 件数える。型付きエラーは [KvErrorCode] 別にも数える。 */
     fun countRequest(request: KvRequest, response: KvResponse) {
         val kind = request::class.simpleName ?: "Unknown"
         val result = response::class.simpleName ?: "Unknown"
         requests.computeIfAbsent("$kind/$result") { LongAdder() }.increment()
+        if (response is KvResponse.Error) {
+            errors.computeIfAbsent("$kind/${response.code.name}") { LongAdder() }.increment()
+        }
     }
 
     /**
@@ -85,6 +90,20 @@ internal class ServerMetrics(private val nodeId: String) {
                 )
             },
         )
+        val errorSamples = errors.entries
+            .sortedWith(compareBy({ it.key.substringBefore('/') }, { it.key.substringAfter('/') }))
+            .map { (key, count) ->
+                Sample(
+                    mapOf(KIND_LABEL to key.substringBefore('/'), CODE_LABEL to key.substringAfter('/')),
+                    count.sum(),
+                )
+            }
+        families += Family(
+            name = "$PREFIX${KV_ERRORS}_total",
+            type = "counter",
+            help = "KV API の型付きエラー応答数（kind=要求の型、code=[KvErrorCode]。[KvResponse.Error] のみ）",
+            samples = errorSamples,
+        )
         families += Family(
             name = "$PREFIX${KV_IS_LEADER}",
             type = "gauge",
@@ -115,9 +134,11 @@ internal class ServerMetrics(private val nodeId: String) {
         const val KIND_LABEL = "kind"
         const val RESPONSE_LABEL = "response"
         const val KV_REQUESTS = "kv_requests"
+        const val KV_ERRORS = "kv_errors"
         const val KV_IS_LEADER = "kv_is_leader"
         const val KV_READY = "kv_ready"
         const val KV_INFO = "kv_info"
+        const val CODE_LABEL = "code"
 
         /** Raft ランタイムと applier が記録するメトリクス。トランザクション系はサーバではまだ記録されないので含めない。 */
         val RAFT_METRICS = listOf(
