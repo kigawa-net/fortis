@@ -15,31 +15,49 @@ import net.kigawa.fortis.raft.kv.NettyQuicKvClient
  * # リストア（空のサーバに書き戻し、全キーの値を照合）
  * FORTIS_NODES=kv-server=fortis-test:7443 ... FORTIS_BACKUP_INPUT=/backup/fortis-20261208.jsonl \
  * ./backup/bin/backup restore
+ *
+ * # 検証（保存済みダンプの破損点検。サーバ・TLS は不要）
+ * FORTIS_BACKUP_INPUT=/backup/fortis-20261208.jsonl ./backup/bin/backup verify
  * ```
  */
 fun main(args: Array<String>) {
-    if (args.size != 1 || (args[0] != "backup" && args[0] != "restore")) {
-        System.err.println("usage: backup (backup|restore)")
-        exitProcess(2)
-    }
-    val config = try {
-        BackupConfig.fromEnv()
-    } catch (failure: IllegalArgumentException) {
-        System.err.println("refused to start: ${failure.message}")
+    if (args.size != 1 || (args[0] != "backup" && args[0] != "restore" && args[0] != "verify")) {
+        System.err.println("usage: backup (backup|restore|verify)")
         exitProcess(2)
     }
     try {
         when (args[0]) {
-            "backup" -> {
-                val summary = BackupRunner.run(config)
+            "verify" -> {
+                // 検証はサーバ・TLS を使わないため BackupConfig を経由しない
+                val input = System.getenv("FORTIS_BACKUP_INPUT")?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException("FORTIS_BACKUP_INPUT is required for verify")
+                val summary = VerifyRunner.run(java.nio.file.Path.of(input))
                 println(
-                    "BACKUP_OK path=${summary.path} revision=${summary.revision} keys=${summary.keys} pages=${summary.pages}" +
+                    "VERIFY_OK path=${summary.path} revision=${summary.revision} keys=${summary.keys}" +
+                        " createdAt=${summary.createdAt}" +
                         if (summary.ranges.isEmpty()) "" else " ranges=${summary.ranges.joinToString(",")}",
                 )
             }
             else -> {
-                val summary = RestoreRunner.run(config)
-                println("RESTORE_OK keys=${summary.keys} batches=${summary.batches} verified=${summary.verified}")
+                val config = try {
+                    BackupConfig.fromEnv()
+                } catch (failure: IllegalArgumentException) {
+                    System.err.println("refused to start: ${failure.message}")
+                    exitProcess(2)
+                }
+                when (args[0]) {
+                    "backup" -> {
+                        val summary = BackupRunner.run(config)
+                        println(
+                            "BACKUP_OK path=${summary.path} revision=${summary.revision} keys=${summary.keys} pages=${summary.pages}" +
+                                if (summary.ranges.isEmpty()) "" else " ranges=${summary.ranges.joinToString(",")}",
+                        )
+                    }
+                    else -> {
+                        val summary = RestoreRunner.run(config)
+                        println("RESTORE_OK keys=${summary.keys} batches=${summary.batches} verified=${summary.verified}")
+                    }
+                }
             }
         }
     } catch (failure: Throwable) {

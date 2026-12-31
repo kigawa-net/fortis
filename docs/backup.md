@@ -14,6 +14,8 @@ FORTIS_BACKUP_OUTPUT=/backup/fortis-20261208.jsonl ./backup/build/install/backup
 # リストア（空のサーバに書き戻し、全キーの値を照合）
 FORTIS_NODES=kv-server=fortis-test:7443 ... FORTIS_BACKUP_INPUT=/backup/fortis-20261208.jsonl \
 ./backup/build/install/backup/bin/backup restore
+# 検証（保存済みダンプの破損点検。サーバ・TLS は不要で FORTIS_BACKUP_INPUT のみ）
+FORTIS_BACKUP_INPUT=/backup/fortis-20261208.jsonl ./backup/build/install/backup/bin/backup verify
 ```
 
 コンテナイメージ（`Dockerfile`）は server と同じイメージに同梱する
@@ -33,7 +35,7 @@ FORTIS_NODES=kv-server=fortis-test:7443 ... FORTIS_BACKUP_INPUT=/backup/fortis-2
 | `FORTIS_BACKUP_PREFIX` | | 走査する prefix（既定は空＝全件。recl のキーは `recl/` 配下） |
 | `FORTIS_BACKUP_PAGE_SIZE` | | scan の pageSize（既定 `500`、範囲 `1..1000`） |
 | `FORTIS_BACKUP_OUTPUT` | backup で必須 | ダンプの書き出し先 |
-| `FORTIS_BACKUP_INPUT` | restore で必須 | ダンプの読み込み元 |
+| `FORTIS_BACKUP_INPUT` | restore / verify で必須 | ダンプの読み込み元 |
 | `FORTIS_CONNECT_TIMEOUT_MS` | | QUIC 接続タイムアウト（既定 `5000`） |
 | `FORTIS_REQUEST_TIMEOUT_MS` | | 1 リクエストのタイムアウト（既定 `30000`） |
 
@@ -43,12 +45,22 @@ FORTIS_NODES=kv-server=fortis-test:7443 ... FORTIS_BACKUP_INPUT=/backup/fortis-2
   複数レンジのサーバから取ったダンプは `revisions`（レンジ別の固定版）も持つ。このとき
   `revision` はその最大値。単一レンジのダンプは `revisions` 無しで、旧 CLI が書いた形と同じ
 - 中間行: エントリ（key / value は base64、revision は取得時の版）
-- 最終行: 完了マーカー（`complete: true` と件数。無いものは不完全とみなす）
+- 最終行: 完了マーカー（`complete: true` と件数、先頭行からこの行の直前までの SHA-256
+  `digest`。無いものは不完全とみなす）
 
 revision は取得時の版の記録であり、リストアで再現はされない（新しい版で書き直す）。
 値のバイト列が一致することが保証の内容。読み込み時は形式・件数・完了マーカー・
 key/value の上限（key `1..1024` B、value `<= 1MiB`）・revision の範囲を検証する
-（`revisions` があるときは `revision` がその最大値であることも検証する）。
+（`revisions` があるときは `revision` がその最大値であることも検証する）。`digest` がある
+ダンプはその一致も検証し、1 バイトでも変わっていれば読み込みを拒否する。旧 CLI が書いた
+`digest` 無しのダンプも読める（その場合は構造検証のみ。値の一致はリストア時の照合で保証する）。
+
+## 検証（`verify`）
+
+保存済みダンプを上記の検証に通すサブコマンド。サーバへの接続・TLS が不要なので、
+世代保存したダンプの日次点検に使える。破損（切り詰め・完了マーカー欠落・digest 不一致）は
+非ゼロ終了で失敗する。検証で分かるのはダンプの整合性であってリストアの成否ではないため、
+定期的なリストア試験（k8s の手動 CronJob）は並行して行う。
 
 ## 挙動
 
