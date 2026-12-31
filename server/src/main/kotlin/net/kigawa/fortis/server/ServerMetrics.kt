@@ -159,6 +159,10 @@ internal class ServerMetrics(private val nodeId: String) {
                 help = "現在のロール（${RaftMetrics.ROLE_FOLLOWER}=フォロワー、${RaftMetrics.ROLE_CANDIDATE}=候補者、${RaftMetrics.ROLE_LEADER}=リーダー）",
             ),
             Spec(RaftMetrics.REPLICATION_LAG, counter = false, help = "リーダーから見たフォロワーの最大複製遅延"),
+            Spec(RaftMetrics.LOG_ENTRIES_APPENDED, counter = true, help = "追記したログエントリ数"),
+            Spec(RaftMetrics.LOG_BYTES_WRITTEN, counter = true, help = "ログへ書き込んだバイト数"),
+            Spec(RaftMetrics.LOG_FSYNCS, counter = true, help = "ログの fsync 実行回数"),
+            Spec(RaftMetrics.LOG_TRUNCATIONS, counter = true, help = "ログの切り詰め回数"),
         )
         val RAFT_SOURCES = RAFT_METRICS.map { it.source }.toSet()
 

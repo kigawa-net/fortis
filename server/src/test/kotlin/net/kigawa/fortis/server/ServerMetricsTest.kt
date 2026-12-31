@@ -23,6 +23,7 @@ class ServerMetricsTest {
         left.incrementCounter(RaftMetrics.PROPOSALS_SUBMITTED, 3)
         left.setGauge(RaftMetrics.CURRENT_TERM, 2)
         right.setGauge(RaftMetrics.CURRENT_ROLE, RaftMetrics.ROLE_FOLLOWER)
+        left.incrementCounter(RaftMetrics.LOG_FSYNCS, 5)
 
         val lines = metrics.render(leader = { it == "left" }, ready = false).lines()
 
@@ -30,6 +31,7 @@ class ServerMetricsTest {
         assertTrue("# TYPE fortis_raft_proposals_submitted_total counter" in lines)
         assertTrue("fortis_raft_proposals_submitted_total{range=\"left\"} 3" in lines)
         assertTrue("fortis_raft_proposals_submitted_total{range=\"right\"} 0" in lines)
+        assertTrue("fortis_raft_log_fsyncs_total{range=\"left\"} 5" in lines)
         assertTrue("fortis_raft_current_term{range=\"left\"} 2" in lines)
         assertTrue("fortis_raft_current_role{range=\"right\"} 0" in lines)
         // ヘルプは HELP 行に載る

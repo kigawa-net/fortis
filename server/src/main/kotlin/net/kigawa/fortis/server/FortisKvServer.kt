@@ -225,7 +225,7 @@ class FortisKvServer private constructor(
                     // ランタイム（提案・ReadIndex・タームなど）と applier（適用件数）で同じ集計先を共有する
                     val groupMetrics = serverMetrics.register(rangeId)
                     val files = storageFiles(directory, config.nodeId, rangeId, legacyLayout)
-                    val log = FileRaftLog.open(files.log)
+                    val log = FileRaftLog.open(files.log, metrics = groupMetrics)
                     val state = FileRaftPersistentStateStore(files.state)
                     val snapshots = FileRaftSnapshotStore.open(files.snapshot)
                     var runtimeRef: RaftRuntime? = null
