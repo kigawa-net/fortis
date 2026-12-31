@@ -65,6 +65,20 @@
 - リーダー交代: 固定 revision は commit 済み状態を指すため、新リーダーの線形化バリア後も
   同じ結果を返す。読み取りを確定できなければ部分ページを返さず `Unavailable` で失敗する。
 
+### 4.1 跨レンジ版の比較（#79）
+
+- グループをまたいで版を比較する場合は [`GroupVersion`](../raft/src/commonMain/kotlin/net/kigawa/fortis/raft/sharding/GroupVersion.kt)
+  （`(rangeId, revision)` のペア）を使う。比較は rangeId の UTF-8 符号なし辞書式順序、
+  同一 rangeId 内では revision の数値順という**安定した全順序**であり、入力が同じなら
+  どのノード・グループでも同じ大小関係になる。
+- この順序は書き込みの因果順序を意味しない。グループ A の版がグループ B の版より
+  「小さい」ことは、書き込みが先に確定したことを示さない（4 節の限界は変わらない）。
+  因果順序が必要になった場合は HLC やグローバルシーケンスの導入を検討する（未決事項）。
+- 単一グループ内では revision（Raft log index）単独の比較と等価である。
+- `RangeScanEntry.groupVersion()` がエントリの版を返し、
+  `RangeScanEntry.stableGroupVersionOrder` がエントリ列の安定ソート用比較関数を提供する。
+  ページ内のエントリ順序自体は 3 節のキー順のまま（変更しない）。
+
 ## 5. MVCC compact と GC
 
 - 固定 revision が compact で失われたレンジがある場合、部分ページを返さず
@@ -92,6 +106,7 @@
 | 複数グループの固定 revision | 初回ページでグループ別に線形化可能読み取りで固定。`readRevisions` で指定も可能 |
 | compact / epoch 変化 | レンジ単位の `RevisionCompacted` / `InvalidRangeChange` で fail closed |
 | グローバル snapshot | 提供しない（明示） |
+| 跨レンジ版の比較 | `GroupVersion`（rangeId + revision の安定した全順序）で提供（4.1 節）。因果順序は表さない |
 | 公開 KV API / SDK への接続 | `KvRequest.RangeScan` として実装済み（9 節）。`FortisKvServer` は単一・複数レンジ構成で応答する（10 節）。SDK は #33 |
 
 実装上の補足:
