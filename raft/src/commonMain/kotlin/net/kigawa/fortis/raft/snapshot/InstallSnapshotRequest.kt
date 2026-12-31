@@ -5,7 +5,8 @@ package net.kigawa.fortis.raft.snapshot
  *
  * [data] はステートマシンスナップショットの不透明バイト列であり、
  * Raft ログ層は内容を解釈せず [RaftSnapshotApplier] へ引き渡す。
- * チャンク分割転送は今回対象外とし、将来拡張として残す。
+ * 大きなスナップショットは [InstallSnapshotChunk] によるチャンク分割経路で送り、
+ * 本型は単一メッセージ経路として残す。
  */
 class InstallSnapshotRequest(
     val term: Long,
