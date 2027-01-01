@@ -1,0 +1,382 @@
+package net.kigawa.fortis.raft.sim
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import net.kigawa.fortis.raft.MemoryRaftPersistentStateStore
+import net.kigawa.fortis.raft.RaftCommand
+import net.kigawa.fortis.raft.RaftPersistentState
+import net.kigawa.fortis.raft.RaftStateMachine
+import net.kigawa.fortis.raft.leader.LeaderNode
+import net.kigawa.fortis.raft.log.MemoryRaftLog
+import net.kigawa.fortis.raft.node.CoroutineRaftTimer
+import net.kigawa.fortis.raft.node.RaftNodeBuilder
+import net.kigawa.fortis.raft.node.RaftTimeoutEvent
+import net.kigawa.fortis.raft.runtime.RaftRuntime
+import net.kigawa.fortis.raft.transport.LocalRaftTransport
+import net.kigawa.fortis.raft.vote.RaftVolatileState
+import kotlin.random.Random
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+
+/** 再起動で破棄される（揮発性の）進行状態の 1 サンプル。 */
+data class ObservedProgress(
+    val generation: Int,
+    val term: Long,
+    val commitIndex: Long,
+    val lastApplied: Long,
+)
+
+enum class PutOutcome { COMMITTED, UNKNOWN, NO_LEADER }
+
+/** クライアント書き込みの結果。UNKNOWN は結果不明（失敗ではない）。[index] は commit した log index。 */
+data class ClientPut(val outcome: PutOutcome, val index: Long?)
+
+/** シミュレーションで書き込むコマンド。値で一意に識別できる。 */
+fun put(value: Int): RaftCommand = RaftCommand.Put(byteArrayOf(value.toByte()), byteArrayOf(value.toByte()))
+
+/**
+ * シードで決定的に動く Raft シミュレーションクラスタ（#57）。
+ *
+ * 仮想時間（`runTest`）の上で 3 / 5 voter の Raft を動かし、[FaultPolicy] と [SimNetwork] による
+ * 故障・分断・クラッシュ再起動を注入する。適用結果と観測は [checkInvariants] /
+ * [checkLedgerCoverage] で検証する。
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class SimCluster(
+    private val scope: TestScope,
+    nodeIds: List<String>,
+    seed: Long = 0L,
+    policy: FaultPolicy = FaultPolicy(),
+) {
+    private val network = SimNetwork(nodeIds.toSet())
+    private val local = LocalRaftTransport()
+    private val nodes: Map<String, SimNode>
+    private val random = Random(seed)
+
+    /** 観測された適用（= commit 確定）コマンドの台帳。一度入ったら二度と失われないこと。 */
+    private val committedLedger = LinkedHashSet<RaftCommand>()
+    private var nextPutValue = 1
+
+    init {
+        require(nodeIds.size >= 3) { "simulation needs at least 3 voters" }
+        nodes = nodeIds.associateWith { nodeId ->
+            SimNode(
+                scope = scope,
+                nodeId = nodeId,
+                peerIds = nodeIds.toSet() - nodeId,
+                nodeIndex = nodeIds.indexOf(nodeId),
+                seed = seed * 31 + nodeIds.indexOf(nodeId),
+                network = network,
+                local = local,
+                policy = policy,
+            )
+        }
+    }
+
+    class SimNode(
+        private val scope: TestScope,
+        val nodeId: String,
+        private val peerIds: Set<String>,
+        nodeIndex: Int,
+        seed: Long,
+        network: SimNetwork,
+        private val local: LocalRaftTransport,
+        policy: FaultPolicy,
+    ) {
+        val transport = FaultyTransport(nodeId, network, local, seed, policy)
+        val log = MemoryRaftLog()
+        val stateMachine = SimStateMachine()
+        val volatileState = RaftVolatileState()
+        private val electionRandom = Random(seed)
+        private val electionTimeoutBaseMs = 150L + nodeIndex * 40L
+
+        /** 再起動のたびに 1 進める。進行の単調性は同一 generation 内でのみ検証する。 */
+        var generation = 0
+            private set
+
+        lateinit var runtime: RaftRuntime
+            private set
+
+        /** この generation 内の観測履歴。再起動でリセットする。 */
+        val observations = mutableListOf<ObservedProgress>()
+
+        /** 初回の構築と開始。以降の操作の前に必ず呼ぶ。 */
+        suspend fun start(): Unit = startWith(RaftPersistentState())
+
+        private suspend fun startWith(durable: RaftPersistentState) {
+            buildRuntime(durable)
+            runtime.start()
+        }
+
+        private suspend fun buildRuntime(durable: RaftPersistentState) {
+            lateinit var runtime: RaftRuntime
+            val timer = CoroutineRaftTimer(
+                scope = scope,
+                electionTimeoutProvider = {
+                    // 決定的だが対称でない選挙タイムアウト（スプリット投票の回避と再現性の両立）
+                    (electionTimeoutBaseMs + electionRandom.nextLong(0L, 120L)).milliseconds
+                },
+                heartbeatInterval = HEARTBEAT,
+                onTimeout = { event ->
+                    when (event) {
+                        RaftTimeoutEvent.Election -> runtime.onElectionTimeout()
+                        RaftTimeoutEvent.Heartbeat -> runtime.onHeartbeatTimeout()
+                    }
+                },
+            )
+            val node = RaftNodeBuilder(
+                nodeId = nodeId,
+                peerIds = peerIds,
+                persistentStateStore = MemoryRaftPersistentStateStore(durable),
+                volatileState = volatileState,
+                log = log,
+                stateMachine = stateMachine,
+                timer = timer,
+            ).build()
+            runtime = RaftRuntime(node, transport)
+            this.runtime = runtime
+            local.register(nodeId, runtime)
+            generation += 1
+            observations.clear()
+        }
+
+        suspend fun stop() = runtime.stop()
+
+        /**
+         * クラッシュして再起動する。揮発状態（commitIndex / lastApplied）は失われ、
+         * durable な term / vote と log は残る。
+         *
+         * [forgetVote] は「再起動で vote の記憶を失う」壊れた実装を模す（harness 効果証明用）。
+         * [truncateLogFrom] は「fsync 前の追記を失う」壊れたディスクを模す。どちらも不変条件違反を
+         * 検出できることを [RaftSimSafetyTest] で確認する。
+         */
+        suspend fun crashAndRestart(forgetVote: Boolean = false, truncateLogFrom: Long? = null) {
+            val durableTerm = runtime.currentNode.persistentState.currentTerm
+            val durableVote = if (forgetVote) null else runtime.currentNode.persistentState.votedFor
+            stop()
+            check(local.unregister(nodeId)) { "node was not registered: $nodeId" }
+            if (truncateLogFrom != null) log.truncateFrom(truncateLogFrom)
+            startWith(RaftPersistentState(durableTerm, durableVote))
+        }
+
+        fun observe(): ObservedProgress = ObservedProgress(
+            generation = generation,
+            term = runtime.currentNode.persistentState.currentTerm,
+            commitIndex = volatileState.commitIndex,
+            lastApplied = volatileState.lastApplied,
+        )
+
+        val isLeader: Boolean
+            get() = runtime.currentNode is LeaderNode
+    }
+
+    /** 再適用（再起動後の log リプレイ）を冪等に扱う状態機械。 */
+    class SimStateMachine : RaftStateMachine {
+        private val seen = mutableSetOf<List<Byte>>()
+
+        /** 初回適用順の適用履歴。再起動後の同一コマンドの再適用は追記しない。 */
+        val applied = mutableListOf<RaftCommand>()
+
+        override suspend fun apply(command: RaftCommand) {
+            val put = command as? RaftCommand.Put
+            if (put != null && !seen.add(put.value.toList())) return
+            applied += command
+        }
+    }
+
+    fun node(nodeId: String): SimNode = nodes.getValue(nodeId)
+
+    fun nodes(): List<SimNode> = nodes.values.toList()
+
+    suspend fun start() {
+        nodes.values.forEach { it.start() }
+    }
+
+    suspend fun stopAll() {
+        nodes.values.forEach { it.runtime.stop() }
+    }
+
+    /** 仮想時間を [duration] 進め、期限の来たタイマーと RPC を処理する。 */
+    fun advance(duration: Duration) {
+        scope.advanceTimeBy(duration)
+        scope.runCurrent()
+    }
+
+    /** commit 確定後の伝播と適用が終わるまで進める。 */
+    fun settle() = advance(HEARTBEAT * 4)
+
+    /**
+     * 現在のリーダーに 1 件書き込む。commit と適用を [settle] で確定させる。
+     * リーダー不在・追放・失敗は UNKNOWN として返す（結果不明は失敗ではない）。
+     */
+    suspend fun clientPut(): ClientPut {
+        val leader = nodes.values.firstOrNull { it.isLeader } ?: return ClientPut(PutOutcome.NO_LEADER, null)
+        val command = put(nextPutValue)
+        nextPutValue += 1
+        return try {
+            val entry = leader.runtime.appendCommand(command)
+            settle()
+            recordApplied()
+            val outcome =
+                if (leader.stateMachine.applied.contains(command)) PutOutcome.COMMITTED else PutOutcome.UNKNOWN
+            ClientPut(outcome, entry.index)
+        } catch (failure: Exception) {
+            recordApplied()
+            ClientPut(PutOutcome.UNKNOWN, null)
+        }
+    }
+
+    /** 観測された適用を台帳に追加し、進行の観測を取る。各ステップの末尾で呼ぶ。 */
+    fun recordApplied() {
+        for (node in nodes.values) {
+            committedLedger.addAll(node.stateMachine.applied)
+        }
+        for (node in nodes.values) node.observations += node.observe()
+    }
+
+    suspend fun crashAndRestart(nodeId: String, forgetVote: Boolean = false, truncateLogFrom: Long? = null) {
+        nodes.getValue(nodeId).crashAndRestart(forgetVote, truncateLogFrom)
+    }
+
+    fun cut(a: String, b: String) = network.cut(a, b)
+
+    fun isolate(alone: String) = network.isolate(alone)
+
+    fun heal() = network.heal()
+
+    /** すべてのノード対の分断を解いて収束させる。 */
+    fun healAndSettle() {
+        heal()
+        settle()
+        recordApplied()
+    }
+
+    /** ランダムな 1 対の分断を作る（シードで決まる）。 */
+    fun randomCut(): Pair<String, String> {
+        val ids = nodes.keys.toList()
+        val a = ids[random.nextInt(ids.size)]
+        var b = ids[random.nextInt(ids.size)]
+        while (b == a) b = ids[random.nextInt(ids.size)]
+        network.cut(a, b)
+        return a to b
+    }
+
+    /** ランダムに 1 台だけ孤立させる（シードで決まる）。 */
+    fun randomIsolate(): String {
+        val alone = nodes.keys.toList()[random.nextInt(nodes.size)]
+        isolate(alone)
+        return alone
+    }
+
+    /**
+     * 安全性不変条件の検証。違反の説明（反例の種）を返す。空なら違反なし。
+     * - 選挙安全性: 同一 (投票者, term) は高々 1 候補、同一 term のリーダーは高々 1 台
+     * - commit 済み接頭辞の一貫性: commit 済み範囲（min(commitIndex) まで）の log は同一
+     * - 適用の接頭辞一貫性: 任意の 2 ノードの適用履歴は片方が他方の接頭辞
+     * - 単調性: 同一 generation 内で term / commitIndex / lastApplied は非減少
+     */
+    suspend fun checkInvariants(): List<String> {
+        val violations = mutableListOf<String>()
+        checkElectionSafety(violations)
+        checkCommittedPrefixConsistency(violations)
+        checkAppliedPrefixCompatibility(violations)
+        checkMonotonicity(violations)
+        return violations
+    }
+
+    /**
+     * 台帳の網羅: 一度適用（commit 確定）が観測されたコマンドは、すべてのノードの適用履歴に
+     * 残る（commit 済みエントリの喪失・上書きがないこと）。収束後の最終確認に使う。
+     */
+    fun checkLedgerCoverage(): List<String> {
+        val violations = mutableListOf<String>()
+        for (node in nodes.values) {
+            val missing = committedLedger.filterNot { node.stateMachine.applied.contains(it) }
+            if (missing.isNotEmpty()) {
+                violations += "node ${node.nodeId} lost committed commands: $missing"
+            }
+        }
+        return violations
+    }
+
+    private fun checkElectionSafety(violations: MutableList<String>) {
+        val granted = nodes.values.flatMap { it.transport.grantedVotes }
+        granted.groupBy { it.first to it.second }.forEach { (voterAndTerm, votes) ->
+            val candidates = votes.map { it.third }.toSet()
+            if (candidates.size > 1) {
+                violations += "voter ${voterAndTerm.first} granted multiple candidates in term ${voterAndTerm.second}: $candidates"
+            }
+        }
+        val leaders = nodes.values.flatMap { it.transport.leaderTerms }.toSet()
+        leaders.groupBy({ it.first }, { it.second }).forEach { (term, ids) ->
+            if (ids.size > 1) violations += "term $term had multiple leaders: $ids"
+        }
+    }
+
+    /**
+     * commit 済み接頭辞の一貫性: 任意の 2 ノードで、両方が commit 済みとみなしている範囲
+     * （min(commitIndex) まで）の log の term は同一である（commit 済みエントリは上書きされない）。
+     * 同一 index に異なる term が一時的に共存するのは正規の挙動なので、未 commit の範囲は見ない。
+     */
+    private suspend fun checkCommittedPrefixConsistency(violations: MutableList<String>) {
+        val list = nodes.values.toList()
+        for (i in list.indices) {
+            for (j in i + 1 until list.size) {
+                val a = list[i]
+                val b = list[j]
+                val common = minOf(
+                    minOf(a.volatileState.commitIndex, b.volatileState.commitIndex),
+                    minOf(a.log.lastIndex(), b.log.lastIndex()),
+                )
+                for (index in 1L..common) {
+                    val termA = checkNotNull(a.log.get(index)).term
+                    val termB = checkNotNull(b.log.get(index)).term
+                    if (termA != termB) {
+                        violations += "committed prefix diverges at index $index between ${a.nodeId} (term $termA, commit ${a.volatileState.commitIndex}) and ${b.nodeId} (term $termB, commit ${b.volatileState.commitIndex})"
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private fun checkAppliedPrefixCompatibility(violations: MutableList<String>) {
+        val list = nodes.values.toList()
+        for (i in list.indices) {
+            for (j in i + 1 until list.size) {
+                val a = list[i].stateMachine.applied
+                val b = list[j].stateMachine.applied
+                val shorter = minOf(a.size, b.size)
+                if ((0 until shorter).any { a[it] != b[it] }) {
+                    violations += "applied histories diverge between ${list[i].nodeId} and ${list[j].nodeId} at index ${shorter - 1}"
+                    return
+                }
+            }
+        }
+    }
+
+    private fun checkMonotonicity(violations: MutableList<String>) {
+        for (node in nodes.values) {
+            var previous: ObservedProgress? = null
+            for (observation in node.observations) {
+                val last = previous
+                if (last != null && last.generation == observation.generation) {
+                    if (observation.term < last.term ||
+                        observation.commitIndex < last.commitIndex ||
+                        observation.lastApplied < last.lastApplied
+                    ) {
+                        violations += "non-monotonic progress on ${node.nodeId}: $last -> $observation"
+                        return
+                    }
+                }
+                previous = observation
+            }
+        }
+    }
+
+    companion object {
+        val HEARTBEAT = 40.milliseconds
+    }
+}

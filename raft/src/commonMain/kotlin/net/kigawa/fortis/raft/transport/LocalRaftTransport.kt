@@ -20,6 +20,12 @@ class LocalRaftTransport : RaftTransport {
         runtimes[nodeId] = runtime
     }
 
+    /**
+     * クラッシュして再起動するノードをシミュレーションするテストのために登録を解除する。
+     * 解除後の同一 nodeId への [register] は新しい [RaftRuntime] を受け付ける。
+     */
+    fun unregister(nodeId: String): Boolean = runtimes.remove(nodeId) != null
+
     override suspend fun requestVote(
         peerId: String,
         request: RequestVoteRequest,

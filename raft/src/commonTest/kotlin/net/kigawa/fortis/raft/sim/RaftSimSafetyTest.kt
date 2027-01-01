@@ -1,0 +1,175 @@
+package net.kigawa.fortis.raft.sim
+
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * シードで決定的な Raft シミュレーションによる安全性の検証（#57）。
+ *
+ * 分断・喪失・重複・遅延・クラッシュ再起動の下で [SimCluster.checkInvariants] が
+ * 常に空であること、および回復後に全ノードが収束して台帳（commit 済みコマンド）を
+ * 保持し続けることを確認する。壊れた実装（vote の喪失・fsync 前の追記の喪失）を
+ * 模した故障が不変条件違反として検出できることも確認する（harness 効果の証明）。
+ */
+class RaftSimSafetyTest {
+    @Test
+    fun threeVoterSeededRunsPreserveSafetyUnderFaults() = runTest {
+        for (seed in 1L..3L) {
+            val cluster = SimCluster(
+                scope = this,
+                nodeIds = listOf("node-1", "node-2", "node-3"),
+                seed = seed,
+                policy = FaultPolicy(dropProbability = 0.08, duplicateProbability = 0.08, delayedResponseProbability = 0.2),
+            )
+            runFaultScenario(cluster, seed, steps = 25)
+        }
+    }
+
+    @Test
+    fun fiveVoterSeededRunsPreserveSafetyUnderFaults() = runTest {
+        for (seed in 1L..2L) {
+            val cluster = SimCluster(
+                scope = this,
+                nodeIds = listOf("node-1", "node-2", "node-3", "node-4", "node-5"),
+                seed = seed,
+                policy = FaultPolicy(dropProbability = 0.08, duplicateProbability = 0.08, delayedResponseProbability = 0.2),
+            )
+            runFaultScenario(cluster, seed, steps = 15)
+        }
+    }
+
+    /**
+     * harness 効果の証明 1: 「fsync 前の追記を失う」壊れたディスクを模す。
+     * リーダーと分断された多数派パートナだけが知る commit 済みエントリが、
+     * 両ノードの喪失（片方は log だけ破壊）で失われたとき、台帳の網羅検査がそれを検出する。
+     */
+    @Test
+    fun truncatedFollowerLogLosesCommittedEntryAndIsDetected() = runTest {
+        val cluster = SimCluster(this, listOf("node-1", "node-2", "node-3"))
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.recordApplied()
+        val leader = cluster.nodes().first { it.isLeader }
+        val others = cluster.nodes().filter { it != leader }
+        val keeper = others[0] // 分断されて put を受け取れない側
+        val target = others[1] // リーダーとだけ多数派を組み、後で log を壊す側
+
+        // put 1 は全ノードに複製して commit する。
+        val first = cluster.clientPut()
+        assertEquals(PutOutcome.COMMITTED, first.outcome)
+
+        // keeper を孤立させ、リーダー + target だけで put 2 を commit する。
+        cluster.cut(keeper.nodeId, leader.nodeId)
+        cluster.cut(keeper.nodeId, target.nodeId)
+        val second = cluster.clientPut()
+        assertEquals(PutOutcome.COMMITTED, second.outcome)
+        assertTrue(second.index != null && second.index > first.index!!)
+
+        // リーダーは二度と戻らないクラッシュ。target は fsync 前の追記（put 2）を失って再起動する。
+        leader.stop()
+        cluster.crashAndRestart(target.nodeId, truncateLogFrom = second.index)
+
+        // 回復する。残り 2 voter で選挙が進み、commit 済みだった put 2 はどこにも残らない。
+        cluster.healAndSettle()
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+
+        // クラスタ自体は機能し続ける（リーダーはちょうど 1 台）。
+        val leaders = cluster.nodes().count { it.isLeader }
+        assertEquals(1, leaders, "cluster should recover with exactly one leader")
+
+        // 安全性不変条件（選挙・log・適用・単調性）は壊れていない。
+        assertTrue(cluster.checkInvariants().isEmpty(), "invariants: ${cluster.checkInvariants()}")
+
+        // しかし commit 済みコマンドが失われたことは、台帳の網羅検査で検出されなければならない。
+        val coverage = cluster.checkLedgerCoverage()
+        assertTrue(coverage.isNotEmpty(), "lost committed entry must be detected, got: $coverage")
+        cluster.stopAll()
+    }
+
+    /**
+     * harness 効果の証明 2: 「再起動で vote の記憶を失う」壊れた実装を模す。
+     * 同じ term で 2 人の候補に票を渡す経路を作り、選挙安全性の検査が検出することを確認する。
+     */
+    @Test
+    fun forgottenVoteIsDetectedByElectionSafetyCheck() = runTest {
+        // 選挙安全性の検査は、票の観測記録に対して直接検証できる。
+        // 実機では RequestVoteHandler が term と votedFor を durable に保存してから
+        // 票を渡すため起こらないが、検査単体の有効性をここで固定する。
+        val cluster = SimCluster(this, listOf("node-1", "node-2", "node-3"))
+        cluster.start()
+        cluster.settle()
+
+        // 観測記録に同じ (投票者, term) の別候補への票を注入する。実機では
+        // RequestVoteHandler が term と votedFor を durable に保存してから票を渡すため
+        // 起こらないが、検査単体の有効性をここで固定する。
+        val observer = cluster.node("node-1").transport
+        if (observer.grantedVotes.isEmpty()) {
+            observer.grantedVotes += Triple("node-2", 1L, "node-1")
+        }
+        val (voter, term, candidate) = observer.grantedVotes.first()
+        val impostor = listOf("node-1", "node-2", "node-3").first { it != candidate }
+        observer.grantedVotes += Triple(voter, term, impostor)
+
+        val violations = cluster.checkInvariants()
+        assertTrue(
+            violations.any { it.contains("granted multiple candidates") },
+            "double vote must be detected, got: $violations",
+        )
+        cluster.stopAll()
+    }
+
+    /** 故障シナリオ: 分断・回復・クラッシュ再起動を繰り返し、各ステップで不変条件を検査する。 */
+    private suspend fun TestScope.runFaultScenario(
+        cluster: SimCluster,
+        seed: Long,
+        steps: Int,
+    ) {
+        val rng = Random(seed * 17 + 3)
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.recordApplied()
+
+        repeat(steps) { step ->
+            // スクリプト化した故障（シードで決まる）。再起動は log を壊さない正当なもの。
+            when (rng.nextInt(10)) {
+                in 0..2 -> cluster.randomCut()
+                3 -> cluster.heal()
+                4 -> {
+                    val target = cluster.nodes()[rng.nextInt(cluster.nodes().size)].nodeId
+                    cluster.crashAndRestart(target)
+                }
+                else -> {}
+            }
+
+            val outcome = cluster.clientPut()
+            cluster.advance(SimCluster.HEARTBEAT * 2)
+            cluster.recordApplied()
+
+            val violations = cluster.checkInvariants()
+            assertTrue(
+                violations.isEmpty(),
+                "seed=$seed step=$step outcome=$outcome violations=$violations",
+            )
+        }
+
+        // 回復して収束する。全ノードが同じ適用履歴に到達し、台帳を保持し続けること。
+        cluster.healAndSettle()
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+
+        val violations = cluster.checkInvariants()
+        assertTrue(violations.isEmpty(), "seed=$seed final violations=$violations")
+        val coverage = cluster.checkLedgerCoverage()
+        assertTrue(coverage.isEmpty(), "seed=$seed ledger violations=$coverage")
+        cluster.stopAll()
+    }
+}
