@@ -15,8 +15,12 @@ import kotlin.time.Duration.Companion.seconds
  * （CI の test report は Forgejo では取得できないため、ログだけで切り分けられるようにする）。
  */
 internal object HaTestSupport {
-    /** リーダー選出など 1 フェーズの上限。 */
-    val AWAIT: Duration = 180.seconds
+    /**
+     * リーダー選出など 1 フェーズの上限。CI runner は他の Gradle ジョブと並走して
+     * CPU が枯渇することがあり、実 QUIC の選挙と提出が 180 秒で間に合わない観測が
+     * あるため（PR #46 / #47 の CI 失敗）、上限を広げて取りこぼしを防ぐ。
+     */
+    val AWAIT: Duration = 300.seconds
 
     /** そのレンジのリーダーがちょうど 1 台になるまで待つ。揺れている間は待ち続ける。 */
     suspend fun awaitSingleLeader(servers: Map<String, FortisKvServer>, rangeId: String): String {
