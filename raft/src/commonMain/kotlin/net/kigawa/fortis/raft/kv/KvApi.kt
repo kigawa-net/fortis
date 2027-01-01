@@ -10,7 +10,8 @@ import net.kigawa.fortis.raft.sharding.KeyOrder
  * クライアント向け KV API（unary）の要求。
  *
  * principal は要求に含めない。サーバは mTLS クライアント証明書から導出する（docs/kv-api-protocol.md 3 節）。
- * [requestId] は冪等性の識別子で、`Submit`/`Lookup` は `(principal, requestId)` の受付記録に束縛される。
+ * [requestId] は冪等性の識別子で、`Submit`/`Lookup` は `(principal, requestId)` の受付記録、
+ * `SubmitTxn` はジャーナルのトランザクション記録に束縛される。
  */
 sealed interface KvRequest {
     val requestId: String
@@ -27,6 +28,16 @@ sealed interface KvRequest {
 
     /** 条件付き batch を提出する。結果が確認できない場合は [KvResponse.OutcomeUnknown]。 */
     data class Submit(override val requestId: String, val batch: KvConditionalBatch) : KvRequest
+
+    /**
+     * 跨レンジの一括更新を 1 要求で提出する（docs/kv-transaction-protocol.md）。
+     *
+     * [batch] は条件と変更のキーが複数レンジに跨ることを許す。全キーが単一レンジに
+     * 収まる場合は [Submit] と同じ経路（ジャーナルを介さない）で確定し、跨レンジの場合は
+     * ジャーナル 2PC で確定する。確定結果は [KvResponse.Stored]、結果不明は
+     * [KvResponse.OutcomeUnknown]（同じ requestId と内容で再送する）。
+     */
+    data class SubmitTxn(override val requestId: String, val batch: KvConditionalBatch) : KvRequest
 
     /** 受付記録を照会する。実行しない。 */
     data class Lookup(override val requestId: String, val batch: KvConditionalBatch) : KvRequest
@@ -145,7 +156,7 @@ sealed interface KvRequest {
 }
 
 /**
- * 条件付き batch のワイヤ表現。[KvRequest.Submit] と [KvRequest.Lookup] が使う。
+ * 条件付き batch のワイヤ表現。[KvRequest.Submit]、[KvRequest.Lookup]、[KvRequest.SubmitTxn] が使う。
  *
  * digest は送らない。サーバとクライアントは同じ正規形（[net.kigawa.fortis.raft.batch.ConditionalBatchCodec]）から
  * 算出し、`Lookup` の不一致は `DigestMismatch` として検出される。
@@ -174,7 +185,7 @@ sealed interface KvResponse {
     /** キーは未書き込み（または削除済み）。revision は返さない。 */
     data object Absent : KvResponse
 
-    /** [KvRequest.Submit] の確定結果。再送しても同じ結果が返る。 */
+    /** [KvRequest.Submit] / [KvRequest.SubmitTxn] の確定結果。再送しても同じ結果が返る。 */
     data class Stored(val receipt: KvReceipt) : KvResponse
 
     /** [KvRequest.Lookup] の結果。受付記録が存在する。 */

@@ -49,7 +49,7 @@ Operations / Performance
 | Range Sharding | `raft/.../sharding`（`RangeMetadata`、`MultiRaftRouter`、`RaftGroupManager`） | Router は不変のレンジ構成から epoch 付きの経路と scan 区間を計算する。Manager はグループごとに Raft Runtime を管理し、KV 要求の epoch 検証、Leader redirect、Raft RPC の振り分けを行う |
 | Meta | `raft/.../meta`（`MetaRaft`、`ClusterMembership`、`MetaRaftSnapshot`、`MetaQuorumPlacement`） | 専用 Raft Group が node registry、membership、境界・epoch・replica 集合を含む range map を複製する。永続ログとスナップショットを構成でき、bootstrap・quorum 配置・disaster recovery は [Meta Raft の運用設計](meta-raft.md) を参照 |
 | Migration / Rebalance | `RebalancePlanner`、`NodePlacement`、`RebalanceController`、`MetaOperation`、`RangeReplicaMigrator`、`RaftRuntime.transferLeadership` | 配置差分・負荷・障害ドメイン・容量に基づく移動計画を算出し、操作ジャーナル（Operation ID / Phase）で移動・配置切替・再開を管理する。レプリカ移行は旧レプリカを freeze して新レプリカ構成へデータをコピーする。Leader Transfer は別操作として TimeoutNow で対象を即時選挙させる |
-| Transaction | `raft/.../txn`（`TxnCoordinator`） | 下記 §7 の方針。現状は非本番シミュレーション（§7 参照） |
+| Transaction | `raft/.../txn`（`KvTransactionCoordinator`、`TxnCoordinator`） | 下記 §7。ジャーナル Group に確定判断を記録する 2PC と、公開 API `SubmitTxn` のワンショット提出。`TxnCoordinator` は非本番シミュレーション |
 | Operations | `raft/.../metrics`（`FortisMetrics`、`RaftMetrics`、`InMemoryMetrics`、`NoOpMetrics`） | §8 の要点 |
 
 基盤として `io`（`Fs` / `Disks` / WAL 用 I/O）と `storage-engine`（Memory / WAL / Disk、`FortisStorageEngine`）を使う。Raft Log と State Machine 用ストレージは分離する。
@@ -94,14 +94,17 @@ FortisStorageEngine: get(key) / put(key, value) / delete(key)
 RaftCommand: Put / Delete（executeAt で版付き適用）
 RaftRuntime: propose / linearizableRead / readIndex
 VersionedFortisStorageEngine: putAt / deleteAt / getAt / snapshot 系
-TxnCoordinator: begin / get / put / delete / commit / abort / recover（非本番）
+KvRequest: GetWithRevision / Submit / SubmitTxn / Lookup / Scan / RangeScan（KV API プロトコル）
+KvTransactionCoordinator: begin / read / write / commit（ジャーナル 2PC）+ submit（公開 API 用のワンショット提出）
+TxnCoordinator: begin / get / put / delete / commit / abort / recover（非本番シミュレーション）
 ```
 
-計画（#19 の方針）:
+計画（#19 の方針）と対応:
 
 ```text
-get(key) / put(key, value) / delete(key)
-batch(...) / transaction(...)
+get(key) / put(key, value) / delete(key)  → GetWithRevision / Submit
+batch(...)                              → Submit（単一レンジの条件付き batch）
+transaction(...)                        → SubmitTxn（跨レンジ。単一レンジは Submit と同じ経路）
 ```
 
 必要に応じて compare-and-set、range scan、conditional write など KV 向け primitive を追加する。
@@ -113,8 +116,10 @@ Transaction は SQL 実行のためではなく、**複数 key / 複数 shard �
 
 - 単一 shard: Raft atomic batch。
 - 複数 shard: `MVCC + 2PC + Transaction Record`。スナップショット分離で読み、prepare（全参加者）→ 全 OK で commit、1 つでも NG で abort。競合検出は値比較ではなく版（`versionOf`）で行う（ABA 対策）。
+- 公開 API は `SubmitTxn`（[kv-transaction-protocol.md](kv-transaction-protocol.md)）。単一レンジは `Submit` と同じ経路、
+  跨レンジは専用のジャーナル Group に確定判断を記録する `KvTransactionCoordinator` の 2PC で確定する。
 
-現状の暫定点（`TxnCoordinator`）:
+現状の暫定点（`TxnCoordinator`、インメモリのシミュレーション）:
 
 - 記録はインメモリのみで、確定判断の Raft ログへの耐久化はない。
 - 参加者への適用は逐次であり、途中失敗・クラッシュでは一部グループのみ可視の部分的適用が起こり得る。

@@ -40,6 +40,7 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 | --- | --- | --- |
 | `GetWithRevision` | キーの値と最終書き込み revision を線形化可能に読む | `StorageEngineStateMachine.getWithRevision`（`linearizableRead` 内） |
 | `Submit` | 条件付き batch を提出し確定結果を返す | `ConditionalBatchClient.submit` |
+| `SubmitTxn` | 複数レンジを跨げる条件付き batch。単一レンジなら `Submit` と同じ経路、跨レンジならジャーナル 2PC で確定（[kv-transaction-protocol.md](kv-transaction-protocol.md)） | `MultiGroupKvService` → `KvTransactionCoordinator.submit` |
 | `Lookup` | 受付記録を照会する（**実行しない**） | `ConditionalBatchClient.lookupResult` |
 | `Scan` | revision 固定の prefix scan 1 ページ | `RevisionScanClient.scanAtRevision` |
 | `RangeScan` | 複数 Range 横断の scan 1 ページ（グループ別固定 revision） | `MultiRangeScanClient`（`MultiRangeKvService` 経由。単一 Group サーバでは既定レンジ `default`、`FORTIS_RANGES` 指定時は構成済みの全レンジを横断） |
@@ -48,6 +49,11 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 `(principal, requestId)` で受付記録に束縛される。**結果が確認できない書き込みを無条件に再送しては
 ならない**。`OutcomeUnknown` を返されたクライアントは同じ `(principal, requestId, digest)` で再送し、
 それでも不明なら `Lookup` で照合する。
+
+`SubmitTxn` の冪等性はジャーナルのトランザクション記録（`(principal, requestId)` から導出した TxnId）
+に束縛され、`Lookup` の対象外。確定結果は `Stored`（commit は `Applied`、版競合による abort は
+`Rejected`）、同じ `requestId` で別内容なら `DigestMismatch`。単一レンジに収まる `SubmitTxn` は
+`Submit` と同じ経路（レンジの受付記録）で処理するため、両者で同じ `requestId` を使い回さないこと。
 
 ### 4.1 サイズ・件数上限
 
@@ -60,7 +66,8 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 | Value（Put） | 0..1,048,576 バイト（1 MiB） | `ConditionalBatchRequest.MAX_VALUE_BYTES` |
 | requestId | 1..256 バイト（UTF-8） | 空は不可 |
 | principal | 1..256 文字 | mTLS 証明書から導出。空は `UNAUTHENTICATED` |
-| 条件・変更の件数 | 各 0..64 件 | Submit は変更が 1 件以上必要。キー重複不可 |
+| 条件・変更の件数 | 各 0..64 件 | Submit は変更が 1 件以上必要。キー重複不可。SubmitTxn は参加レンジごとに数える |
+| ジャーナル記録（SubmitTxn の跨レンジ時） | 1,048,576 バイト（1 MiB） | 参加者全員の batch を載せる。超過は `INVALID_ARGUMENT`（`JournalRecord.encode`） |
 | Scan pageSize | 1..1000 | `KvRequest.Scan.MAX_SCAN_PAGE_SIZE` |
 | Scan 1 ページの key+value 合計 | 6,291,456 バイト（6 MiB、既定） | 超過時は `INVALID_ARGUMENT`。pageSize を下げる |
 | Scan cursor | 8,192 バイト | 単一 Group `Scan` の不透明カーソル |
@@ -103,7 +110,8 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 - Watch / Session / Lease / Election / Lock（#28〜#32、ストリーミング RPC）
 - 実行中の split / merge・再配置（`FORTIS_RANGES` の静的な複数レンジ構成には対応。
   単一キーの操作と単一レンジに収まる batch / prefix scan はキーで担当 Group に振り分け、
-  レンジを跨ぐ batch と複数レンジに跨る prefix（空 prefix を含む）の `Scan` は `INVALID_ARGUMENT`）
+  `Submit` でレンジを跨ぐ batch と複数レンジに跨る prefix（空 prefix を含む）の `Scan` は `INVALID_ARGUMENT`。
+  レンジを跨ぐ一括更新は `SubmitTxn` を使う）
 - 複数 Range 横断 scan は `RangeScan` 操作（プロトコル型・codec・`MultiRangeKvService`）を実装済み。`FortisKvServer` は単一 Group を既定レンジ `default` の 1 レンジとして、`FORTIS_RANGES` 指定時は複数レンジ構成で `RangeScan` に応答する。詳細は [multi-range-scan-contract.md](multi-range-scan-contract.md) 9・10 節を参照
 - サーバ側 RBAC、証明書ローテーション、監査ログ（#34）
 - クライアント SDK のリトライポリシー・接続プール（#33 の SDK モジュール）
@@ -132,6 +140,7 @@ recl の `FortisKvPort`（同期）はこの API の 1:1 対応になる。
 | `GetWithRevision` | 対応（最新値とその revision を返す） |
 | `Submit`（条件なし・1 mutation） | 対応。`Put` / `Delete` として提案され、Value は Content Hash で重複排除される。receipt は `Applied`（冪等なため再送しても同じ結果） |
 | `Submit`（条件付き / 複数 mutation） | `Unsupported`（条件付き batch 機構は MVCC の範囲） |
+| `SubmitTxn` | `Submit` と同じ扱い（条件なし・1 mutation のみ対応）。跨レンジのジャーナル 2PC は提供しない |
 | `Scan` | `Unsupported`（revision 固定スキャンは MVCC の範囲） |
 | `Lookup` | `Unsupported`（receipt 台帳を持たない。冪等性は Content Hash で担保） |
 

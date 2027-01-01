@@ -9,12 +9,14 @@ import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.batch.BatchMode
 import net.kigawa.fortis.raft.batch.ConditionalBatchClient
+import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
 import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.batch.PREPARED_BATCH_SUFFIX
 import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.metrics.RaftMetrics
+import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RangeRoute
@@ -30,6 +32,16 @@ data class KvTransactionRecord(val id: TxnId, val state: KvTransactionState, val
 class KvTransactionOutcomeUnknownException(val transactionId: TxnId) :
     IllegalStateException("Transaction outcome is unconfirmed: ${transactionId.value}")
 
+class KvTransactionDigestMismatchException(val transactionId: TxnId) :
+    IllegalStateException("A different request is recorded for transaction: ${transactionId.value}")
+
+/** 公開 API の冪等提出結果。[journalRevision] はジャーナル記録の最終 Raft log index。 */
+data class KvTransactionSubmission(
+    val id: TxnId,
+    val state: KvTransactionState,
+    val journalRevision: Long,
+)
+
 /**
  * 専用の記録用 Raft グループで確定を直列化する。
  * 管理対象レンジへのクライアント操作はすべてこの API を経由し、確定中はレンジ構成を固定する。
@@ -37,7 +49,7 @@ class KvTransactionOutcomeUnknownException(val transactionId: TxnId) :
 class KvTransactionCoordinator(
     private val router: MultiRaftRouter,
     ranges: Map<String, RaftRuntime>,
-    journalRuntime: RaftRuntime,
+    private val journalRuntime: RaftRuntime,
     private val metrics: FortisMetrics? = null,
 ) {
     private val ranges = ranges.toMap()
@@ -125,10 +137,82 @@ class KvTransactionCoordinator(
         }
     }
 
+    /** ジャーナルのリーダーなら true。公開 API の 2PC 提案はこのノードから行う。 */
+    suspend fun isJournalLeader(): Boolean = journalRuntime.currentNode is LeaderNode
+
+    /** 既知のジャーナル Leader nodeId。不明なら null。 */
+    suspend fun journalLeaderHint(): String? = journalRuntime.knownLeaderId()
+
+    /**
+     * 指定レンジのうち、このノードがリーダーでないレンジを返す（案 1 のフォールバック）。
+     *
+     * 2PC の提案はジャーナルと全参加レンジのリーダーから行う必要があるため、
+     * 空でない場合は提出を受け付けられない（転送は slice 2 の `ForwardProposal`）。
+     */
+    fun rangesNotLedHere(rangeIds: Collection<String>): List<String> =
+        rangeIds.filter { rangeId ->
+            val runtime = ranges.getValue(rangeId)
+            runtime.currentNode !is LeaderNode
+        }
+
+    /**
+     * 条件付き batch を、参加レンジを跨ぐ 2PC として冪等に提出する。
+     *
+     * TxnId は `(principal, requestId)` から決定的に導出する。再送は同じジャーナル記録に
+     * 収束し、確定済みなら同じ結果を返す。別内容が同じ `(principal, requestId)` で来た場合は
+     * [KvTransactionDigestMismatchException] を投げる。確定判断は参加者の受付記録で冪等なため、
+     * ジャーナル記録が GC 済みでも再提出は同じ結果に収束する。
+     */
+    suspend fun submit(
+        principal: String,
+        requestId: String,
+        conditions: List<KvCondition>,
+        mutations: List<KvMutation>,
+    ): KvTransactionSubmission {
+        require(principal.isNotEmpty()) { "principal must not be empty" }
+        require(requestId.isNotEmpty()) { "requestId must not be empty" }
+        require(mutations.isNotEmpty()) { "a transaction needs at least one mutation" }
+        val client = JournalClientRequest(
+            principal,
+            ConditionalBatchCodec.encodeRequestBody(conditions, mutations, BatchMode.APPLY).toHexString(),
+        )
+        val id = TxnId(publicRequestId(principal, requestId))
+        // 参加者への分割と記録サイズは、ジャーナルに触れる前に検証する（上限超過は INVALID_ARGUMENT）。
+        val batches = planFor(id, conditions, mutations)
+        JournalRecord(JournalPhase.EXECUTING, batches, client).encode()
+        while (true) {
+            val current = journal.record(id)
+            val stored = current.value
+            if (stored != null) {
+                if (stored.clientRequest != client) throw KvTransactionDigestMismatchException(id)
+                if (stored.phase.complete) return submission(id, stored, current.revision)
+                val gate = journal.gate()
+                if (gate.value == null && stored.phase == JournalPhase.OPEN) {
+                    journal.update(id, current, JournalRecord(JournalPhase.EXECUTING, batches, client), gate)
+                    continue
+                }
+                recover()
+                continue
+            }
+            val gate = journal.gate()
+            if (gate.value != null) {
+                recover()
+                continue
+            }
+            journal.update(
+                id,
+                Versioned(null, 0),
+                JournalRecord(JournalPhase.OPEN, clientRequest = client),
+            )
+        }
+    }
+
     /**
      * トランザクション記録を GC する。
      *
      * - 完了済み（COMMITTED / ABORTED）は新しい順に [retainCompleted] 件を状態照会用に残す。
+     * - 公開 API の [submit] 由来の記録（clientRequest 付き）は、冪等再試行を壊さないため
+     *   現段階では GC しない。retention は参加者受付記録と合わせて後段で設計する。
      * - [openBeforeRevision] を指定すると、その journal revision 以前の OPEN 記録も削除する
      *   （クライアントが応答不能になった未着手トランザクションの回収用。既定は残す）。
      * - EXECUTING / PREPARED と gate が指す記録は削除しない。
@@ -149,13 +233,15 @@ class KvTransactionCoordinator(
         }
         val entries = journal.entries()
         val completed = entries
-            .filter { it.phase.complete }
+            .filter { it.phase.complete && it.clientRequest == null }
             .sortedByDescending { it.revision }
             .drop(retainCompleted)
         val staleOpen = if (openBeforeRevision == null) {
             emptyList()
         } else {
-            entries.filter { it.phase == JournalPhase.OPEN && it.revision <= openBeforeRevision }
+            entries.filter {
+                it.phase == JournalPhase.OPEN && it.revision <= openBeforeRevision
+            }
         }
         var removed = 0
         for (record in completed + staleOpen) {
@@ -197,7 +283,13 @@ class KvTransactionCoordinator(
                 return phase.publicState
             }
             if (phase == JournalPhase.OPEN) {
-                if (journal.update(id, current, JournalRecord(JournalPhase.ABORTED))) {
+                val stored = checkNotNull(current.value)
+                if (journal.update(
+                        id,
+                        current,
+                        JournalRecord(JournalPhase.ABORTED, clientRequest = stored.clientRequest),
+                    )
+                ) {
                     untrack(id)
                     metrics?.incrementCounter(RaftMetrics.TXN_ABORTED)
                 }
@@ -338,6 +430,61 @@ class KvTransactionCoordinator(
         }
     }
 
+    private fun submission(id: TxnId, record: JournalRecord, revision: Long) =
+        KvTransactionSubmission(id, record.phase.publicState, revision)
+
+    /**
+     * 公開 batch を参加レンジごとに分割する。条件は参加者の適用時点で評価される。
+     *
+     * 変更を持たない参加者（条件のみ）は `PREPARE` で参加する。2PC の確定判断だけを
+     * ジャーナルに記録し、条件の評価は prepare の受付記録で確定させる。
+     */
+    private fun planFor(
+        id: TxnId,
+        conditions: List<KvCondition>,
+        mutations: List<KvMutation>,
+    ): List<RangeBatch> {
+        val grouped = linkedMapOf<RangeRoute, Pair<MutableList<KvCondition>, MutableList<KvMutation>>>()
+        for (condition in conditions) {
+            val route = router.routeWithEpoch(condition.key)
+            val access = grouped.getOrPut(route) { mutableListOf<KvCondition>() to mutableListOf() }
+            access.first += condition
+        }
+        for (mutation in mutations) {
+            val route = router.routeWithEpoch(mutation.key)
+            val access = grouped.getOrPut(route) { mutableListOf<KvCondition>() to mutableListOf() }
+            access.second += mutation
+        }
+        return grouped.entries
+            .sortedBy { it.key.rangeId.value }
+            .map { (route, access) ->
+                val mode = if (access.second.isEmpty()) BatchMode.PREPARE else BatchMode.APPLY
+                val request = ConditionalBatchRequest(
+                    PARTICIPANT_PRINCIPAL,
+                    id.value,
+                    access.first,
+                    access.second,
+                    mode,
+                )
+                RangeBatch(route.rangeId.value, route.epoch, request)
+            }
+    }
+
+    private fun publicRequestId(principal: String, requestId: String): String {
+        var first = 0xcbf29ce484222325UL
+        var second = 0x9e3779b97f4a7c15UL
+        for (byte in (principal + "\u0000" + requestId).encodeToByteArray()) {
+            val unsigned = byte.toULong() and 0xffUL
+            first = (first xor unsigned) * 0x100000001b3UL
+            second = (second + unsigned) * 0x100000001b3UL
+        }
+        return "kv-${first.toString(16).padStart(16, '0')}-${second.toString(16).padStart(16, '0')}"
+    }
+
+    private fun ByteArray.toHexString(): String = joinToString(separator = "") { byte ->
+        ((byte.toInt() and 0xff)).toString(16).padStart(2, '0')
+    }
+
     // Every helper advances the same durable record. Receipts make proposals safe to replay
     // after a timeout or when a different coordinator was already driving this transaction.
     private suspend fun resolveActive(
@@ -368,7 +515,11 @@ class KvTransactionCoordinator(
             }
             else -> error("Unexpected active transaction phase: ${record.phase}")
         }
-        val nextRecord = if (next.complete) JournalRecord(next) else record.copy(phase = next)
+        val nextRecord = if (next.complete) {
+            JournalRecord(next, clientRequest = record.clientRequest)
+        } else {
+            record.copy(phase = next)
+        }
         if (journal.update(id, current, nextRecord, gate)) {
             when (next) {
                 JournalPhase.PREPARED -> metrics?.incrementCounter(RaftMetrics.TXN_PREPARED)

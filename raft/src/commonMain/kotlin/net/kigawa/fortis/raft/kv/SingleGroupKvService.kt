@@ -29,7 +29,7 @@ import kotlin.time.Duration.Companion.seconds
  * principal は transport が mTLS 証明書から導出したものだけを渡す。本クラスは認証しないが、
  * [allowedPrincipals] があれば認可（MVP の allow-list）を行う。
  *
- * Leader でないノードへの `Submit` は提案前に [KvErrorCode.NOT_LEADER] を返す（ヒント付き）。
+ * Leader でないノードへの `Submit` / `SubmitTxn` は提案前に [KvErrorCode.NOT_LEADER] を返す（ヒント付き）。
  * それでも `OutcomeUnknown` が返った場合は、同じ requestId で再送するか `Lookup` で照合すること。
  */
 class SingleGroupKvService(
@@ -50,15 +50,22 @@ class SingleGroupKvService(
         return try {
             when (request) {
                 is KvRequest.GetWithRevision -> getWithRevision(request)
-                is KvRequest.Submit -> submit(principal, request)
+                is KvRequest.Submit, is KvRequest.SubmitTxn -> submit(principal, request)
                 is KvRequest.Lookup -> lookup(principal, request)
                 is KvRequest.Scan -> scan(request)
                 is KvRequest.RangeScan -> KvResponse.Unsupported("range scan requires a multi-range service")
             }
         } catch (cause: TimeoutCancellationException) {
-            if (request is KvRequest.Submit) KvResponse.OutcomeUnknown else unavailable("TIMEOUT")
+            if (request is KvRequest.Submit || request is KvRequest.SubmitTxn) {
+                KvResponse.OutcomeUnknown
+            } else {
+                unavailable("TIMEOUT")
+            }
         } catch (cause: Exception) {
-            if (request is KvRequest.Submit && cause.isUnconfirmedOutcome()) {
+            if (
+                (request is KvRequest.Submit || request is KvRequest.SubmitTxn) &&
+                cause.isUnconfirmedOutcome()
+            ) {
                 KvResponse.OutcomeUnknown
             } else {
                 failure(cause)
@@ -75,7 +82,7 @@ class SingleGroupKvService(
         return value?.let { KvResponse.Value(it.value, it.revision) } ?: KvResponse.Absent
     }
 
-    private suspend fun submit(principal: String, request: KvRequest.Submit): KvResponse {
+    private suspend fun submit(principal: String, request: KvRequest): KvResponse {
         if (runtime.currentNode !is LeaderNode) {
             return KvResponse.Error(KvErrorCode.NOT_LEADER, "not the group leader", runtime.knownLeaderId())
         }
@@ -139,8 +146,9 @@ class SingleGroupKvService(
     private fun conditionalBatch(principal: String, request: KvRequest): ConditionalBatchRequest {
         val batch = when (request) {
             is KvRequest.Submit -> request.batch
+            is KvRequest.SubmitTxn -> request.batch
             is KvRequest.Lookup -> request.batch
-            else -> error("KV batch request must be Submit or Lookup")
+            else -> error("KV batch request must be Submit, SubmitTxn or Lookup")
         }
         return ConditionalBatchRequest(principal, request.requestId, batch.conditions, batch.mutations)
     }

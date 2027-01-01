@@ -39,9 +39,9 @@ internal class KvTransactionJournal(private val runtime: RaftRuntime) {
             val page = machine.scanPrefixAt(RECORD_PREFIX, revision, after, 256)
             check(page is MvccScanResult.Page) { "Transaction journal revision $revision was compacted" }
             for (entry in page.entries) {
-                val phase = JournalRecord.decode(entry.value).phase
+                val record = JournalRecord.decode(entry.value)
                 val id = TxnId(entry.key.decodeToString().removePrefix(RECORD_PREFIX_TEXT))
-                entries += JournalRecordEntry(id, phase, entry.version)
+                entries += JournalRecordEntry(id, record.phase, entry.version, record.clientRequest)
             }
             if (!page.hasMore) break
             after = page.entries.lastOrNull()?.key ?: break
@@ -109,7 +109,12 @@ internal class KvTransactionJournal(private val runtime: RaftRuntime) {
 }
 
 /** GC 候補のトランザクション記録（状態と最終 revision）。 */
-internal data class JournalRecordEntry(val id: TxnId, val phase: JournalPhase, val revision: Long)
+internal data class JournalRecordEntry(
+    val id: TxnId,
+    val phase: JournalPhase,
+    val revision: Long,
+    val clientRequest: JournalClientRequest? = null,
+)
 
 internal data class Versioned<out T>(val value: T, val revision: Long)
 
@@ -124,7 +129,14 @@ internal enum class JournalPhase(val tag: Byte, val publicState: KvTransactionSt
 
 internal data class RangeBatch(val rangeId: String, val epoch: Long, val request: ConditionalBatchRequest)
 
-internal data class JournalRecord(val phase: JournalPhase, val batches: List<RangeBatch> = emptyList()) {
+/** 公開 API による提出の冪等性を保証するメタデータ。digest は正規形 requestDigest の16進表現。 */
+internal data class JournalClientRequest(val principal: String, val digest: String)
+
+internal data class JournalRecord(
+    val phase: JournalPhase,
+    val batches: List<RangeBatch> = emptyList(),
+    val clientRequest: JournalClientRequest? = null,
+) {
     fun encode(): ByteArray {
         val writer = BinaryWriter()
         writer.byte(FORMAT_VERSION)
@@ -135,17 +147,28 @@ internal data class JournalRecord(val phase: JournalPhase, val batches: List<Ran
             writer.long(batch.epoch)
             writer.bytes(ConditionalBatchCodec.encode(batch.request))
         }
+        val client = clientRequest
+        if (client == null) {
+            writer.byte(0)
+        } else {
+            writer.byte(1)
+            writer.string(client.principal)
+            writer.string(client.digest)
+        }
         val bytes = writer.toByteArray()
         require(bytes.size <= ConditionalBatchRequest.MAX_VALUE_BYTES) { "Transaction plan exceeds the Raft record limit" }
         return bytes
     }
 
     companion object {
-        private const val FORMAT_VERSION: Byte = 1
+        private const val FORMAT_VERSION: Byte = 2
 
         fun decode(bytes: ByteArray): JournalRecord {
             val reader = BinaryReader(bytes)
-            require(reader.byte() == FORMAT_VERSION) { "Unsupported transaction record format" }
+            val version = reader.byte()
+            require(version == FORMAT_VERSION || version == 1.toByte()) {
+                "Unsupported transaction record format"
+            }
             val tag = reader.byte()
             val phase = JournalPhase.entries.firstOrNull { it.tag == tag }
                 ?: throw IllegalArgumentException("Unknown transaction phase: $tag")
@@ -154,8 +177,17 @@ internal data class JournalRecord(val phase: JournalPhase, val batches: List<Ran
             val batches = List(count) {
                 RangeBatch(reader.string(), reader.long(), ConditionalBatchCodec.decode(reader.bytes()))
             }
+            val client = if (version == FORMAT_VERSION) {
+                when (reader.byte()) {
+                    0.toByte() -> null
+                    1.toByte() -> JournalClientRequest(reader.string(), reader.string())
+                    else -> throw IllegalArgumentException("Invalid client request presence flag")
+                }
+            } else {
+                null
+            }
             reader.requireEnd()
-            return JournalRecord(phase, batches)
+            return JournalRecord(phase, batches, client)
         }
     }
 }
@@ -163,7 +195,7 @@ internal data class JournalRecord(val phase: JournalPhase, val batches: List<Ran
 internal suspend fun ConditionalBatchClient.submitFor(id: TxnId, request: ConditionalBatchRequest): Boolean =
     when (val result = submit(request)) {
         is ConditionalBatchResponse.Stored -> result.receipt.outcome is BatchOutcome.Applied
-        ConditionalBatchResponse.DigestMismatch -> error("Conflicting batch for transaction ${id.value}")
+        ConditionalBatchResponse.DigestMismatch -> throw KvTransactionDigestMismatchException(id)
         ConditionalBatchResponse.OutcomeUnknown -> throw KvTransactionOutcomeUnknownException(id)
     }
 

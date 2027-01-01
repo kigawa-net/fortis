@@ -31,7 +31,7 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 
 | 変数 | 必須 | 内容 |
 | --- | --- | --- |
-| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ。既定の単一レンジでは直下に log / state / snapshot を置き、複数レンジ（`FORTIS_RANGES`）では `nodes/<nodeId>/ranges/<rangeId>/` の下にレンジごとの `raft.log` / `raft.state` / `raft.snapshot` を置く |
+| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ。既定の単一レンジでは直下に log / state / snapshot を置き、複数レンジ（`FORTIS_RANGES`）では `nodes/<nodeId>/ranges/<rangeId>/` の下にレンジごとの `raft.log` / `raft.state` / `raft.snapshot` を置く。mvcc の複数レンジでは跨レンジ `SubmitTxn` 用のジャーナル Group `kv-transaction-journal` も同じ下に置く |
 | `FORTIS_NODE_ID` | ✅ | このノードの nodeId。サーバ証明書の `fortis://raft/<nodeId>` SAN と一致すること |
 | `FORTIS_TLS_CERT` | ✅ | サーバ証明書チェーンの PEM |
 | `FORTIS_TLS_KEY` | ✅ | 上記の **PKCS#8** 秘密鍵 PEM（暗号化鍵は未対応） |
@@ -114,8 +114,14 @@ probe ポートは認証しません。メトリクスに載るのは term・ind
 - **複数レンジ（`FORTIS_RANGES`）。** レンジごとに独立した Raft Group（ログ・永続状態・スナップショット・
   状態機械・選挙）を起動し、ピア RPC は 1 つの QUIC サーバ上でグループ ID 付きのフレームに多重化する。
   単一キーの操作と、単一レンジに収まる batch / prefix scan はキーから担当 Group を解決して振り分ける。
-  レンジを跨ぐ batch や、複数レンジに跨る prefix（空 prefix を含む）の `Scan` は `INVALID_ARGUMENT` で拒否する
-  （[KV API プロトコル](kv-api-protocol.md) 4 節）。`RangeScan` は全レンジを横断して処理する。
+  `Submit` でレンジを跨ぐ batch や、複数レンジに跨る prefix（空 prefix を含む）の `Scan` は
+  `INVALID_ARGUMENT` で拒否する（[KV API プロトコル](kv-api-protocol.md) 4 節）。`RangeScan` は全レンジを
+  横断して処理する。レンジを跨ぐ一括更新は `SubmitTxn` で受け付け、mvcc エンジンではトランザクション・
+  ジャーナル Group（レンジ ID `kv-transaction-journal`。データレンジと同じ名前空間に永続ファイルを置き、
+  `rangeIds`・`/metrics` の range・probe の readiness には含めない）の 2PC で確定する
+  （[kv-transaction-protocol.md](kv-transaction-protocol.md)）。現状はジャーナルと全参加レンジのリーダーが
+  同一ノードのときだけ処理し、そうでなければ `NOT_LEADER`（ジャーナルのリーダーへのヒント）か
+  `Unavailable` を返す（提案の転送は未実装）。
   リーダー判定はレンジごとに行われ、`NOT_LEADER` のヒントもそのレンジのリーダーを指す。
   構成は静的で、実行中の split / merge や再配置には対応しない（全ノードで同じ値を指定する）。
 - **単一レンジ `default` の互換性。** `FORTIS_RANGES` を省略したときは、永続ファイルの配置
@@ -131,7 +137,7 @@ probe ポートは認証しません。メトリクスに載るのは term・ind
 2. KV サーバを停止（新しい接続を受け付けない）
 3. ピア RPC サーバを停止し、ピアへのチャネルを閉じる
 4. health（`/health` / `/ready` / `/metrics`）を閉じる
-5. 各レンジの Raft ランタイムを逆順に停止
+5. 各レンジの Raft ランタイムを逆順に停止し、続いてトランザクション・ジャーナル Group を停止
 6. writer ロックを解放
 
 ## k8s へのデプロイ
@@ -146,5 +152,6 @@ DNS で接続します。
 ## 未整備（このモジュールの範囲外）
 
 - 複数レンジ構成は静的なもののみ。実行中の split / merge・再配置や、単一レンジからのデータ移行は未提供
-- クライアントのレンジ境界をまたぐ一括更新は不可（`INVALID_ARGUMENT`）。跨ぐ場合はトランザクション API（#24）か、レンジごとに分けた提交が必要
+- `Submit` によるレンジ境界をまたぐ一括更新は不可（`INVALID_ARGUMENT`）。跨ぐ場合は `SubmitTxn`（ジャーナル 2PC。
+  リーダーが分散した構成では提案を転送できないため `NOT_LEADER` / `Unavailable` になる。#24 の残件）か、レンジごとに分けた提交が必要
 - 証明書ローテーションと namespace RBAC は #34

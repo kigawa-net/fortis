@@ -1,6 +1,17 @@
 package net.kigawa.fortis.raft.kv
 
+import kotlinx.coroutines.TimeoutCancellationException
+import net.kigawa.fortis.raft.runtime.RaftProposalLeadershipLostException
+import net.kigawa.fortis.raft.runtime.RaftProposalNotLeaderException
+import net.kigawa.fortis.raft.runtime.RaftProposalStoppedException
+import net.kigawa.fortis.raft.runtime.RaftReadLeadershipLostException
+import net.kigawa.fortis.raft.runtime.RaftReadNotLeaderException
+import net.kigawa.fortis.raft.runtime.RaftReadStoppedException
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
+import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
+import net.kigawa.fortis.raft.txn.KvTransactionDigestMismatchException
+import net.kigawa.fortis.raft.txn.KvTransactionOutcomeUnknownException
+import net.kigawa.fortis.raft.txn.KvTransactionState
 
 /**
  * 静的なレンジ構成で、単一 Group の [KvService] に要求を振り分けるサービス。
@@ -8,6 +19,8 @@ import net.kigawa.fortis.raft.sharding.MultiRaftRouter
  * - `GetWithRevision`: キーの担当レンジへ
  * - `Submit` / `Lookup`: 条件と変更の全キーが同一レンジならそこへ。跨ぐ場合は
  *   `INVALID_ARGUMENT`（レンジをまたぐ atomic batch はトランザクション API の範囲）
+ * - `SubmitTxn`: 単一レンジは [Submit] と同じ経路。跨ぐ場合は [KvTransactionCoordinator]
+ *   の journal 2PC で確定する
  * - `Scan`: prefix が単一レンジに収まるならそこへ。複数レンジ構成での空 prefix や、
  *   境界を跨ぐ prefix は `INVALID_ARGUMENT`（複数レンジの走査は `RangeScan` を使う）
  * - `RangeScan`: [rangeScan] に委譲
@@ -20,6 +33,7 @@ class MultiGroupKvService(
     private val groups: Map<String, KvService>,
     private val rangeScan: KvService,
     private val allowedPrincipals: Set<String>? = null,
+    private val transactions: KvTransactionCoordinator? = null,
 ) : KvService {
     init {
         require(groups.keys == router.groups.keys) {
@@ -36,11 +50,13 @@ class MultiGroupKvService(
         }
         if (request is KvRequest.RangeScan) return rangeScan.handle(principal, request)
         if (request is KvRequest.Scan) return handleScan(principal, request)
+        if (request is KvRequest.SubmitTxn) return submitTxn(principal, request)
 
         val keys = when (request) {
             is KvRequest.GetWithRevision -> listOf(request.key)
             is KvRequest.Submit -> request.batch.keys()
             is KvRequest.Lookup -> request.batch.keys()
+            is KvRequest.SubmitTxn -> error("handled above")
             is KvRequest.Scan -> error("handled above")
             is KvRequest.RangeScan -> error("handled above")
         }
@@ -49,6 +65,57 @@ class MultiGroupKvService(
             return invalid("batch spans ${rangeIds.size} ranges; a conditional batch must target a single range")
         }
         return groups.getValue(rangeIds.single()).handle(principal, request)
+    }
+
+    private suspend fun submitTxn(principal: String, request: KvRequest.SubmitTxn): KvResponse {
+        val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
+        if (rangeIds.size == 1) {
+            // journal を介さない単一レンジ提出。認可は委譲先でもう一度検証される。
+            return groups.getValue(rangeIds.single()).handle(
+                principal,
+                KvRequest.Submit(request.requestId, request.batch),
+            )
+        }
+        val transactions = transactions ?: return unsupported(
+            "cross-range SubmitTxn requires a transaction journal",
+        )
+        if (!transactions.isJournalLeader()) {
+            return KvResponse.Error(
+                KvErrorCode.NOT_LEADER,
+                "not the transaction journal leader",
+                transactions.journalLeaderHint(),
+            )
+        }
+        // 2PC の提案は参加レンジのリーダーからも行う。転送（slice 2）までの間は UNAVAILABLE で返す
+        val notLed = transactions.rangesNotLedHere(rangeIds)
+        if (notLed.isNotEmpty()) {
+            return KvResponse.Unavailable("participant range leader is on another node: ${notLed.sorted().joinToString(",")}")
+        }
+        return try {
+            val submission = transactions.submit(
+                principal,
+                request.requestId,
+                request.batch.conditions,
+                request.batch.mutations,
+            )
+            when (submission.state) {
+                KvTransactionState.COMMITTED -> KvResponse.Stored(
+                    KvReceipt(submission.journalRevision, KvOutcome.Applied),
+                )
+
+                KvTransactionState.ABORTED -> KvResponse.Stored(
+                    KvReceipt(submission.journalRevision, KvOutcome.Rejected(-1, 0, submission.journalRevision)),
+                )
+
+                else -> KvResponse.OutcomeUnknown
+            }
+        } catch (cause: KvTransactionDigestMismatchException) {
+            KvResponse.DigestMismatch
+        } catch (cause: KvTransactionOutcomeUnknownException) {
+            KvResponse.OutcomeUnknown
+        } catch (cause: Exception) {
+            if (cause.isUnconfirmedOutcome()) KvResponse.OutcomeUnknown else failure(cause)
+        }
     }
 
     private suspend fun handleScan(principal: String, request: KvRequest.Scan): KvResponse {
@@ -64,6 +131,25 @@ class MultiGroupKvService(
     }
 
     private fun invalid(reason: String) = KvResponse.Error(KvErrorCode.INVALID_ARGUMENT, reason)
+
+    private fun unsupported(reason: String) = KvResponse.Unsupported(reason)
+
+    /** 未確定以外の失敗。引数不正は `INVALID_ARGUMENT`、それ以外は `INTERNAL`。 */
+    private fun failure(cause: Exception): KvResponse = when (cause) {
+        is IllegalArgumentException -> invalid(cause.message ?: "invalid transaction request")
+        else -> KvResponse.Error(
+            KvErrorCode.INTERNAL,
+            cause.message ?: cause::class.simpleName ?: "transaction failed",
+        )
+    }
+
+    private fun Exception.isUnconfirmedOutcome(): Boolean = this is RaftProposalNotLeaderException ||
+        this is RaftProposalLeadershipLostException ||
+        this is RaftProposalStoppedException ||
+        this is RaftReadNotLeaderException ||
+        this is RaftReadLeadershipLostException ||
+        this is RaftReadStoppedException ||
+        this is TimeoutCancellationException
 
     private fun KvConditionalBatch.keys(): List<ByteArray> =
         conditions.map { it.key } + mutations.map { it.key }

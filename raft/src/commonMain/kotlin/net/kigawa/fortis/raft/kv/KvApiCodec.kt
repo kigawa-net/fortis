@@ -24,6 +24,7 @@ object KvApiCodec {
     private const val REQUEST_LOOKUP: Byte = 3
     private const val REQUEST_SCAN: Byte = 4
     private const val REQUEST_RANGE_SCAN: Byte = 5
+    private const val REQUEST_SUBMIT_TXN: Byte = 6
 
     private const val RESPONSE_VALUE: Byte = 16
     private const val RESPONSE_ABSENT: Byte = 17
@@ -63,6 +64,11 @@ object KvApiCodec {
 
             is KvRequest.Submit -> {
                 writer.byte(REQUEST_SUBMIT)
+                writer.bytes(encodeBatch(request.batch))
+            }
+
+            is KvRequest.SubmitTxn -> {
+                writer.byte(REQUEST_SUBMIT_TXN)
                 writer.bytes(encodeBatch(request.batch))
             }
 
@@ -138,6 +144,7 @@ object KvApiCodec {
             }
 
             REQUEST_SUBMIT -> KvRequest.Submit(requestId, decodeBatch(reader.bytes()))
+            REQUEST_SUBMIT_TXN -> KvRequest.SubmitTxn(requestId, decodeBatch(reader.bytes()))
             REQUEST_LOOKUP -> KvRequest.Lookup(requestId, decodeBatch(reader.bytes()))
             REQUEST_SCAN -> {
                 val prefix = reader.bytes()

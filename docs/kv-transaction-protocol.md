@@ -1,11 +1,16 @@
-# KV トランザクション公開 API の設計（提案）
+# KV トランザクション公開 API の設計
+
+状態: **slice 1 を library 経路として実装済み**。
+`KvRequest.SubmitTxn` / codec と `MultiGroupKvService` の単一レンジ・跨レンジ経路、
+`KvTransactionCoordinator.submit` の冪等提出を実装した。サーバへの journal グループ配線と
+`ForwardProposal` は未実装。
 
 対象: #24 の残件「レンジを跨ぐ一括更新」。現在の KV サーバは、レンジを跨ぐ
 `Submit`（条件付き batch）を `INVALID_ARGUMENT` で拒否する
 （[kv-api-protocol.md](kv-api-protocol.md) 4 節、[kv-server.md](kv-server.md)）。
 ライブラリとしては 2PC まで実装済み（`raft/.../txn` の `KvTransactionCoordinator`、
 契約は [architecture.md 7 節](architecture.md)）なので、本書はそれを公開プロトコルに
-載せる設計を決めるための提案である。実装はこの doc の確定後に段階的に行う。
+載せる設計を決めるための提案である。slice 1 は実装済み（11 節）、実装は段階的に進める。
 
 ## 1. 目標としないこと
 
@@ -120,3 +125,35 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 
 未決（この doc で決めないこと）: 跨レンジ分岐（方式 C）、対話セッション、
 `TxnStatus` の要求 kind、参加者受付記録の retention（#80）。
+
+## 11. 実装状況（slice 1）
+
+実装済み:
+
+- プロトコル型 `KvRequest.SubmitTxn`（request tag 6）と codec。レスポンス kind の追加は無し
+- `MultiGroupKvService` の `SubmitTxn` 経路。単一レンジは `Submit` に読み替えて当該レンジへ
+  （ジャーナルを介さない。単一レンジ構成のサーバでは `SingleGroupKvService` / `MerkleSingleGroupKvService`
+  が `SubmitTxn` を `Submit` として処理する）。跨レンジは `KvTransactionCoordinator.submit` のジャーナル 2PC
+- `FortisKvServer` は mvcc の複数レンジ構成でジャーナル Group `kv-transaction-journal` を起動し、
+  coordinator を `MultiGroupKvService` へ配線する（merkle の複数レンジは跨レンジ `SubmitTxn` を `Unsupported` で返す）
+- 冪等性: TxnId は `(principal, requestId)` の 128 bit ハッシュ（`kv-<hex>-<hex>`。長さ上限に縛られない）。
+  ジャーナル記録に正規形の digest を保持し（記録フォーマット v2。v1 の記録も読める）、
+  同じ TxnId で別内容なら `DigestMismatch`、確定済みなら同じ `Stored` を返す
+- 上限: 参加者全員の batch を載せたジャーナル記録が 1 MiB を超える提出は、ジャーナルに触れる前に
+  `INVALID_ARGUMENT` で拒否する
+- 条件のみの参加レンジ（変更を持たないレンジ）は `PREPARE` で参加し、条件を prepare の時点で評価する
+
+slice 1 の暫定（slice 2 / 3 または #24 の残件）:
+
+- リーダー配置は案 1。ジャーナルのリーダーでないノードは `NOT_LEADER`（ジャーナルのリーダーへのヒント）、
+  ジャーナルのリーダーでも参加レンジのリーダーでなければ `Unavailable` を返す。
+  実際に提案に必要なリーダーは参加レンジだけで足りるが、転送（`ForwardProposal`）が入るまではこの制約を外せない
+- abort の応答は `Stored(KvReceipt(logIndex, Rejected(-1, 0, logIndex)))`。
+  どの条件が失敗したかは参加者ごとの失敗位置を公開側の条件列に写像していないため、`failedCondition` は `-1`
+- 公開 API 由来の完了済み記録は `collectGarbage` の対象外（冪等再試行を壊さないため。retention は #80）。
+  `openBeforeRevision` で回収された未着手 OPEN 記録への再送は、ジャーナルに痕跡が無いため新規の記録として
+  受け付ける。参加者の受付記録は退役しないため、同じ内容なら同じ確定結果に収束する（6 節の
+  `OutcomeUnknown` 契約とは異なる）。別内容なら参加者の digest 不一致で `DigestMismatch` を返す
+- 単一レンジに収まる `SubmitTxn` はレンジの受付記録、跨レンジはジャーナル記録と、冪等性の名前空間が
+  別々。同じ `requestId` を両方に使い回さないこと（クライアント契約）
+- `TxnStatus`・メトリクス配線（`fortis_raft_txn_*`）・`Lookup` の拡張は未実装

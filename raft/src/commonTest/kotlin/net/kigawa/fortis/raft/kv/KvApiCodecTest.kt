@@ -26,11 +26,16 @@ class KvApiCodecTest {
             conditions = listOf(KvCondition.Absent(key), KvCondition.RevisionEquals(key, 7L)),
             mutations = listOf(KvMutation.Put(key, value), KvMutation.Delete("tenant/b".encodeToByteArray())),
         )
-        for (request in listOf(KvRequest.Submit("req-2", batch), KvRequest.Lookup("req-3", batch))) {
+        for (request in listOf(
+            KvRequest.Submit("req-2", batch),
+            KvRequest.SubmitTxn("req-txn", batch),
+            KvRequest.Lookup("req-3", batch),
+        )) {
             val decoded = KvApiCodec.decodeRequest(KvApiCodec.encodeRequest(request))
             assertEquals(request, decoded)
             val decodedBatch = when (decoded) {
                 is KvRequest.Submit -> decoded.batch
+                is KvRequest.SubmitTxn -> decoded.batch
                 is KvRequest.Lookup -> decoded.batch
                 else -> error("unexpected request $decoded")
             }

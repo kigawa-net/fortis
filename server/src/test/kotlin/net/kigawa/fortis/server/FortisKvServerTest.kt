@@ -14,7 +14,9 @@ import net.kigawa.fortis.raft.kv.KvNodeResolver
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.kv.NettyQuicKvClient
+import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
+import net.kigawa.fortis.raft.kv.KvOutcome
 import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import kotlin.test.Test
@@ -228,6 +230,99 @@ class FortisKvServerTest {
                 assertContentEquals("left".encodeToByteArray(), left.value)
                 val right = assertIs<KvResponse.Value>(clientAfterRestart.call(NODE_ID, KvRequest.GetWithRevision("g5", rightKey)))
                 assertContentEquals("right".encodeToByteArray(), right.value)
+            } finally {
+                clientAfterRestart.close()
+                restarted.close()
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoRangesCommitCrossRangeSubmitTxnThroughTheTransactionJournal() = runBlocking {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        val ranges = listOf(
+            KeyRange("left", null, byteArrayOf(0x80.toByte())),
+            KeyRange("right", byteArrayOf(0x80.toByte()), null),
+        )
+        val leftKey = "txn/tenant-a/c/1".encodeToByteArray()
+        val rightKey = byteArrayOf(0x80.toByte()) + "tenant-b/c/1".encodeToByteArray()
+        val leftValue = "l1".encodeToByteArray()
+        val rightValue = "r1".encodeToByteArray()
+        val crossRange = KvConditionalBatch(
+            conditions = emptyList(),
+            mutations = listOf(KvMutation.Put(leftKey, leftValue), KvMutation.Put(rightKey, rightValue)),
+        )
+        val server = start(directory, ca, cert, privateKey, ranges = ranges)
+        val client = client(server, certificates)
+        try {
+            // 跨レンジ SubmitTxn はジャーナルの 2PC で確定し、両レンジに値が入る
+            val stored = assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.SubmitTxn("t1", crossRange)))
+            assertIs<KvOutcome.Applied>(stored.receipt.outcome)
+            val left = assertIs<KvResponse.Value>(client.call(NODE_ID, KvRequest.GetWithRevision("g1", leftKey)))
+            assertContentEquals(leftValue, left.value)
+            val right = assertIs<KvResponse.Value>(client.call(NODE_ID, KvRequest.GetWithRevision("g2", rightKey)))
+            assertContentEquals(rightValue, right.value)
+
+            // 同じ要求の再送は同じ確定結果に収束する（ジャーナル記録で冪等）
+            assertEquals(stored, client.call(NODE_ID, KvRequest.SubmitTxn("t1", crossRange)))
+            // 同じ requestId で別内容の跨レンジ提出は DigestMismatch（単一レンジに収まる内容はジャーナルを介さない別経路）
+            assertEquals(
+                KvResponse.DigestMismatch,
+                client.call(
+                    NODE_ID,
+                    KvRequest.SubmitTxn(
+                        "t1",
+                        KvConditionalBatch(
+                            emptyList(),
+                            listOf(KvMutation.Put(leftKey, "other".encodeToByteArray()), KvMutation.Put(rightKey, rightValue)),
+                        ),
+                    ),
+                ),
+            )
+
+            // 片方の版が動いた条件付きの跨レンジ提出は abort し、もう片方にも適用しない
+            assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.Submit("bump", put(leftKey, "bumped"))))
+            val aborted = assertIs<KvResponse.Stored>(
+                client.call(
+                    NODE_ID,
+                    KvRequest.SubmitTxn(
+                        "t2",
+                        KvConditionalBatch(
+                            conditions = listOf(KvCondition.RevisionEquals(leftKey, left.revision)),
+                            mutations = listOf(KvMutation.Put(rightKey, "r2".encodeToByteArray())),
+                        ),
+                    ),
+                ),
+            )
+            assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+            assertContentEquals(
+                rightValue,
+                assertIs<KvResponse.Value>(client.call(NODE_ID, KvRequest.GetWithRevision("g3", rightKey))).value,
+            )
+
+            // ジャーナル Group はデータレンジと同じ名前空間に置かれ、公開するレンジには含まれない
+            assertEquals(listOf("left", "right"), server.rangeIds)
+            val rangesDirectory = directory.resolve("data").toRealPath().resolve("nodes").resolve(NODE_ID).resolve("ranges")
+            assertTrue(Files.isDirectory(rangesDirectory.resolve(FortisKvServer.TXN_JOURNAL_RANGE_ID)))
+        } finally {
+            client.close()
+            server.close()
+        }
+        try {
+            // 再起動後もジャーナル記録は残り、同じ要求は再実行せず同じ結果を返す
+            val restarted = start(directory, ca, cert, privateKey, ranges = ranges)
+            val clientAfterRestart = client(restarted, certificates)
+            try {
+                val replayed = assertIs<KvResponse.Stored>(clientAfterRestart.call(NODE_ID, KvRequest.SubmitTxn("t1", crossRange)))
+                assertIs<KvOutcome.Applied>(replayed.receipt.outcome)
+                assertContentEquals(
+                    rightValue,
+                    assertIs<KvResponse.Value>(clientAfterRestart.call(NODE_ID, KvRequest.GetWithRevision("g4", rightKey))).value,
+                )
             } finally {
                 clientAfterRestart.close()
                 restarted.close()

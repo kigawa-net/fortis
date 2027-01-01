@@ -49,7 +49,7 @@ class MerkleSingleGroupKvService(
         return try {
             when (request) {
                 is KvRequest.GetWithRevision -> getWithRevision(request)
-                is KvRequest.Submit -> submit(request)
+                is KvRequest.Submit, is KvRequest.SubmitTxn -> submit(request)
                 is KvRequest.Lookup -> KvResponse.Unsupported("lookup is not supported by the merkle engine")
                 is KvRequest.Scan -> KvResponse.Unsupported("scan is not supported by the merkle engine")
                 is KvRequest.RangeScan -> KvResponse.Unsupported("range scan is not supported by the merkle engine")
@@ -70,11 +70,15 @@ class MerkleSingleGroupKvService(
         return value?.let { KvResponse.Value(it.value, it.revision) } ?: KvResponse.Absent
     }
 
-    private suspend fun submit(request: KvRequest.Submit): KvResponse {
+    private suspend fun submit(request: KvRequest): KvResponse {
         if (runtime.currentNode !is LeaderNode) {
             return KvResponse.Error(KvErrorCode.NOT_LEADER, "not the group leader", runtime.knownLeaderId())
         }
-        val batch = request.batch
+        val batch = when (request) {
+            is KvRequest.Submit -> request.batch
+            is KvRequest.SubmitTxn -> request.batch
+            else -> error("KV submit request must be Submit or SubmitTxn")
+        }
         if (batch.conditions.isNotEmpty()) {
             return KvResponse.Unsupported("conditional batch is not supported by the merkle engine")
         }

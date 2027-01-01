@@ -34,6 +34,9 @@ import net.kigawa.fortis.raft.kv.NettyQuicKvServer
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.logging.LogLevel
+import net.kigawa.fortis.raft.logging.RaftLogger
+import net.kigawa.fortis.raft.metrics.FortisMetrics
+import net.kigawa.fortis.raft.metrics.NoOpMetrics
 import net.kigawa.fortis.raft.log.FileRaftLog
 import net.kigawa.fortis.raft.node.CoroutineRaftTimer
 import net.kigawa.fortis.raft.node.RaftNodeBuilder
@@ -41,6 +44,7 @@ import net.kigawa.fortis.raft.node.RaftTimeoutEvent
 import net.kigawa.fortis.raft.node.RaftTimer
 import net.kigawa.fortis.raft.node.RandomizedRaftElectionTimeoutProvider
 import net.kigawa.fortis.raft.runtime.RaftRuntime
+import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RaftGroupManager
 import net.kigawa.fortis.raft.sharding.RaftStorageNamespace
@@ -57,6 +61,7 @@ import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcChannel
 import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcServer
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsMaterial
+import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
@@ -74,8 +79,9 @@ import kotlin.time.Duration.Companion.seconds
  * 3. [NettyQuicKvServer] で KV API を待ち受け、[HealthEndpoint] で probe と `GET /metrics` を出す
  *
  * 複数レンジでは、単一キーの操作と単一レンジに収まる batch / prefix scan をキーで各 Group へ振り分け、
- * レンジを跨ぐ要求は `INVALID_ARGUMENT` で拒否する（[MultiGroupKvService]）。`RangeScan` は
- * [MultiRangeKvService] が全レンジを横断して処理する。
+ * レンジを跨ぐ `Submit` は `INVALID_ARGUMENT` で拒否する（[MultiGroupKvService]）。跨レンジの
+ * `SubmitTxn` はトランザクション・ジャーナル Group（[TXN_JOURNAL_RANGE_ID]）の 2PC で確定する
+ * （docs/kv-transaction-protocol.md）。`RangeScan` は [MultiRangeKvService] が全レンジを横断して処理する。
  *
  * 単一レンジ `default` の構成では、永続ファイルの配置（`log` / `state` / `snapshot`）とピア RPC の
  * 形式（単一 Group）を従来どおりに保ち、既存の配置と互換にする。
@@ -84,6 +90,7 @@ class FortisKvServer private constructor(
     private val config: ServerConfig,
     private val owner: JvmExclusiveFileOwner,
     private val groups: Map<String, RaftRuntime>,
+    private val transactionJournal: RaftRuntime?,
     val kvServer: NettyQuicKvServer,
     private val health: HealthEndpoint,
     private val metrics: ServerMetrics,
@@ -147,7 +154,11 @@ class FortisKvServer private constructor(
                                         health.close()
                                     } finally {
                                         try {
-                                            groups.values.reversed().forEach { it.stop() }
+                                            try {
+                                                groups.values.reversed().forEach { it.stop() }
+                                            } finally {
+                                                transactionJournal?.stop()
+                                            }
                                         } finally {
                                             job.cancelAndJoin()
                                             owner.close()
@@ -176,6 +187,9 @@ class FortisKvServer private constructor(
     companion object {
         private val LOGGER = System.getLogger(FortisKvServer::class.java.name)
         private val SNAPSHOT_TIMEOUT: Duration = 5.seconds
+
+        /** 跨レンジ `SubmitTxn` の確定を直列化するトランザクション・ジャーナル Group のレンジ ID。 */
+        const val TXN_JOURNAL_RANGE_ID = "kv-transaction-journal"
 
         /**
          * サーバを起動する。[ServerConfig] の必須設定が欠けている場合は [IllegalArgumentException]。
@@ -221,68 +235,41 @@ class FortisKvServer private constructor(
                 val groups = linkedMapOf<String, RaftRuntime>()
                 val services = linkedMapOf<String, KvService>()
                 for (range in ranges) {
-                    val rangeId = range.rangeId
                     val machine = newStateMachine(config.valueEngine)
                     // ランタイム（提案・ReadIndex・タームなど）と applier（適用件数）で同じ集計先を共有する
-                    val groupMetrics = serverMetrics.register(rangeId)
-                    val files = storageFiles(directory, config.nodeId, rangeId, legacyLayout)
-                    val log = FileRaftLog.open(files.log, metrics = groupMetrics)
-                    val state = FileRaftPersistentStateStore(files.state)
-                    val snapshots = FileRaftSnapshotStore.open(files.snapshot)
-                    var runtimeRef: RaftRuntime? = null
-                    val timer = if (config.peers.isEmpty()) {
-                        RaftTimer.None
-                    } else {
-                        CoroutineRaftTimer(
-                            CoroutineScope(job + Dispatchers.Default),
-                            RandomizedRaftElectionTimeoutProvider(
-                                config.electionTimeoutMin,
-                                config.electionTimeoutMax,
-                            ),
-                            config.heartbeatInterval,
-                        ) { event ->
-                            val runtime = runtimeRef ?: return@CoroutineRaftTimer
-                            when (event) {
-                                RaftTimeoutEvent.Election -> runtime.onElectionTimeout()
-                                RaftTimeoutEvent.Heartbeat -> runtime.onHeartbeatTimeout()
-                            }
-                        }
-                    }
-                    val node = RaftNodeBuilder(
-                        nodeId = config.nodeId,
-                        peerIds = config.peers.keys,
-                        persistentStateStore = state,
-                        volatileState = RaftVolatileState(),
-                        log = log,
-                        stateMachine = machine,
-                        timer = timer,
-                    ).withMetrics(groupMetrics).build(snapshots, RaftSnapshotApplier { _, data -> restore(machine, data) })
-                    val transport: RaftTransport = when {
-                        peerChannel == null -> RpcRaftTransport(NoPeers)
-                        legacyLayout -> RpcRaftTransport(peerChannel)
-                        else -> RpcRaftTransport.forGroup(rangeId, peerChannel)
-                    }
-                    val runtime = RaftRuntime(
-                        initialNode = node,
-                        transport = transport,
-                        snapshotStore = snapshots,
-                        proposalCoroutineContext = Dispatchers.IO + job,
-                        snapshotApplier = RaftSnapshotApplier { _, data -> install(machine, data) },
-                        logger = raftLogger,
-                        metrics = groupMetrics,
+                    val runtime = startGroup(
+                        config = config,
+                        directory = directory,
+                        keyRange = range,
+                        legacyLayout = legacyLayout,
+                        machine = machine,
+                        job = job,
+                        peerChannel = peerChannel,
+                        raftLogger = raftLogger,
+                        metrics = serverMetrics.register(range.rangeId),
+                        started = started,
+                        manager = manager,
                     )
-                    runtimeRef = runtime
-                    started += runtime
-                    manager.create(RangeMetadata(range), runtime)
-                    if (config.peers.isEmpty()) {
-                        runtime.onElectionTimeout()
-                        if (runtime.currentNode !is LeaderNode) {
-                            // 単一 voter は即座に過半数に達するはず。達せなかったら設定か状態が壊れている。
-                            error("single-node Fortis did not become leader (node ${config.nodeId}, range $rangeId)")
-                        }
-                    }
-                    groups[rangeId] = runtime
-                    services[rangeId] = singleGroupService(machine, runtime, config.allowedPrincipals)
+                    groups[range.rangeId] = runtime
+                    services[range.rangeId] = singleGroupService(machine, runtime, config.allowedPrincipals)
+                }
+
+                // 複数レンジの mvcc 構成では、跨レンジ SubmitTxn 用のトランザクション・ジャーナル Group を起動する
+                var transactionJournal: RaftRuntime? = null
+                if (ranges.size > 1 && config.valueEngine == "mvcc") {
+                    transactionJournal = startGroup(
+                        config = config,
+                        directory = directory,
+                        keyRange = KeyRange(TXN_JOURNAL_RANGE_ID, null, null),
+                        legacyLayout = false,
+                        machine = StorageEngineStateMachine(MemoryMvccStorageEngine()),
+                        job = job,
+                        peerChannel = peerChannel,
+                        raftLogger = raftLogger,
+                        metrics = null,
+                        started = started,
+                        manager = manager,
+                    )
                 }
 
                 if (peerChannel != null) {
@@ -325,7 +312,11 @@ class FortisKvServer private constructor(
                         if (request is KvRequest.RangeScan) rangeScan.handle(principal, request) else base.handle(principal, request)
                     }
                 } else {
-                    MultiGroupKvService(router, services, rangeScan, config.allowedPrincipals)
+                    // 跨レンジ SubmitTxn はトランザクション・ジャーナルの 2PC で確定する（docs/kv-transaction-protocol.md）
+                    val transactions = transactionJournal?.let { journal ->
+                        KvTransactionCoordinator(router, groups.toMap(), journal)
+                    }
+                    MultiGroupKvService(router, services, rangeScan, config.allowedPrincipals, transactions)
                 }
                 // KV API の要求数を種別と応答の型で数えてから処理へ回す
                 val counted: KvService = KvService { principal, request ->
@@ -371,8 +362,8 @@ class FortisKvServer private constructor(
                         "principals ${config.allowedPrincipals.size}, peers ${config.peers.size})",
                 )
                 return FortisKvServer(
-                    config, owner, groups, kvServer, health, serverMetrics, peerServer, peerChannel,
-                    job, config.snapshotInterval,
+                    config, owner, groups, transactionJournal, kvServer, health, serverMetrics, peerServer,
+                    peerChannel, job, config.snapshotInterval,
                 )
             } catch (failure: Throwable) {
                 runCatching {
@@ -407,6 +398,83 @@ class FortisKvServer private constructor(
                 "peers" to config.peers.size.toString(),
             ),
         )
+
+        /**
+         * 1 個の Raft Group（データレンジまたはトランザクション・ジャーナル）を組み立てて
+         * [RaftGroupManager] に登録する。単一 voter 構成では即座にリーダー選出まで進める。
+         */
+        private suspend fun startGroup(
+            config: ServerConfig,
+            directory: Path,
+            keyRange: KeyRange,
+            legacyLayout: Boolean,
+            machine: RaftStateMachine,
+            job: Job,
+            peerChannel: NettyQuicRaftRpcChannel?,
+            raftLogger: RaftLogger,
+            metrics: FortisMetrics?,
+            started: MutableList<RaftRuntime>,
+            manager: RaftGroupManager,
+        ): RaftRuntime {
+            val rangeId = keyRange.rangeId
+            val files = storageFiles(directory, config.nodeId, rangeId, legacyLayout)
+            val log = FileRaftLog.open(files.log, metrics = metrics)
+            val state = FileRaftPersistentStateStore(files.state)
+            val snapshots = FileRaftSnapshotStore.open(files.snapshot)
+            var runtimeRef: RaftRuntime? = null
+            val timer = if (config.peers.isEmpty()) {
+                RaftTimer.None
+            } else {
+                CoroutineRaftTimer(
+                    CoroutineScope(job + Dispatchers.Default),
+                    RandomizedRaftElectionTimeoutProvider(
+                        config.electionTimeoutMin,
+                        config.electionTimeoutMax,
+                    ),
+                    config.heartbeatInterval,
+                ) { event ->
+                    val runtime = runtimeRef ?: return@CoroutineRaftTimer
+                    when (event) {
+                        RaftTimeoutEvent.Election -> runtime.onElectionTimeout()
+                        RaftTimeoutEvent.Heartbeat -> runtime.onHeartbeatTimeout()
+                    }
+                }
+            }
+            val node = RaftNodeBuilder(
+                nodeId = config.nodeId,
+                peerIds = config.peers.keys,
+                persistentStateStore = state,
+                volatileState = RaftVolatileState(),
+                log = log,
+                stateMachine = machine,
+                timer = timer,
+            ).withMetrics(metrics).build(snapshots, RaftSnapshotApplier { _, data -> restore(machine, data) })
+            val transport: RaftTransport = when {
+                peerChannel == null -> RpcRaftTransport(NoPeers)
+                legacyLayout -> RpcRaftTransport(peerChannel)
+                else -> RpcRaftTransport.forGroup(rangeId, peerChannel)
+            }
+            val runtime = RaftRuntime(
+                initialNode = node,
+                transport = transport,
+                snapshotStore = snapshots,
+                proposalCoroutineContext = Dispatchers.IO + job,
+                snapshotApplier = RaftSnapshotApplier { _, data -> install(machine, data) },
+                logger = raftLogger,
+                metrics = metrics ?: NoOpMetrics,
+            )
+            runtimeRef = runtime
+            started += runtime
+            manager.create(RangeMetadata(keyRange), runtime)
+            if (config.peers.isEmpty()) {
+                runtime.onElectionTimeout()
+                if (runtime.currentNode !is LeaderNode) {
+                    // 単一 voter は即座に過半数に達するはず。達せなかったら設定か状態が壊れている。
+                    error("single-node Fortis did not become leader (node ${config.nodeId}, range $rangeId)")
+                }
+            }
+            return runtime
+        }
 
         private fun newStateMachine(valueEngine: String): RaftStateMachine = when (valueEngine) {
             "merkle" -> MerkleKvStateMachine(KvEngine(MemoryKvRecordStore(), MemoryMerkleNodeStore()))
