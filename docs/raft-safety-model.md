@@ -12,7 +12,7 @@ Raft 単一グループの安全性と KV の正しさを、実ネットワー�
 | --- | --- |
 | `SimCluster` | 仮想時間（`runTest`）の上で 3 / 5 voter の Raft を動かすクラスタ。`start()` 以降のすべての操作は決定的 |
 | `FaultPolicy` | RPC ごとの故障の確率（喪失・重複・遅延）。0 なら正規経路 |
-| `SimNetwork` | ノード対ごとの双方向分断（`cut` / `isolate` / `heal`） |
+| `SimNetwork` | ノード対ごとの分断（双方向の `cut` / `isolate`、一方向の `cutOneWay` / `isolateOutgoing`、`heal`） |
 | `FaultyTransport` | シードで決まる喪失（`RaftPeerUnavailableException`）・重複（同じ要求を 2 回）・遅延（仮想時間で 20〜80ms）を注入し、票とリーダーの観測を記録する |
 | `SimStateMachine` | 適用履歴を記録する状態機械。再起動後の log リプレイによる再適用は冪等に無視する |
 
@@ -57,6 +57,9 @@ leader completeness の必要条件を検査する）。
 
 - 3 voter × seed 1〜3（25 ステップ）、5 voter × seed 1〜2（15 ステップ）。故障は
   drop 8% / duplicate 8% / delay 20% で混合注入する
+- 決定論的な非対称分断のテストもある（`asymmetricNetworkCutOnlyBlocksOneDirection`）:
+  リーダーからの送信だけを落とすと、受信した RequestVote で旧リーダーが降格し、
+  残りの多数派が新リーダーを選び、回復後に台帳へ収束する
 - 1 実行は仮想時間で完結し wall clock の sleep がない。CI での実行時間は既存の
   `RaftNetworkPartitionTest` と同程度（数秒）に収まる
 - seed の追加は `RaftSimSafetyTest` のループ範囲を広げるだけでよい。CI の実行時間上限を

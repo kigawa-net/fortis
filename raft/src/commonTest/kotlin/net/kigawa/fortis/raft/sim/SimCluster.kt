@@ -242,7 +242,13 @@ class SimCluster(
 
     fun cut(a: String, b: String) = network.cut(a, b)
 
+    /** [from] から [to] への RPC だけを落とす非対称分断。逆方向は通る。 */
+    fun cutOneWay(from: String, to: String) = network.cutOneWay(from, to)
+
     fun isolate(alone: String) = network.isolate(alone)
+
+    /** [alone] からの送信だけを落とす（受信と応答は通る）。 */
+    fun isolateOutgoing(alone: String) = network.isolateOutgoing(alone)
 
     fun heal() = network.heal()
 

@@ -44,6 +44,55 @@ class RaftSimSafetyTest {
         }
     }
 
+    @Test
+    fun asymmetricNetworkCutOnlyBlocksOneDirection() {
+        val network = SimNetwork(setOf("a", "b"))
+        network.cutOneWay("a", "b")
+        assertTrue(!network.connected("a", "b"))
+        assertTrue(network.connected("b", "a"))
+        network.isolateOutgoing("b")
+        assertTrue(!network.connected("b", "a"))
+        network.heal()
+        assertTrue(network.connected("a", "b"))
+        assertTrue(network.connected("b", "a"))
+    }
+
+    /**
+     * 非対称分断のシナリオ: リーダーからの送信だけを落とす。リーダーのハートビートは届かず、
+     * 他のノードが選挙を始めて新しい任期の RequestVote をリーダーへ送る（受信は通る）ので、
+     * 旧リーダーは降格し、残りの多数派が新しいリーダーを選ぶ。回復後は全ノードが収束する。
+     */
+    @Test
+    fun outgoingIsolatedLeaderLosesLeadershipAndClusterRecovers() = runTest {
+        val cluster = SimCluster(this, listOf("node-1", "node-2", "node-3"))
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+
+        val oldLeader = cluster.nodes().single { it.isLeader }
+        cluster.isolateOutgoing(oldLeader.nodeId)
+        cluster.advance(2.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        assertTrue(!oldLeader.isLeader, "outgoing-isolated leader must step down")
+        assertTrue(cluster.checkInvariants().isEmpty(), "violations: ${cluster.checkInvariants()}")
+
+        val outcome = cluster.clientPut()
+        assertEquals(PutOutcome.COMMITTED, outcome.outcome)
+        assertTrue(cluster.checkInvariants().isEmpty(), "violations: ${cluster.checkInvariants()}")
+
+        cluster.healAndSettle()
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val violations = cluster.checkInvariants()
+        assertTrue(violations.isEmpty(), "final violations=$violations")
+        val coverage = cluster.checkLedgerCoverage()
+        assertTrue(coverage.isEmpty(), "ledger violations=$coverage")
+        cluster.stopAll()
+    }
+
     /**
      * harness 効果の証明 1: 「fsync 前の追記を失う」壊れたディスクを模す。
      * リーダーと分断された多数派パートナだけが知る commit 済みエントリが、

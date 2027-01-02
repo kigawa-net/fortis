@@ -29,28 +29,41 @@ data class FaultPolicy(
 }
 
 /**
- * ノード対ごとの分断を保持する。分断は双方向に RPC を落とす。
+ * ノード対ごとの分断を保持する。分断は双方向または一方向（[cutOneWay]）で RPC を落とす。
  * [heal] まで分断は持続する。
  */
 class SimNetwork(private val nodeIds: Set<String>) {
-    private val cuts = mutableSetOf<Set<String>>()
+    private val cuts = mutableSetOf<Pair<String, String>>()
 
     /** ノード対を分断する（双方向）。 */
     fun cut(a: String, b: String) {
-        require(a in nodeIds && b in nodeIds) { "unknown node: $a / $b" }
-        cuts += setOf(a, b)
+        cutOneWay(a, b)
+        cutOneWay(b, a)
     }
 
-    /** [alone] を他の全ノードから孤立させる。 */
+    /** [from] から [to] への RPC だけを落とす（非対称分断）。逆方向は通る。 */
+    fun cutOneWay(from: String, to: String) {
+        require(from in nodeIds && to in nodeIds) { "unknown node: $from / $to" }
+        require(from != to) { "cannot cut a node from itself: $from" }
+        cuts += from to to
+    }
+
+    /** [alone] を他の全ノードから孤立させる（双方向）。 */
     fun isolate(alone: String) {
         for (other in nodeIds - alone) cut(alone, other)
+    }
+
+    /** [alone] からの送信だけを落とす。他のノードからの受信と応答は通る。 */
+    fun isolateOutgoing(alone: String) {
+        require(alone in nodeIds) { "unknown node: $alone" }
+        for (other in nodeIds - alone) cutOneWay(alone, other)
     }
 
     fun heal() {
         cuts.clear()
     }
 
-    fun connected(from: String, to: String): Boolean = setOf(from, to) !in cuts
+    fun connected(from: String, to: String): Boolean = (from to to) !in cuts
 }
 
 /**
