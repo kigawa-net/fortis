@@ -11,7 +11,7 @@ import kotlin.time.Duration.Companion.seconds
  * KV サーバの起動設定。すべて環境変数から読む（コンテナ前提）。
  *
  * 必須: [dataDir] [nodeId] [tlsCertificatePath] [tlsPrivateKeyPath] [tlsCaPath] [allowedPrincipals]
- * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [peers] [ranges] [metricsEnabled] [requestLogEnabled]
+ * 任意: [kvHost] [kvPort] [healthHost] [healthPort] [snapshotInterval] [mvccGcRetainRevisions] [peers] [ranges] [metricsEnabled] [requestLogEnabled]
  * ほか Raft 関連
  *
  * 必須項目が欠けている場合は fail-closed で [IllegalArgumentException] を投げる。
@@ -48,6 +48,11 @@ data class ServerConfig(
     val heartbeatInterval: Duration,
     /** 起動するレンジ構成。キー順に並び全域を覆う。既定は単一レンジ [DEFAULT_RANGE_ID]。 */
     val ranges: List<KeyRange> = listOf(KeyRange(DEFAULT_RANGE_ID, null, null)),
+    /**
+     * MVCC GC の保持窓（Raft log index の差）。スナップショット間隔ごとにリーダーが
+     * `latest - retain` 未満を圧縮する境界をログで複製する。`-1` で無効。
+     */
+    val mvccGcRetainRevisions: Long = DEFAULT_MVCC_GC_RETAIN_REVISIONS,
     /** Prometheus text 形式のメトリクスを probe ポートの `GET /metrics` で出すか。既定は出す。 */
     val metricsEnabled: Boolean = true,
     /** KV API の要求単位の構造化ログ（`FORTIS_REQUEST_LOG`）を出すか。流量が多いため既定は出さない。 */
@@ -64,6 +69,7 @@ data class ServerConfig(
         const val VALUE_ENGINE_MERKLE: String = "merkle"
         const val DEFAULT_VALUE_ENGINE: String = VALUE_ENGINE_MVCC
         val VALUE_ENGINES: Set<String> = setOf(VALUE_ENGINE_MVCC, VALUE_ENGINE_MVCC_DISK, VALUE_ENGINE_MERKLE)
+        const val DEFAULT_MVCC_GC_RETAIN_REVISIONS: Long = 10_000
 
         /** MVCC 系（RangeScan と跨レンジ SubmitTxn に対応する）のエンジンか。 */
         fun isMvcc(valueEngine: String): Boolean =
@@ -131,6 +137,11 @@ data class ServerConfig(
                         }
                     },
                 snapshotInterval = env.duration("FORTIS_SNAPSHOT_INTERVAL_SECONDS", DEFAULT_SNAPSHOT_INTERVAL),
+                mvccGcRetainRevisions = env.long(
+                    "FORTIS_MVCC_GC_RETAIN_REVISIONS",
+                    DEFAULT_MVCC_GC_RETAIN_REVISIONS,
+                    minimum = -1,
+                ),
                 peers = peers,
                 peerHost = env["FORTIS_PEER_HOST"]?.takeIf { it.isNotBlank() } ?: DEFAULT_PEER_HOST,
                 peerPort = env.port("FORTIS_PEER_PORT", DEFAULT_PEER_PORT),
@@ -179,6 +190,14 @@ data class ServerConfig(
             val millis = raw.toLongOrNull()?.takeIf { it > 0 }
                 ?: throw IllegalArgumentException("$key must be a positive integer (milliseconds): $raw")
             return millis.milliseconds
+        }
+
+        private fun Map<String, String>.long(key: String, default: Long, minimum: Long): Long {
+            val raw = this[key]?.takeIf { it.isNotBlank() } ?: return default
+            val value = raw.toLongOrNull()
+                ?: throw IllegalArgumentException("$key must be an integer: $raw")
+            require(value >= minimum) { "$key must be >= $minimum: $raw" }
+            return value
         }
 
         private fun parsePeers(spec: String?): Map<String, Pair<String, Int>> {

@@ -42,6 +42,7 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 | `FORTIS_KV_PORT` | | KV のポート（既定 `7443`、QUIC = UDP） |
 | `FORTIS_HEALTH_HOST` / `FORTIS_HEALTH_PORT` | | health の待ち受け（既定 `0.0.0.0:8081`、TCP） |
 | `FORTIS_SNAPSHOT_INTERVAL_SECONDS` | | スナップショット間隔（既定 `300`） |
+| `FORTIS_MVCC_GC_RETAIN_REVISIONS` | | リーダーが定期 MVCC GC で残す版の窓（Raft log index の差、既定 `10000`）。`-1` で GC を無効にする。スナップショット間隔ごとに `latest - 窓` 未満を圧縮する（[MVCC 契約](mvcc-contract.md)） |
 | `FORTIS_PEERS` | | 自分以外の全 voter を `nodeId=host:port` のカンマ区切りで列挙。空（既定）は単一ノード |
 | `FORTIS_METRICS` | | probe ポートの `GET /metrics` を出すか（既定: 出す）。`false` / `0` / `off` で無効 |
 | `FORTIS_REQUEST_LOG` | | KV API の要求単位の構造化ログを出すか（既定: 出さない）。要求 1 件ごとに `kv request request_id=... kind=... response=... code=... duration_ms=... principal=...` を INFO で出す。`true` / `1` で有効。流量に注意。key / value は出さない |
@@ -117,6 +118,7 @@ probe ポートは認証しません。メトリクスに載るのは term・ind
   クローズ（SIGTERM / SIGINT）でロックを解放します。
 - **複数レンジ（`FORTIS_RANGES`）。** レンジごとに独立した Raft Group（ログ・永続状態・スナップショット・
   状態機械・選挙）を起動し、ピア RPC は 1 つの QUIC サーバ上でグループ ID 付きのフレームに多重化する。
+  スナップショット保存・ログ圧縮・定期 MVCC GC はデータレンジに加えてトランザクション・ジャーナル Group も対象にする。
   単一キーの操作と、単一レンジに収まる batch / prefix scan はキーから担当 Group を解決して振り分ける。
   `Submit` でレンジを跨ぐ batch や、複数レンジに跨る prefix（空 prefix を含む）の `Scan` は
   `INVALID_ARGUMENT` で拒否する（[KV API プロトコル](kv-api-protocol.md) 4 節）。`RangeScan` は全レンジを

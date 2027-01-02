@@ -192,7 +192,7 @@ voter かどうかを検証しない）。取り除いた `nodeId` を別のデ�
 | `snapshot`（同上の `raft.snapshot`） | スナップショット | **消さない**。ログの圧縮で切り捨てられた範囲のデータはスナップショットにしか無い |
 | `mvcc/base` / `mvcc/tail`（複数レンジでは `nodes/<nodeId>/ranges/<rangeId>/mvcc/`。`FORTIS_VALUE_ENGINE=mvcc-disk` のときだけ） | 永続 MVCC エンジンの履歴（base = チェックポイント、tail = 追記 WAL） | 消しても Raft ログ・スナップショットからの再適用で復元できるが、起動が遅くなる。**単一プロセスからのみ開く**ので、動作中にコピー・編集しない |
 
-- リーダーは `FORTIS_SNAPSHOT_INTERVAL_SECONDS`（既定 300）ごとにスナップショットを取り、ログを圧縮する。
+- リーダーは `FORTIS_SNAPSHOT_INTERVAL_SECONDS`（既定 300）ごとに、新しい適用があれば MVCC GC の境界をログに提案し（保持窓は `FORTIS_MVCC_GC_RETAIN_REVISIONS`、既定 10000、`-1` で無効）、スナップショットを取ってログを圧縮する。対象はデータレンジと、複数レンジ構成のトランザクション・ジャーナル Group（`kv-transaction-journal`）を含む。
   `fortis_raft_snapshots_taken_total` / `fortis_raft_compactions_total` で進行を見る。フォロワーは書かない
 - ディスクが一杯になると提案を確定できなくなり、クライアントには `OutcomeUnknown` / `Unavailable` が返る。
   データディレクトリの使用率警報は必須

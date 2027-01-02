@@ -44,7 +44,8 @@
 - `groupId` / `placementEpoch` の返却、複数 Range・複数 Group にまたがる scan はこの単一 Group API では非対応。
   別 API として [multi-range-scan-contract.md](multi-range-scan-contract.md) の `MultiRangeScanClient` を実装済み（MVP・公開プロトコル未接続）。
 - Watch（#32）による再走査トリガ、Client SDK（#33）、`scanAtRevisionV1` の capability 広告。
-- **MVCC の compact 下限（`compactedFloor`）は snapshot に含まれない。** snapshot 復元後の新 Leader は下限を 0 とみなすため、compact 済みの古い revision の cursor を拒否できない。現在 Raft 層は compact を呼ばないため実害はないが、compact を導入する前に解決が必要。
+- v2 スナップショットは `compactedFloor` を含み、復元後も compact 済みの古い revision の cursor は `RevisionCompacted` で拒否する
+  （v1 スナップショットは floor 0 として読む）。サーバはスナップショット間隔ごとに MVCC GC の境界をログで複製して compact を進める。
 - メモリ MVCC 実装はページごとに全キーを整列する（O(n log n)）。性能・メモリ予算・レート制限は未定義。
 - 3 voter 実プロセス・QUIC・クラッシュ注入による E2E 検証は未実施。
 

@@ -42,6 +42,7 @@
 - `RaftRuntime.gcFloorGuard` にこの関数を設定すると、リーダーは `proposeCollectGarbage` の safe point を保護版まで下げる（`min(guard, safePoint)`）。safe point は 1 エントリのログで複製されるため、各レプリカの floor は決定論的に同じ値に収束する。
 - 保護は `commit()` / `abort()` が確定した時点、またはジャーナル記録が完了済みに進んだ・削除された時点で解除される。結果不明（`KvTransactionOutcomeUnknownException`）のトランザクションは保護を維持し、記録の GC で解除する。`begin()` が開始を記録できなかった場合は保護を登録しない。
 - 保護はリーダー上の active transaction を対象とする。フォロワーの active read（quorum read の返答待ち）と、跨レンジスキャンのカーソルが保持する版は保護対象外であり、GC が版を失った場合は `ScanResult.RevisionCompacted`（部分結果は返さない）で fail closed とし、新しい revision で最初から再スキャンする責務をクライアントに持たせる。リーダー交代後の未確定トランザクションの確定自体は `PREPARE` 受付記録（GC されない）で完結するため、floor の進行で壊れない。
+- `FortisKvServer` はリーダーでスナップショット間隔（`FORTIS_SNAPSHOT_INTERVAL_SECONDS`、既定 300 秒）ごとに、最後のスナップショット以降に新しい適用があれば `proposeCollectGarbage(retainRevisions)` を提案し、その後にスナップショットを保存する。保持窓は `FORTIS_MVCC_GC_RETAIN_REVISIONS`（既定 10000、`-1` で無効）。対象はデータレンジと、複数レンジ構成のトランザクション・ジャーナル Group（`kv-transaction-journal`）を含む。複数レンジの MVCC 構成では各データレンジの `gcFloorGuard` に `KvTransactionCoordinator.minActiveReadRevision` を配線する。`merkle` エンジンでは GC を提案しない。
 
 ## 後課題
 

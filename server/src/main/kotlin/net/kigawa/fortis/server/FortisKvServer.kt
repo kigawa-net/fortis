@@ -49,6 +49,9 @@ import net.kigawa.fortis.raft.node.RaftNodeBuilder
 import net.kigawa.fortis.raft.node.RaftTimeoutEvent
 import net.kigawa.fortis.raft.node.RaftTimer
 import net.kigawa.fortis.raft.node.RandomizedRaftElectionTimeoutProvider
+import net.kigawa.fortis.raft.runtime.RaftProposalLeadershipLostException
+import net.kigawa.fortis.raft.runtime.RaftProposalNotLeaderException
+import net.kigawa.fortis.raft.runtime.RaftProposalStoppedException
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
@@ -117,9 +120,18 @@ class FortisKvServer private constructor(
         while (isActive) {
             delay(snapshotEvery)
             // スナップショットの書き出しは開始したら完了まで待つ（クローズとの競合を避ける）
-            withContext(NonCancellable) { groups.values.forEach { saveSnapshotIfBehind(it) } }
+            withContext(NonCancellable) {
+                maintainedRuntimes().forEach { runtime ->
+                    collectMvccGarbage(runtime)
+                    saveSnapshotIfBehind(runtime)
+                }
+            }
         }
     }
+
+    /** スナップショットと MVCC GC の対象。データレンジに加え、複数レンジ構成のジャーナル Group も含む。 */
+    private fun maintainedRuntimes(): List<RaftRuntime> =
+        transactionJournal?.let { groups.values.toList() + it } ?: groups.values.toList()
 
     /** KV API の実アドレス（ポート0指定時は割り当て後の値）。 */
     val kvAddress: RaftPeerAddress get() = kvServer.boundAddress
@@ -186,7 +198,7 @@ class FortisKvServer private constructor(
                     snapshotLoop.cancelAndJoin()
                 } finally {
                     try {
-                        groups.values.forEach { saveSnapshotIfBehind(it) }
+                        maintainedRuntimes().forEach { saveSnapshotIfBehind(it) }
                     } finally {
                         try {
                             kvServer.stop()
@@ -229,6 +241,33 @@ class FortisKvServer private constructor(
         if (appliedIndex > compactedIndex) {
             owner.verifyLockFileIdentity()
             runtime.saveMvccSnapshot()
+        }
+    }
+
+    /**
+     * リーダーなら、最後のスナップショット以降に適用があるときに MVCC GC の境界をログで複製する。
+     * 境界は `latest - [ServerConfig.mvccGcRetainRevisions]` を基本とし、active transaction が
+     * 保持する読み取り版は [RaftRuntime.gcFloorGuard]（[KvTransactionCoordinator.minActiveReadRevision]）
+     * で下限を下げる。スナップショットと同じ間隔で、スナップショットより前に呼ぶ。
+     */
+    private suspend fun collectMvccGarbage(runtime: RaftRuntime) {
+        if (!ServerConfig.isMvcc(config.valueEngine)) return
+        if (config.mvccGcRetainRevisions < 0) return
+        if (runtime.currentNode !is LeaderNode) return
+        val appliedIndex = runtime.readIndex(SNAPSHOT_TIMEOUT).index
+        val compactedIndex = runtime.currentNode.log.snapshotMetadata()?.lastIncludedIndex ?: 0L
+        // 新しい適用が無ければ GC する版も無い（GC 提案自体が新しい適用になるため、ここで止める）
+        if (appliedIndex <= compactedIndex) return
+        try {
+            runtime.proposeCollectGarbage(config.mvccGcRetainRevisions)
+        } catch (_: TimeoutCancellationException) {
+            // 確定できなかった。次の周期で再試行する
+        } catch (_: RaftProposalNotLeaderException) {
+            // リーダー交代。次の周期で新しいリーダーが行う
+        } catch (_: RaftProposalLeadershipLostException) {
+            // 同上
+        } catch (_: RaftProposalStoppedException) {
+            // 停止中
         }
     }
 
@@ -397,6 +436,12 @@ class FortisKvServer private constructor(
                             metrics = serverMetrics.transactionMetrics,
                             forwardParticipant = forwardParticipant,
                         )
+                    }
+                    if (transactions != null) {
+                        // active transaction の読み取り版は GC 境界の下限にする（docs/mvcc-contract.md）
+                        for ((rangeId, runtime) in groups) {
+                            runtime.gcFloorGuard = { transactions.minActiveReadRevision(rangeId) }
+                        }
                     }
                     // 提案転送（docs/kv-transaction-protocol.md 5 節）: フォロワーはジャーナルの
                     // リーダーへ SubmitTxn を 1 ホップで転送する。転送先がさらに転送することはない

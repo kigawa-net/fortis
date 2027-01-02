@@ -31,6 +31,30 @@ class ServerConfigTest {
         assertEquals(ServerConfig.DEFAULT_HEALTH_PORT, config.healthPort)
         assertEquals(setOf("recl", "other"), config.allowedPrincipals)
         assertEquals(ServerConfig.DEFAULT_SNAPSHOT_INTERVAL, config.snapshotInterval)
+        assertEquals(ServerConfig.DEFAULT_MVCC_GC_RETAIN_REVISIONS, config.mvccGcRetainRevisions)
+    }
+
+    @Test
+    fun mvccGcRetainRevisionsIsParsedAndValidated() {
+        assertEquals(
+            500L,
+            ServerConfig.fromEnv(env("FORTIS_MVCC_GC_RETAIN_REVISIONS" to "500")).mvccGcRetainRevisions,
+        )
+        assertEquals(
+            0L,
+            ServerConfig.fromEnv(env("FORTIS_MVCC_GC_RETAIN_REVISIONS" to "0")).mvccGcRetainRevisions,
+        )
+        // -1 は GC 無効
+        assertEquals(
+            -1L,
+            ServerConfig.fromEnv(env("FORTIS_MVCC_GC_RETAIN_REVISIONS" to "-1")).mvccGcRetainRevisions,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_MVCC_GC_RETAIN_REVISIONS" to "-2"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            ServerConfig.fromEnv(env("FORTIS_MVCC_GC_RETAIN_REVISIONS" to "many"))
+        }
     }
 
     @Test

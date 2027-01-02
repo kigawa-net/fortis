@@ -6,6 +6,7 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.raft.kv.KvConditionalBatch
@@ -27,6 +28,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -215,6 +217,74 @@ class FortisKvServerTest {
             }
         } finally {
             directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun journalGroupIsIncludedInSnapshotAndGcLoop() = runBlocking {
+        val certificates = ServerTestCertificates.create()
+        for (engine in listOf(ServerConfig.VALUE_ENGINE_MVCC, ServerConfig.VALUE_ENGINE_MVCC_DISK)) {
+            val directory = Files.createTempDirectory("fortis-server-")
+            val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+            val ranges = listOf(
+                KeyRange("left", null, byteArrayOf(0x80.toByte())),
+                KeyRange("right", byteArrayOf(0x80.toByte()), null),
+            )
+            val leftKey = "journal/tenant-a/c/1".encodeToByteArray()
+            val rightKey = byteArrayOf(0x80.toByte()) + "tenant-b/c/1".encodeToByteArray()
+            val crossRange = KvConditionalBatch(
+                conditions = emptyList(),
+                mutations = listOf(
+                    KvMutation.Put(leftKey, "l1".encodeToByteArray()),
+                    KvMutation.Put(rightKey, "r1".encodeToByteArray()),
+                ),
+            )
+            try {
+                val server = start(
+                    directory, ca, cert, privateKey,
+                    ranges = ranges,
+                    valueEngine = engine,
+                    snapshotInterval = 200.milliseconds,
+                    mvccGcRetainRevisions = 1,
+                )
+                val client = client(server, certificates)
+                try {
+                    for (i in 1..3) {
+                        assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.SubmitTxn("journal-$i", crossRange)))
+                    }
+                    // スナップショットループがジャーナル Group も対象にしていること
+                    val snapshot = directory.resolve("data").toRealPath()
+                        .resolve("nodes").resolve(NODE_ID).resolve("ranges")
+                        .resolve(FortisKvServer.TXN_JOURNAL_RANGE_ID).resolve("raft.snapshot")
+                    val deadline = System.nanoTime() + 15_000_000_000L
+                    while (!Files.isRegularFile(snapshot) && System.nanoTime() < deadline) delay(50)
+                    assertTrue(Files.isRegularFile(snapshot), "journal snapshot was not written ($engine)")
+                } finally {
+                    client.close()
+                }
+                server.close()
+
+                // ジャーナルのスナップショットから復元しても冪等再送は同じ結果に収束する
+                val restarted = start(
+                    directory, ca, cert, privateKey,
+                    ranges = ranges,
+                    valueEngine = engine,
+                    snapshotInterval = 60.seconds,
+                    mvccGcRetainRevisions = 1,
+                )
+                val reopened = client(restarted, certificates)
+                try {
+                    val replayed = assertIs<KvResponse.Stored>(
+                        reopened.call(NODE_ID, KvRequest.SubmitTxn("journal-1", crossRange)),
+                    )
+                    assertIs<KvOutcome.Applied>(replayed.receipt.outcome)
+                } finally {
+                    reopened.close()
+                    restarted.close()
+                }
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
         }
     }
 
@@ -526,6 +596,117 @@ class FortisKvServerTest {
         }
     }
 
+    @Test
+    fun periodicGcCompactsOldRevisionsOnLeader() = runBlocking {
+        val certificates = ServerTestCertificates.create()
+        for (engine in listOf(ServerConfig.VALUE_ENGINE_MVCC, ServerConfig.VALUE_ENGINE_MVCC_DISK)) {
+            val directory = Files.createTempDirectory("fortis-server-")
+            val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+            try {
+                val server = start(
+                    directory, ca, cert, privateKey,
+                    valueEngine = engine,
+                    snapshotInterval = 200.milliseconds,
+                    mvccGcRetainRevisions = 1,
+                )
+                val client = client(server, certificates)
+                var firstRevision = 0L
+                try {
+                    for (i in 1..5) {
+                        val stored = assertIs<KvResponse.Stored>(
+                            client.call(NODE_ID, KvRequest.Submit("gc-$i", put(key, "v$i"))),
+                        )
+                        if (i == 1) firstRevision = stored.receipt.logIndex
+                    }
+                    // スナップショット間隔ごとの GC 提案で、保持窓（1 版）より古い版が圧縮されるのを待つ
+                    val deadline = System.nanoTime() + 15_000_000_000L
+                    var compacted = false
+                    while (System.nanoTime() < deadline) {
+                        val response = client.call(
+                            NODE_ID,
+                            KvRequest.Scan("old-rev-${System.nanoTime()}", "recl/".encodeToByteArray(), firstRevision, null, 10),
+                        )
+                        if (response is KvResponse.RevisionCompacted) {
+                            compacted = true
+                            assertTrue(response.floor >= firstRevision)
+                            break
+                        }
+                        delay(50)
+                    }
+                    assertTrue(compacted, "old revision $firstRevision was not compacted by periodic GC ($engine)")
+                    // 最新版は読める
+                    val latest = assertIs<KvResponse.Value>(client.call(NODE_ID, KvRequest.GetWithRevision("latest", key)))
+                    assertContentEquals("v5".encodeToByteArray(), latest.value)
+                } finally {
+                    client.close()
+                }
+                server.close()
+
+                // 再起動しても floor は保たれ、古い revision は拒否されたまま最新版は読める
+                val restarted = start(
+                    directory, ca, cert, privateKey,
+                    valueEngine = engine,
+                    snapshotInterval = 60.seconds,
+                    mvccGcRetainRevisions = 1,
+                )
+                val reopened = client(restarted, certificates)
+                try {
+                    val old = reopened.call(
+                        NODE_ID,
+                        KvRequest.Scan("old-rev-after-restart", "recl/".encodeToByteArray(), firstRevision, null, 10),
+                    )
+                    assertIs<KvResponse.RevisionCompacted>(old)
+                    val latest = assertIs<KvResponse.Value>(reopened.call(NODE_ID, KvRequest.GetWithRevision("latest-2", key)))
+                    assertContentEquals("v5".encodeToByteArray(), latest.value)
+                } finally {
+                    reopened.close()
+                    restarted.close()
+                }
+            } finally {
+                directory.toFile().deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun periodicGcDoesNotAdvanceRevisionsWhenDisabled() = runBlocking {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        try {
+            val server = start(
+                directory, ca, cert, privateKey,
+                snapshotInterval = 150.milliseconds,
+                mvccGcRetainRevisions = -1,
+            )
+            val client = client(server, certificates)
+            try {
+                var firstRevision = 0L
+                for (i in 1..5) {
+                    val stored = assertIs<KvResponse.Stored>(
+                        client.call(NODE_ID, KvRequest.Submit("nogc-$i", put(key, "v$i"))),
+                    )
+                    if (i == 1) firstRevision = stored.receipt.logIndex
+                }
+                // 無効時はスナップショットが書き出されても旧版は残る
+                delay(800)
+                val page = assertIs<KvResponse.ScanPage>(
+                    client.call(
+                        NODE_ID,
+                        KvRequest.Scan("old-rev", "recl/".encodeToByteArray(), firstRevision, null, 10),
+                    ),
+                )
+                assertEquals(firstRevision, page.revision)
+                assertEquals(1, page.entries.size)
+            } finally {
+                client.close()
+            }
+            server.close()
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
     private suspend fun start(
         directory: Path,
         ca: Path,
@@ -535,9 +716,14 @@ class FortisKvServerTest {
         ranges: List<KeyRange> = listOf(KeyRange(ServerConfig.DEFAULT_RANGE_ID, null, null)),
         metricsEnabled: Boolean = true,
         valueEngine: String = ServerConfig.DEFAULT_VALUE_ENGINE,
+        snapshotInterval: Duration = 60.seconds,
+        mvccGcRetainRevisions: Long = ServerConfig.DEFAULT_MVCC_GC_RETAIN_REVISIONS,
     ): FortisKvServer = withContext(Dispatchers.IO) {
         FortisKvServer.start(
-            serverConfig(directory, ca, cert, privateKey, principals, ranges, metricsEnabled, valueEngine),
+            serverConfig(
+                directory, ca, cert, privateKey, principals, ranges, metricsEnabled, valueEngine,
+                snapshotInterval, mvccGcRetainRevisions,
+            ),
         )
     }
 
@@ -555,6 +741,8 @@ class FortisKvServerTest {
         ranges: List<KeyRange> = listOf(KeyRange(ServerConfig.DEFAULT_RANGE_ID, null, null)),
         metricsEnabled: Boolean = true,
         valueEngine: String = ServerConfig.DEFAULT_VALUE_ENGINE,
+        snapshotInterval: Duration = 60.seconds,
+        mvccGcRetainRevisions: Long = ServerConfig.DEFAULT_MVCC_GC_RETAIN_REVISIONS,
     ) = ServerConfig(
         dataDir = directory.resolve("data"),
         nodeId = NODE_ID,
@@ -567,7 +755,8 @@ class FortisKvServerTest {
         tlsPrivateKeyPath = privateKey.toString(),
         tlsCaPath = ca.toString(),
         allowedPrincipals = principals.split(',').map { it.trim() }.toSet(),
-        snapshotInterval = 60.seconds,
+        snapshotInterval = snapshotInterval,
+        mvccGcRetainRevisions = mvccGcRetainRevisions,
         peers = emptyMap(),
         peerHost = "127.0.0.1",
         peerPort = 0,
