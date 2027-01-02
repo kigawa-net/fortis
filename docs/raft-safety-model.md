@@ -62,7 +62,35 @@ leader completeness の必要条件を検査する）。
 - seed の追加は `RaftSimSafetyTest` のループ範囲を広げるだけでよい。CI の実行時間上限を
   守るため、seed 数の大幅な増加は別 PR で段階的に行う
 
-## 5. リグレッション方針
+## 5. クライアント履歴の線形化検査（`LinearizabilityChecker`）
+
+`raft/.../sim/LinearizabilityChecker.kt` に、Put / Delete / Read の単一キー KV 逐次仕様
+（初期値は存在しない）に対する線形化チェッカーを追加した（#57 の受け入れ条件 3）。
+
+- 履歴は `HistoryOperation(requestId, operation, invoke, complete, result)` の列で表す。
+  `invoke` は呼び出し時刻、`complete` は応答時刻（仮想時間の論理 tick）。
+  `result` は `Ok`（Put / Delete）、`ReadValue(value)`（Read、`null` は不在）、
+  `Unknown`（タイムアウトなどで結果不明）
+- **完了操作**（`complete` と `Unknown` 以外の `result` があるもの）は、応答時刻までの間に
+  線形化点を持ち、実時間順（ある操作の応答が次の操作の呼び出しより前なら先に線形化）を
+  守らなければならない。操作順の候補ごとに各操作を最も早い可能時刻へ置いて期限と照合する
+  深さ優先探索で、逐次仕様と照合する
+- **UNKNOWN / pending 操作**（`result == Unknown` または `complete == null`）は失敗ではなく、
+  呼び出し以降いつ線形化されてもよく、線形化されないことも許す。pending の書き込みは
+  「効果を及ぼす / 及ぼさない」の両方を探索し、pending の読み取りは状態に影響しないため
+  無視する。そのため UNKNOWN の書き込みがあっても、後続の読み取りが旧値でも新値でも
+  整合する場合は線形化可能と判定される
+- `requestId` は #44 の冪等再送と同じ安定した要求識別子。同じ `requestId` の試行は同じ操作で、
+  完了した `result` が一致しなければならない（不一致は違反として返す）
+- 結果は `LinearizabilityCheck(linearization, violation)`。成功時は `requestId` の
+  線形化順を返し、失敗時は探索の対象履歴を含む違反理由を返す。履歴が大きいと探索が
+  指数的になるため、CI では小さなトレース（テストでは 8 操作 × seed 1〜5）に限定する
+
+テストは `LinearizabilityCheckerTest`（逐次例・実時間矛盾の検出・並発読み取り・
+UNKNOWN 書き込み/削除の任意効果・pending 読み取り・再送識別子・不正な完了記録・
+seed 固定のランダム履歴と改変した非線形化可能履歴）にある。
+
+## 6. リグレッション方針
 
 - 安全性不変条件の違反は、原因の切り分けに使える最小の反例（seed・ステップ・違反内容）を
   一時的なテストとして再現してから修正する
@@ -71,9 +99,10 @@ leader completeness の必要条件を検査する）。
 - 本 harness は単一グループの安全性のモデル検証であり、実 QUIC での 3 ノード E2E
   （`MultiRangeHaServerTest`）やファイルシステムの電源断資格（#55）を代替しない
 
-## 6. 未実装（次のスライス）
+## 7. 未実装（次のスライス）
 
-- [ ] クライアント視点の履歴を記録し、逐次仕様に対して linearizability を検査する checker（invocation / completion 区間の記録、UNKNOWN は pending として扱う）
+- [x] クライアント視点の履歴を記録し、逐次仕様に対して linearizability を検査する checker（invocation / completion 区間の記録、UNKNOWN は pending として扱う）
+- [ ] `SimCluster` の実際のクライアント操作（読み取りを含む）を履歴として記録し、seed 実行で検査する接続
 - [ ] 非対称分断・timer の偏り・スナップショット境界（#40〜#43）との接続フック
 - [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査
 - [ ] 反例の自動最小化と成果物（artifact）としての保存
