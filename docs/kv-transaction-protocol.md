@@ -1,10 +1,11 @@
 # KV トランザクション公開 API の設計
 
-状態: **slice 2 を実装済み（提案転送 案 2）**。
+状態: **slice 2 を実装済み（提案転送 案 2）＋可観測性**。
 `KvRequest.SubmitTxn` / codec と `MultiGroupKvService` の経路、`KvTransactionCoordinator.submit` の
 冪等提出、サーバへの journal グループ配線、ジャーナルと参加レンジのリーダーへの提案転送
-（`ForwardProposal` / `ForwardParticipantProposal`、1 ホップ）までを実装した。
-`Submit` のフォロワー受付は未実装。
+（`ForwardProposal` / `ForwardParticipantProposal`、1 ホップ）、トランザクション計の `/metrics` 配線
+（`fortis_raft_txn_*`、ノード単位）までを実装した。
+`Submit` のフォロワー受付と `TxnStatus` は未実装。
 
 対象: #24 の残件「レンジを跨ぐ一括更新」。現在の KV サーバは、レンジを跨ぐ
 `Submit`（条件付き batch）を `INVALID_ARGUMENT` で拒否する
@@ -97,9 +98,12 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 
 ## 7. 可観測性
 
-- `RaftMetrics` の `txn_committed` / `txn_aborted` / `txn_prepared` / `txn_recovered` /
-  `txn_lock_waits` を coordinator に渡す。サーバの `ServerMetrics` は現在これらを
-  表に出していないため、配線時に `RAFT_METRICS` 表へ追加する（`fortis_raft_txn_*`）
+- `RaftMetrics` の `txn_committed` / `txn_aborted` / `txn_prepared` / `txn_lock_waits` を
+  `KvTransactionCoordinator` に渡す。サーバの `ServerMetrics` はこれらを `fortis_raft_txn_*`
+  （`range` ラベルなしのノード単位。`fortis_raft_txn_prepared_total` /
+  `fortis_raft_txn_committed_total` / `fortis_raft_txn_aborted_total` /
+  `fortis_raft_txn_lock_waits_total`）として出す。`txn_recovered` は旧 `TxnCoordinator`
+  （presumed-abort）用で、`KvTransactionCoordinator` は使わない
 - `fortis_kv_requests_total{kind,response}` は `SubmitTxn` も通常どおり数える
 
 ## 8. セキュリティ
@@ -128,12 +132,12 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 2. **slice 2**: `ForwardProposal` / `ForwardParticipantProposal` フレームと転送経路（案 2）。
    クライアント提案のフォロワー受付と、ジャーナルリーダーから参加レンジリーダーへの参加者提案転送
    （KV API のフォロワー受付は未実装）
-3. **slice 3**: メトリクス配線、`TxnStatus` の検討（#33 SDK）、docs
+3. **slice 3**: メトリクス配線（実装済み）、`TxnStatus` の検討（#33 SDK）、docs
 
 未決（この doc で決めないこと）: 跨レンジ分岐（方式 C）、対話セッション、
 `TxnStatus` の要求 kind、参加者受付記録の retention（#80）。
 
-## 11. 実装状況（slice 2）
+## 11. 実装状況（slice 2 + 可観測性）
 
 実装済み:
 
@@ -173,6 +177,9 @@ slice 2 で実装済み:
     `Unavailable` を返す（案 1 のフォールバック）
 - 単一レンジの提出もジャーナル経由に統一したため、同じ `(principal, requestId)` の冪等性は
   複数レンジ構成では 1 つの名前空間で扱える（slice 1 の「使い回さないこと」の制約は廃止）
+- 可観測性（slice 3 の一部）: サーバの `ServerMetrics` にノード単位の `fortis_raft_txn_*`
+  （prepared / committed / aborted / lock_waits、`range` ラベルなし）を追加し、
+  `KvTransactionCoordinator` へ `ServerMetrics.transactionMetrics` を配線した
 
 slice の残件（slice 3 または #24 の残件）:
 
@@ -184,4 +191,4 @@ slice の残件（slice 3 または #24 の残件）:
   `openBeforeRevision` で回収された未着手 OPEN 記録への再送は、ジャーナルに痕跡が無いため新規の記録として
   受け付ける。参加者の受付記録は退役しないため、同じ内容なら同じ確定結果に収束する（6 節の
   `OutcomeUnknown` 契約とは異なる）。別内容なら参加者の digest 不一致で `DigestMismatch` を返す
-- `TxnStatus`・メトリクス配線（`fortis_raft_txn_*`）・`Lookup` の拡張は未実装
+- `TxnStatus`・`Lookup` の拡張は未実装

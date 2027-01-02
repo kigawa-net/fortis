@@ -444,6 +444,13 @@ class FortisKvServerTest {
             assertEquals(listOf("left", "right"), server.rangeIds)
             val rangesDirectory = directory.resolve("data").toRealPath().resolve("nodes").resolve(NODE_ID).resolve("ranges")
             assertTrue(Files.isDirectory(rangesDirectory.resolve(FortisKvServer.TXN_JOURNAL_RANGE_ID)))
+
+            // トランザクション計はノード単位（range ラベルなし）で /metrics に出る
+            val txnMetrics = httpGet(server.healthPort, "/metrics").body.lines()
+            assertTrue("fortis_raft_txn_prepared_total 1" in txnMetrics)
+            assertTrue("fortis_raft_txn_committed_total 1" in txnMetrics)
+            assertTrue("fortis_raft_txn_aborted_total 1" in txnMetrics)
+            assertFalse(txnMetrics.any { it.startsWith("fortis_raft_txn_committed_total{") })
         } finally {
             client.close()
             server.close()

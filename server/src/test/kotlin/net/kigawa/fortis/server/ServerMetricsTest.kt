@@ -55,6 +55,31 @@ class ServerMetricsTest {
     }
 
     @Test
+    fun rendersTransactionMetricsWithoutRangeLabel() = runBlocking<Unit> {
+        val metrics = ServerMetrics("n1")
+        metrics.register("left")
+        metrics.transactionMetrics.incrementCounter(RaftMetrics.TXN_PREPARED, 2)
+        metrics.transactionMetrics.incrementCounter(RaftMetrics.TXN_COMMITTED, 1)
+        metrics.transactionMetrics.incrementCounter(RaftMetrics.TXN_ABORTED, 3)
+        metrics.transactionMetrics.incrementCounter(RaftMetrics.TXN_LOCK_WAITS, 4)
+
+        val lines = metrics.render({ true }, true).lines()
+        // ノード単位なので range ラベルなしで出る
+        assertTrue("# TYPE fortis_raft_txn_committed_total counter" in lines)
+        assertTrue("fortis_raft_txn_prepared_total 2" in lines)
+        assertTrue("fortis_raft_txn_committed_total 1" in lines)
+        assertTrue("fortis_raft_txn_aborted_total 3" in lines)
+        assertTrue("fortis_raft_txn_lock_waits_total 4" in lines)
+        assertFalse(lines.any { it.startsWith("fortis_raft_txn_committed_total{") })
+        // 旧 TxnCoordinator 用の recovered はサーバでは出さない
+        assertFalse(lines.any { it.startsWith("fortis_raft_txn_recovered_total") })
+
+        // 未記録でも 0 で出る
+        val fresh = ServerMetrics("n2").render({ true }, true).lines()
+        assertTrue("fortis_raft_txn_committed_total 0" in fresh)
+    }
+
+    @Test
     fun countsKvRequestsByKindAndResponse() = runBlocking<Unit> {
         val metrics = ServerMetrics("n1")
         metrics.register("default")

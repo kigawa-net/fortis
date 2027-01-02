@@ -355,6 +355,7 @@ class FortisKvServer private constructor(
                             router,
                             groups.toMap(),
                             journal,
+                            metrics = serverMetrics.transactionMetrics,
                             forwardParticipant = forwardParticipant,
                         )
                     }
