@@ -495,12 +495,6 @@ class KvTransactionCoordinator(
         )
     }
 
-    /**
-     * 公開 batch を参加レンジごとに分割する。条件は参加者の適用時点で評価される。
-     *
-     * 変更を持たない参加者（条件のみ）は `PREPARE` で参加する。2PC の確定判断だけを
-     * ジャーナルに記録し、条件の評価は prepare の受付記録で確定させる。
-     */
     private data class SubmissionInput(
         val client: JournalClientRequest,
         val batches: List<RangeBatch>,
@@ -529,6 +523,12 @@ class KvTransactionCoordinator(
         return SubmissionInput(client, batches)
     }
 
+    /**
+     * 公開 batch を参加レンジごとに分割する。条件は参加者の適用時点で評価される。
+     *
+     * 変更を持たない参加者（条件のみ）は `PREPARE` で参加する。2PC の確定判断だけを
+     * ジャーナルに記録し、条件の評価は prepare の受付記録で確定させる。
+     */
     private fun planFor(
         id: TxnId,
         conditions: List<KvCondition>,
