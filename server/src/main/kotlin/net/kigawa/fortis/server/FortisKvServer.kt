@@ -136,6 +136,18 @@ class FortisKvServer private constructor(
     /** 指定レンジでリーダーなら true。停止後は false。 */
     fun isLeader(rangeId: String): Boolean = !closed && groups.getValue(rangeId).currentNode is LeaderNode
 
+    /** テスト用: トランザクション・ジャーナルでリーダーなら true。ジャーナルが無い構成では false。 */
+    internal fun isJournalLeader(): Boolean = !closed && transactionJournal?.currentNode is LeaderNode
+
+    /**
+     * テスト用: 指定レンジ（[TXN_JOURNAL_RANGE_ID] ならトランザクション・ジャーナル）の
+     * リーダーを [targetNodeId] へ移す。対象の投票者が追いついている必要がある。
+     */
+    internal suspend fun transferLeadership(rangeId: String, targetNodeId: String) {
+        val runtime = if (rangeId == TXN_JOURNAL_RANGE_ID) transactionJournal else groups[rangeId]
+        requireNotNull(runtime) { "unknown range: $rangeId" }.transferLeadership(targetNodeId)
+    }
+
     /**
      * テストのタイムアウト診断用に、指定レンジの Raft 進行状態を 1 行で返す。
      * 状態ロックを取らずに読むため、厳密なスナップショットではない。

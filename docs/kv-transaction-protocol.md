@@ -124,7 +124,10 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
    （既存 `KvTransactionCoordinatorTest` の拡張）
 3. server: 2 レンジ構成の単一ノードで跨レンジ提出 → 確定、片方の版が動いたら abort
 4. HA: 3 ノード × 2 レンジで、ジャーナルと参加レンジのリーダーが別ノードの状態から
-   提案転送経路で確定すること（選挙を手で揺らしてリーダーが分散した状態を作る）
+   提案転送経路で確定すること（選挙を手で揺らしてリーダーが分散した状態を作る）。
+   実装済み: `MultiRangeHaServerTest.crossRangeSubmitTxnCommitsWithDistributedLeaders`
+   （`transferLeadership` で 3 グループのリーダーを 3 台に分散させ、フォロワーへの提出・
+   再送・両レンジからの読み取り・`TxnStatus` を実 QUIC で確認）
 5. 冪等性: 同じ requestId の再送が同じ結果、別内容は `DigestMismatch`
 6.上限: ジャーナル記録が `MAX_VALUE_BYTES` を超える提出の拒否
 

@@ -88,6 +88,10 @@ fence の前に `drainForReconfiguration()` を実行できるようにした（
 （記録なしは `ReceiptExpiredOrUnknown`、ジャーナルなしは `Unsupported`）。
 跨レンジ abort の応答は失敗した公開条件の位置と観測 revision を返すようにした（参加者の拒否を
 公開条件列へ写像し、失敗キーと観測 revision をジャーナル記録 v3 に保存。v1/v2 も読める）。
+3 ノード × 2 レンジ + ジャーナルのリーダーを `transferLeadership` で 3 台に分散させた状態で、
+フォロワーへの跨レンジ `SubmitTxn` がクライアント提案転送と参加者提案転送を経由して確定し、
+再送・読み取り・`TxnStatus` が揃うことを実 QUIC の HA テストで確認した
+（`MultiRangeHaServerTest.crossRangeSubmitTxnCommitsWithDistributedLeaders`）。
 残件は split / merge / 再配置経路への実際の配線（呼び出し側での
 drain コールバックの接続）、トランザクション間の並列確定、参加者受付記録の GC/retention。詳細は
 [kv-transaction-protocol.md](kv-transaction-protocol.md) 11 節。
