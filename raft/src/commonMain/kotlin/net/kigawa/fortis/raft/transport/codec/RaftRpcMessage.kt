@@ -2,8 +2,10 @@ package net.kigawa.fortis.raft.transport.codec
 
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
+import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
@@ -66,4 +68,19 @@ sealed interface RaftRpcMessage {
 
     /** [ForwardProposal] の応答。転送先で処理した結果をそのまま返す。 */
     data class ForwardProposalResult(val response: KvResponse) : RaftRpcMessage
+
+    /**
+     * 2PC の参加者提案（PREPARE / COMMIT_PREPARED / APPLY）を、対象レンジのリーダーへ
+     * 1 ホップで転送する（docs/kv-transaction-protocol.md 5 節 案 2）。
+     * 対象レンジは [GroupRaftRpcMessage.groupId] で示す。転送先がさらに転送することはない。
+     */
+    data class ForwardParticipantProposal(
+        val senderId: String,
+        val request: ConditionalBatchRequest,
+    ) : RaftRpcMessage
+
+    /** [ForwardParticipantProposal] の結果。 */
+    data class ForwardParticipantProposalResult(
+        val outcome: ParticipantProposalOutcome,
+    ) : RaftRpcMessage
 }

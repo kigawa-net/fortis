@@ -2,8 +2,10 @@ package net.kigawa.fortis.raft.transport
 
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
+import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
@@ -80,6 +82,23 @@ class RpcRaftTransport private constructor(
         val response = request(peerId, RaftRpcMessage.ForwardProposal(senderId, principal, request))
     ) {
         is RaftRpcMessage.ForwardProposalResult -> response.response
+        else -> throw unexpectedResponse(response)
+    }
+
+    /**
+     * 2PC の参加者提案（PREPARE / COMMIT_PREPARED / APPLY）を、対象レンジのリーダーと解釈した
+     * [peerId] へ 1 ホップで転送する（docs/kv-transaction-protocol.md 5 節 案 2）。転送先が
+     * リーダーでない・タイムアウト等の場合は [ParticipantProposalOutcome.OutcomeUnknown] が返る。
+     * このトランスポートは対象レンジのグループ付きで作ること（[forGroup]）。
+     */
+    suspend fun forwardParticipantProposal(
+        peerId: String,
+        senderId: String,
+        request: ConditionalBatchRequest,
+    ): ParticipantProposalOutcome = when (
+        val response = request(peerId, RaftRpcMessage.ForwardParticipantProposal(senderId, request))
+    ) {
+        is RaftRpcMessage.ForwardParticipantProposalResult -> response.outcome
         else -> throw unexpectedResponse(response)
     }
 

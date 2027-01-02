@@ -25,6 +25,7 @@ import net.kigawa.fortis.raft.FileRaftPersistentStateStore
 import net.kigawa.fortis.raft.MerkleKvStateMachine
 import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.StorageEngineStateMachine
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.kv.KvErrorCode
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
@@ -68,6 +69,7 @@ import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcServer
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsConfig
 import net.kigawa.fortis.raft.transport.netty.NettyRaftTlsMaterial
 import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
+import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
@@ -319,8 +321,35 @@ class FortisKvServer private constructor(
                     }
                 } else {
                     // 跨レンジ SubmitTxn はトランザクション・ジャーナルの 2PC で確定する（docs/kv-transaction-protocol.md）
+                    val forwardParticipant: (suspend (String, String, ConditionalBatchRequest) -> ParticipantProposalOutcome)? =
+                        if (peerChannel == null) {
+                            null
+                        } else {
+                            val channel = peerChannel
+                            suspend fun forward(
+                                nodeId: String,
+                                rangeId: String,
+                                request: ConditionalBatchRequest,
+                            ): ParticipantProposalOutcome = try {
+                                // 参加者提案は対象レンジのグループ付きピア RPC で 1 ホップ転送する
+                                RpcRaftTransport.forGroup(rangeId, channel)
+                                    .forwardParticipantProposal(nodeId, config.nodeId, request)
+                            } catch (cause: TimeoutCancellationException) {
+                                ParticipantProposalOutcome.OutcomeUnknown
+                            } catch (cause: CancellationException) {
+                                throw cause
+                            } catch (cause: Exception) {
+                                ParticipantProposalOutcome.OutcomeUnknown
+                            }
+                            ::forward
+                        }
                     val transactions = transactionJournal?.let { journal ->
-                        KvTransactionCoordinator(router, groups.toMap(), journal)
+                        KvTransactionCoordinator(
+                            router,
+                            groups.toMap(),
+                            journal,
+                            forwardParticipant = forwardParticipant,
+                        )
                     }
                     // 提案転送（docs/kv-transaction-protocol.md 5 節）: フォロワーはジャーナルの
                     // リーダーへ SubmitTxn を 1 ホップで転送する。転送先がさらに転送することはない

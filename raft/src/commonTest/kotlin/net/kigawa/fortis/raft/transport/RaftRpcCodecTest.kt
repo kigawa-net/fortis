@@ -3,6 +3,9 @@ package net.kigawa.fortis.raft.transport
 import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.batch.BatchMode
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
+import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.kv.KvConditionalBatch
 import net.kigawa.fortis.raft.kv.KvOutcome
@@ -14,6 +17,7 @@ import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
 import net.kigawa.fortis.raft.transport.codec.RaftRpcDecodeResult
 import net.kigawa.fortis.raft.transport.codec.RaftRpcMessage
+import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.vote.RequestVoteRequest
 import net.kigawa.fortis.raft.vote.RequestVoteResponse
 import kotlin.test.Test
@@ -46,6 +50,38 @@ class RaftRpcCodecTest {
             RaftRpcMessage.ForwardProposalResult(
                 KvResponse.Stored(KvReceipt(7, KvOutcome.Applied)),
             ),
+        )
+    }
+
+    @Test
+    fun forwardParticipantProposalRoundTrips() {
+        assertRoundTrip(
+            RaftRpcMessage.ForwardParticipantProposal(
+                senderId = "node-2",
+                request = ConditionalBatchRequest(
+                    "fortis/kv-transaction-participant",
+                    "txn-1",
+                    listOf(KvCondition.RevisionEquals(byteArrayOf(1), 4)),
+                    listOf(KvMutation.Put(byteArrayOf(2), byteArrayOf(3))),
+                    BatchMode.PREPARE,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun forwardParticipantProposalResultRoundTrips() {
+        assertRoundTrip(
+            RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.Settled(true)),
+        )
+        assertRoundTrip(
+            RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.Settled(false)),
+        )
+        assertRoundTrip(
+            RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.DigestMismatch),
+        )
+        assertRoundTrip(
+            RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.OutcomeUnknown),
         )
     }
 
