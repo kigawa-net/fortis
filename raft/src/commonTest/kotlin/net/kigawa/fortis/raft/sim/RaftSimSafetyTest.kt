@@ -155,6 +155,60 @@ class RaftSimSafetyTest {
     }
 
     /**
+     * フォロワーの一時停止: 残りの多数派で書き込みを続け、再開後に遅れて追いつく。
+     * その後リーダーも一時停止し、残りの 2 ノードで再選挙して書き込みを続けられること。
+     */
+    @Test
+    fun pausedFollowerCatchesUpAndPausedLeaderIsReplaced() = runTest {
+        val cluster = SimCluster(this, listOf("node-1", "node-2", "node-3"))
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+
+        val leader = cluster.nodes().single { it.isLeader }
+        val follower = cluster.nodes().first { it != leader }
+        cluster.pause(follower.nodeId)
+        val first = cluster.clientKvPut("paused-k", "v1")
+        assertEquals(KvOperationResult.Ok, first?.result)
+        cluster.advance(SimCluster.HEARTBEAT * 2)
+        cluster.settle()
+        cluster.recordApplied()
+        assertTrue(cluster.checkInvariants().isEmpty(), "violations: ${cluster.checkInvariants()}")
+
+        cluster.resume(follower.nodeId)
+        cluster.advance(500.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val afterResume = cluster.checkInvariants()
+        assertTrue(afterResume.isEmpty(), "violations after resume=$afterResume")
+        assertEquals(KvOperationResult.ReadValue("v1"), cluster.clientKvRead("paused-k")?.result)
+
+        val currentLeader = cluster.nodes().single { it.isLeader }
+        cluster.pause(currentLeader.nodeId)
+        cluster.advance(2.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val newLeader = cluster.nodes().singleOrNull { it.isLeader }
+        assertTrue(newLeader != null, "a new leader must be elected without the paused leader")
+        assertEquals(KvOperationResult.Ok, cluster.clientKvPut("new-k", "v2")?.result)
+
+        cluster.resume(currentLeader.nodeId)
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        cluster.healAndSettle()
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val violations = cluster.checkInvariants()
+        assertTrue(violations.isEmpty(), "final violations=$violations")
+        val coverage = cluster.checkLedgerCoverage()
+        assertTrue(coverage.isEmpty(), "ledger violations=$coverage")
+        cluster.stopAll()
+    }
+
+    /**
      * harness 効果の証明 1: 「fsync 前の追記を失う」壊れたディスクを模す。
      * リーダーと分断された多数派パートナだけが知る commit 済みエントリが、
      * 両ノードの喪失（片方は log だけ破壊）で失われたとき、台帳の網羅検査がそれを検出する。

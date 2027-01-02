@@ -10,14 +10,17 @@ Raft 単一グループの安全性と KV の正しさを、実ネットワー�
 
 | 部品 | 役割 |
 | --- | --- |
-| `SimCluster` | 仮想時間（`runTest`）の上で 3 / 5 voter の Raft を動かすクラスタ。`start()` 以降のすべての操作は決定的 |
+| `SimCluster` | 仮想時間（`runTest`）の上で 3 / 5 voter の Raft を動かすクラスタ。`start()` / `pause()` / `resume()` / `crashAndRestart()` 以降のすべての操作は決定的 |
 | `FaultPolicy` | RPC ごとの故障の確率（喪失・重複・遅延）。0 なら正規経路 |
 | `SimNetwork` | ノード対ごとの分断（双方向の `cut` / `isolate`、一方向の `cutOneWay` / `isolateOutgoing`、`heal`） |
 | `FaultyTransport` | シードで決まる喪失（`RaftPeerUnavailableException`）・重複（同じ要求を 2 回）・遅延（仮想時間で 20〜80ms）を注入し、票とリーダーの観測を記録する |
 | `SimStateMachine` | 適用履歴を記録する状態機械。再起動後の log リプレイによる再適用は冪等に無視する |
 
 - 乱数はノードごとにシードされ、選挙タイムアウトも非対称に決める。仮想時間の進み方も含めて
-  同じ seed は同じ実行になる（replay 可能）
+  同じ seed は同じ実行になる（replay 可能）。`RaftRuntime` の `proposalCoroutineContext` も
+  `TestScope` に揃えており、readIndex の確認 RPC が実スレッドで動いて仮想時間と競合しない
+- `pause()` / `resume()` でフォロワーやリーダーを一時停止・再開できる（状態とログは保持し、
+  タイマ・RPC・クライアント操作からだけ外す）
 - クラッシュ再起動は `crashAndRestart()` で行う。揮発状態（commitIndex / lastApplied）は失われ、
   durable な term / vote と log は残る。再起動のたびに generation が進む
 
@@ -113,7 +116,7 @@ seed 固定のランダム履歴と改変した非線形化可能履歴）にあ
 
 - [x] クライアント視点の履歴を記録し、逐次仕様に対して linearizability を検査する checker（invocation / completion 区間の記録、UNKNOWN は pending として扱う）
 - [x] `SimCluster` の実際のクライアント操作（Put / Read）を履歴として記録し、seed 実行で検査する接続（Delete・条件付き batch は次スライス）
-- [x] 非対称分断（一方向切断）のシミュレーション
+- [x] 非対称分断（一方向切断）とフォロワー / リーダーの一時停止・再開のシミュレーション
 - [ ] timer の偏り・スナップショット境界（#40〜#43）との接続フック
 - [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査
 - [ ] 反例の自動最小化と成果物（artifact）としての保存

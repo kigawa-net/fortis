@@ -139,7 +139,11 @@ class SimCluster(
                 stateMachine = stateMachine,
                 timer = timer,
             ).build()
-            runtime = RaftRuntime(node, transport)
+            runtime = RaftRuntime(
+                node,
+                transport,
+                proposalCoroutineContext = scope.coroutineContext,
+            )
             this.runtime = runtime
             local.register(nodeId, runtime)
             generation += 1
@@ -172,8 +176,29 @@ class SimCluster(
             lastApplied = volatileState.lastApplied,
         )
 
+        /** 一時停止中（タイマも RPC も動かない）なら true。 */
+        var paused: Boolean = false
+            private set
+
         val isLeader: Boolean
-            get() = runtime.currentNode is LeaderNode
+            get() = !paused && runtime.currentNode is LeaderNode
+
+        /** プロセスを一時停止する。状態とログは保持し、タイマと RPC への参加だけ止める。 */
+        suspend fun pause() {
+            check(!paused) { "node is already paused: $nodeId" }
+            paused = true
+            stop()
+            check(local.unregister(nodeId)) { "node was not registered: $nodeId" }
+        }
+
+        /** 一時停止したノードを再開する。揮発状態も保持したまま選挙タイマを張り直す。 */
+        suspend fun resume() {
+            check(paused) { "node is not paused: $nodeId" }
+            val current = runtime.currentNode.persistentState
+            val durable = RaftPersistentState(current.currentTerm, current.votedFor)
+            paused = false
+            startWith(durable)
+        }
     }
 
     /** 再適用（再起動後の log リプレイ）を冪等に扱う状態機械。 */
@@ -302,6 +327,12 @@ class SimCluster(
     suspend fun crashAndRestart(nodeId: String, forgetVote: Boolean = false, truncateLogFrom: Long? = null) {
         nodes.getValue(nodeId).crashAndRestart(forgetVote, truncateLogFrom)
     }
+
+    /** ノードを一時停止する（タイマ・RPC・クライアント操作から外す）。状態とログは保持する。 */
+    suspend fun pause(nodeId: String) = nodes.getValue(nodeId).pause()
+
+    /** 一時停止したノードを再開する。 */
+    suspend fun resume(nodeId: String) = nodes.getValue(nodeId).resume()
 
     fun cut(a: String, b: String) = network.cut(a, b)
 
