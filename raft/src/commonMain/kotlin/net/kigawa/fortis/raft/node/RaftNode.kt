@@ -94,15 +94,18 @@ abstract class RaftNode(
             }
             RequestVoteResponse(persistentState.currentTerm, false)
         }
-        if (response.voteGranted) {
-            timer.reset(RaftTimeoutEvent.Election)
-        }
         val nextNode = if (
             request.term > previousTerm && this !is FollowerNode
         ) {
             follower()
         } else {
             this
+        }
+        // リーダーが高い任期の RequestVote を拒否して降格するときも選挙タイマへ戻す。
+        // ハートビートタイマのまま残ると、フォロワーになった後 onHeartbeatTimeout が
+        // 何もしないため、そのノードは二度と選挙を始められなくなる。
+        if (response.voteGranted || nextNode is FollowerNode && this !is FollowerNode) {
+            timer.reset(RaftTimeoutEvent.Election)
         }
         RaftNodeResult(nextNode, response)
     }

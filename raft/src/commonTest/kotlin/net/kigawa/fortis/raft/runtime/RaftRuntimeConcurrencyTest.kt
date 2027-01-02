@@ -196,6 +196,24 @@ class RaftRuntimeConcurrencyTest {
     }
 
     @Test
+    fun higherTermStaleVoteDeniedByLeaderStillResetsToElectionTimer() = runTest {
+        val transport = ControlledTransport()
+        val fixture = fixture(transport)
+        elect(fixture.runtime, transport)
+        val leaderTerm = fixture.store.load().currentTerm
+        assertEquals(RaftTimeoutEvent.Heartbeat, fixture.timerEvents.last())
+
+        // リーダーの log（no-op で index >= 1）より古い候補からの高い任期の投票要求。
+        // 票は拒否されるがリーダーは降格し、選挙タイマへ戻らなければ次の選挙を始められない。
+        val response = fixture.runtime.handleRequestVote(vote(term = leaderTerm + 1))
+        assertTrue(!response.voteGranted)
+        assertIs<FollowerNode>(fixture.runtime.currentNode)
+        assertEquals(leaderTerm + 1, fixture.store.load().currentTerm)
+        assertEquals(null, fixture.store.load().votedFor)
+        assertEquals(RaftTimeoutEvent.Election, fixture.timerEvents.last())
+    }
+
+    @Test
     fun higherTermVoteResponsePersistsTermAndResetsElectionTimer() = runTest {
         val transport = ControlledTransport()
         val fixture = fixture(transport)
