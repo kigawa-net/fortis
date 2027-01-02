@@ -17,4 +17,8 @@ object RaftRpcMessageType {
     /** リーダー移行の TimeoutNow 要求・応答。 */
     const val TIMEOUT_NOW_REQUEST: Byte = 10
     const val TIMEOUT_NOW_RESPONSE: Byte = 11
+
+    /** リーダーへの提案転送（1 ホップ）の要求・応答。 */
+    const val FORWARD_PROPOSAL_REQUEST: Byte = 12
+    const val FORWARD_PROPOSAL_RESPONSE: Byte = 13
 }

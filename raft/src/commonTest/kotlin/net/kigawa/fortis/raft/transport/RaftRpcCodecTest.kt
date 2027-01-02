@@ -3,6 +3,12 @@ package net.kigawa.fortis.raft.transport
 import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.batch.KvMutation
+import net.kigawa.fortis.raft.kv.KvConditionalBatch
+import net.kigawa.fortis.raft.kv.KvOutcome
+import net.kigawa.fortis.raft.kv.KvReceipt
+import net.kigawa.fortis.raft.kv.KvRequest
+import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
@@ -16,6 +22,32 @@ import kotlin.test.assertIs
 
 class RaftRpcCodecTest {
     private val codec = RaftRpcCodec()
+
+    @Test
+    fun forwardProposalRoundTrips() {
+        assertRoundTrip(
+            RaftRpcMessage.ForwardProposal(
+                senderId = "node-2",
+                principal = "転送テスト",
+                request = KvRequest.SubmitTxn(
+                    "txn-1",
+                    KvConditionalBatch(
+                        emptyList(),
+                        listOf(KvMutation.Put(byteArrayOf(1), byteArrayOf(2, 3))),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun forwardProposalResultRoundTrips() {
+        assertRoundTrip(
+            RaftRpcMessage.ForwardProposalResult(
+                KvResponse.Stored(KvReceipt(7, KvOutcome.Applied)),
+            ),
+        )
+    }
 
     @Test
     fun requestVoteRequestRoundTrips() {

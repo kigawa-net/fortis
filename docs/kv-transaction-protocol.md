@@ -1,9 +1,9 @@
 # KV トランザクション公開 API の設計
 
-状態: **slice 1 を library 経路として実装済み**。
-`KvRequest.SubmitTxn` / codec と `MultiGroupKvService` の単一レンジ・跨レンジ経路、
-`KvTransactionCoordinator.submit` の冪等提出を実装した。サーバへの journal グループ配線と
-`ForwardProposal` は未実装。
+状態: **slice 2 を実装済み（ジャーナルへの提案転送まで）**。
+`KvRequest.SubmitTxn` / codec と `MultiGroupKvService` の経路、`KvTransactionCoordinator.submit` の
+冪等提出、サーバへの journal グループ配線、ジャーナルのフォロワーからリーダーへの提案転送
+（`ForwardProposal`、1 ホップ）までを実装した。参加レンジへの転送と `Submit` のフォロワー受付は未実装。
 
 対象: #24 の残件「レンジを跨ぐ一括更新」。現在の KV サーバは、レンジを跨ぐ
 `Submit`（条件付き batch）を `INVALID_ARGUMENT` で拒否する
@@ -126,14 +126,16 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 未決（この doc で決めないこと）: 跨レンジ分岐（方式 C）、対話セッション、
 `TxnStatus` の要求 kind、参加者受付記録の retention（#80）。
 
-## 11. 実装状況（slice 1）
+## 11. 実装状況（slice 2）
 
 実装済み:
 
 - プロトコル型 `KvRequest.SubmitTxn`（request tag 6）と codec。レスポンス kind の追加は無し
-- `MultiGroupKvService` の `SubmitTxn` 経路。単一レンジは `Submit` に読み替えて当該レンジへ
-  （ジャーナルを介さない。単一レンジ構成のサーバでは `SingleGroupKvService` / `MerkleSingleGroupKvService`
-  が `SubmitTxn` を `Submit` として処理する）。跨レンジは `KvTransactionCoordinator.submit` のジャーナル 2PC
+- `MultiGroupKvService` の `SubmitTxn` 経路。ジャーナルを持つ（複数レンジ）構成では単一レンジの
+  提出もジャーナル 2PC に統一した（冪等性の名前空間が 1 つになる。slice 1 の単一レンジ経路の
+  使い分けは廃止）。ジャーナルを持たない構成では単一レンジは `Submit` に読み替えて当該レンジへ
+  （単一レンジ構成のサーバでは `SingleGroupKvService` / `MerkleSingleGroupKvService` が
+  `SubmitTxn` を `Submit` として処理する）
 - `FortisKvServer` は mvcc の複数レンジ構成でジャーナル Group `kv-transaction-journal` を起動し、
   coordinator を `MultiGroupKvService` へ配線する（merkle の複数レンジは跨レンジ `SubmitTxn` を `Unsupported` で返す）
 - 冪等性: TxnId は `(principal, requestId)` の 128 bit ハッシュ（`kv-<hex>-<hex>`。長さ上限に縛られない）。
@@ -143,17 +145,27 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
   `INVALID_ARGUMENT` で拒否する
 - 条件のみの参加レンジ（変更を持たないレンジ）は `PREPARE` で参加し、条件を prepare の時点で評価する
 
-slice 1 の暫定（slice 2 / 3 または #24 の残件）:
+slice 2 で実装済み:
 
-- リーダー配置は案 1。ジャーナルのリーダーでないノードは `NOT_LEADER`（ジャーナルのリーダーへのヒント）、
-  ジャーナルのリーダーでも参加レンジのリーダーでなければ `Unavailable` を返す。
-  実際に提案に必要なリーダーは参加レンジだけで足りるが、転送（`ForwardProposal`）が入るまではこの制約を外せない
+- 提案転送（案 2、5 節）: ピア RPC に `RaftRpcMessage.ForwardProposal / ForwardProposalResult`
+  （type 12 / 13、KvApiCodec で要求・応答を内包）を追加。ジャーナルのフォロワーに届いた
+  `SubmitTxn` は、既知のジャーナルリーダーへ 1 ホップで転送され、転送先ノードの KV サービス
+  （メトリクス・要求ログ込み）が処理する。転送先がさらに転送することはなく、参加レンジの
+  リーダーが他ノードなら `Unavailable` がそのまま返る。転送の受け口は `RaftGroupManager.forwardSink`、
+  送信側は `MultiGroupKvService` の `forwardSubmitTxn`。転送が無い構成（ピアなし・単一レンジ・
+  テスト）では従来どおり `NOT_LEADER`（ヒント付き）
+- 単一レンジの提出もジャーナル経由に統一したため、同じ `(principal, requestId)` の冪等性は
+  複数レンジ構成では 1 つの名前空間で扱える（slice 1 の「使い回さないこと」の制約は廃止）
+
+slice の残件（slice 3 または #24 の残件）:
+
+- ジャーナルのリーダーでも参加レンジのリーダーでなければ `Unavailable` を返す（案 1 のフォールバック）。
+  参加レンジへの提案の転送（コーディネーターが各レンジのリーダーへ PREPARE / APPLY を転送する経路）は
+  次のスライス
 - abort の応答は `Stored(KvReceipt(logIndex, Rejected(-1, 0, logIndex)))`。
   どの条件が失敗したかは参加者ごとの失敗位置を公開側の条件列に写像していないため、`failedCondition` は `-1`
 - 公開 API 由来の完了済み記録は `collectGarbage` の対象外（冪等再試行を壊さないため。retention は #80）。
   `openBeforeRevision` で回収された未着手 OPEN 記録への再送は、ジャーナルに痕跡が無いため新規の記録として
   受け付ける。参加者の受付記録は退役しないため、同じ内容なら同じ確定結果に収束する（6 節の
   `OutcomeUnknown` 契約とは異なる）。別内容なら参加者の digest 不一致で `DigestMismatch` を返す
-- 単一レンジに収まる `SubmitTxn` はレンジの受付記録、跨レンジはジャーナル記録と、冪等性の名前空間が
-  別々。同じ `requestId` を両方に使い回さないこと（クライアント契約）
 - `TxnStatus`・メトリクス配線（`fortis_raft_txn_*`）・`Lookup` の拡張は未実装

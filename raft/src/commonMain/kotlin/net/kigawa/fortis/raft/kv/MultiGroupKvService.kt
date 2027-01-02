@@ -19,8 +19,11 @@ import net.kigawa.fortis.raft.txn.KvTransactionState
  * - `GetWithRevision`: キーの担当レンジへ
  * - `Submit` / `Lookup`: 条件と変更の全キーが同一レンジならそこへ。跨ぐ場合は
  *   `INVALID_ARGUMENT`（レンジをまたぐ atomic batch はトランザクション API の範囲）
- * - `SubmitTxn`: 単一レンジは [Submit] と同じ経路。跨ぐ場合は [KvTransactionCoordinator]
- *   の journal 2PC で確定する
+ * - `SubmitTxn`: ジャーナルを持つ（複数レンジ）構成では単一レンジの提出も含めて
+ *   [KvTransactionCoordinator] の journal 2PC で確定し、ジャーナルのリーダーでないノードは
+ *   リーダーへ 1 ホップ転送する。転送された要求（[handleForwarded]）をさらに転送することはなく、
+ *   リーダーでなければ `NOT_LEADER` を返す。ジャーナルを持たない構成では単一レンジは
+ *   [Submit] と同じ経路、跨レンジは不可
  * - `Scan`: prefix が単一レンジに収まるならそこへ。複数レンジ構成での空 prefix や、
  *   境界を跨ぐ prefix は `INVALID_ARGUMENT`（複数レンジの走査は `RangeScan` を使う）
  * - `RangeScan`: [rangeScan] に委譲
@@ -34,6 +37,7 @@ class MultiGroupKvService(
     private val rangeScan: KvService,
     private val allowedPrincipals: Set<String>? = null,
     private val transactions: KvTransactionCoordinator? = null,
+    private val forwardSubmitTxn: (suspend (nodeId: String, principal: String, request: KvRequest.SubmitTxn) -> KvResponse)? = null,
 ) : KvService {
     init {
         require(groups.keys == router.groups.keys) {
@@ -67,26 +71,58 @@ class MultiGroupKvService(
         return groups.getValue(rangeIds.single()).handle(principal, request)
     }
 
-    private suspend fun submitTxn(principal: String, request: KvRequest.SubmitTxn): KvResponse {
-        val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
-        if (rangeIds.size == 1) {
-            // journal を介さない単一レンジ提出。認可は委譲先でもう一度検証される。
-            return groups.getValue(rangeIds.single()).handle(
-                principal,
-                KvRequest.Submit(request.requestId, request.batch),
-            )
+    /**
+     * 転送された要求の処理。1 ホップ制限のため、ジャーナルのリーダーでないノードに
+     * 届いた転送済み要求は再転送せず `NOT_LEADER` を返す（docs/kv-transaction-protocol.md 5 節）。
+     */
+    override suspend fun handleForwarded(principal: String, request: KvRequest): KvResponse {
+        if (request is KvRequest.SubmitTxn) return submitTxn(principal, request, forwarded = true)
+        return handle(principal, request)
+    }
+
+    private suspend fun submitTxn(
+        principal: String,
+        request: KvRequest.SubmitTxn,
+        forwarded: Boolean = false,
+    ): KvResponse {
+        val transactions = transactions
+        if (transactions == null) {
+            // ジャーナルを持たない構成。単一レンジは従来どおり Submit 経路、跨レンジは不可。
+            val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
+            if (rangeIds.size == 1) {
+                return groups.getValue(rangeIds.single()).handle(
+                    principal,
+                    KvRequest.Submit(request.requestId, request.batch),
+                )
+            }
+            return unsupported("cross-range SubmitTxn requires a transaction journal")
         }
-        val transactions = transactions ?: return unsupported(
-            "cross-range SubmitTxn requires a transaction journal",
-        )
+        // 複数レンジ構成では単一レンジの提出もジャーナル経由に統一する。同じ
+        // (principal, requestId) の冪等性を 1 つの名前空間（ジャーナルの受付記録）で扱うため。
+        return submitViaJournal(principal, request, transactions, forwarded)
+    }
+
+    private suspend fun submitViaJournal(
+        principal: String,
+        request: KvRequest.SubmitTxn,
+        transactions: KvTransactionCoordinator,
+        forwarded: Boolean,
+    ): KvResponse {
         if (!transactions.isJournalLeader()) {
+            // ジャーナルのリーダーへ 1 ホップで転送する。転送済みの要求はこれ以上転送しない
+            val hint = transactions.journalLeaderHint()
+            val forwarder = forwardSubmitTxn
+            if (!forwarded && forwarder != null && hint != null) {
+                return forwarder(hint, principal, request)
+            }
             return KvResponse.Error(
                 KvErrorCode.NOT_LEADER,
                 "not the transaction journal leader",
-                transactions.journalLeaderHint(),
+                hint,
             )
         }
-        // 2PC の提案は参加レンジのリーダーからも行う。転送（slice 2）までの間は UNAVAILABLE で返す
+        // 2PC の提案は参加レンジのリーダーからも行う。参加レンジの転送は後続スライス
+        val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
         val notLed = transactions.rangesNotLedHere(rangeIds)
         if (notLed.isNotEmpty()) {
             return KvResponse.Unavailable("participant range leader is on another node: ${notLed.sorted().joinToString(",")}")

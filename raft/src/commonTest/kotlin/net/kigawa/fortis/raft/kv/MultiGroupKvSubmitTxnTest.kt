@@ -14,9 +14,14 @@ import net.kigawa.fortis.raft.sharding.KeyRange
 import net.kigawa.fortis.raft.sharding.MultiRaftRouter
 import net.kigawa.fortis.raft.sharding.RaftGroupManager
 import net.kigawa.fortis.raft.sharding.RangeMetadata
+import net.kigawa.fortis.raft.transport.InMemoryRaftRpcChannel
 import net.kigawa.fortis.raft.transport.LocalRaftTransport
 import net.kigawa.fortis.raft.transport.RaftPeerAddress
 import net.kigawa.fortis.raft.transport.RaftPeerResolver
+import net.kigawa.fortis.raft.transport.codec.GroupRaftRpcMessage
+import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
+import net.kigawa.fortis.raft.transport.RaftTransport
+import net.kigawa.fortis.raft.transport.codec.RaftRpcMessage
 import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
@@ -115,7 +120,8 @@ class MultiGroupKvSubmitTxnTest {
     }
 
     @Test
-    fun singleRangeSubmissionBypassesTheTransactionJournal() = runTest {
+    fun singleRangeSubmissionGoesThroughTheTransactionJournal() = runTest {
+        // 複数レンジ構成では単一レンジの提出もジャーナル経由に統一し、冪等性の名前空間を一本化する
         val fixture = fixture()
         val before = fixture.journalRevision()
         val stored = assertIs<KvResponse.Stored>(
@@ -126,7 +132,15 @@ class MultiGroupKvSubmitTxnTest {
         )
         assertIs<KvOutcome.Applied>(stored.receipt.outcome)
         assertContentEquals("a4".encodeToByteArray(), fixture.value(leftKey))
-        assertEquals(before, fixture.journalRevision())
+        assertTrue(fixture.journalRevision() > before, "the journal records the single-range submission")
+
+        // 同じ (principal, requestId) で別内容はジャーナルの受付記録で DigestMismatch
+        val mismatch = fixture.service.handle(
+            PRINCIPAL,
+            submitTxn("txn-4", emptyList(), KvMutation.Put(leftKey, "a4-again".encodeToByteArray())),
+        )
+        assertEquals(KvResponse.DigestMismatch, mismatch)
+        assertContentEquals("a4".encodeToByteArray(), fixture.value(leftKey))
     }
 
     @Test
@@ -279,6 +293,7 @@ class MultiGroupKvSubmitTxnTest {
         peers: Set<String>,
         machine: StorageEngineStateMachine,
         elect: Boolean,
+        transport: RaftTransport = LocalRaftTransport(),
     ): RaftRuntime {
         val node = RaftNodeBuilder(
             id,
@@ -288,7 +303,7 @@ class MultiGroupKvSubmitTxnTest {
             MemoryRaftLog(),
             machine,
         ).build()
-        val runtime = RaftRuntime(node, LocalRaftTransport(), backgroundScope.coroutineContext)
+        val runtime = RaftRuntime(node, transport, backgroundScope.coroutineContext)
         if (elect) {
             runtime.onElectionTimeout()
             assertIs<LeaderNode>(runtime.currentNode)
@@ -308,7 +323,203 @@ class MultiGroupKvSubmitTxnTest {
         suspend fun journalRevision(): Long = journal.latestRevision()
     }
 
+    /**
+     * 提案転送（案 2）: ジャーナルのフォロワーに届いた SubmitTxn が、リーダーへ 1 ホップで
+     * 転送されて確定すること。転送先で全参加レンジがリーダーでなければ UNAVAILABLE が返る。
+     */
+    @Test
+    fun followerForwardsSubmitTxnToTheJournalLeader() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val leaders = twoNodeFixture(channel, followerNodeId = "n2")
+        val request = submitTxn(
+            "txn-f1",
+            emptyList(),
+            KvMutation.Put(leftKey, "f1".encodeToByteArray()),
+            KvMutation.Put(rightKey, "f2".encodeToByteArray()),
+        )
+
+        // n2 はジャーナルのフォロワー。転送で n1 が処理して確定する
+        val stored = assertIs<KvResponse.Stored>(leaders.followerService.handle(PRINCIPAL, request))
+        assertIs<KvOutcome.Applied>(stored.receipt.outcome)
+        assertContentEquals("f1".encodeToByteArray(), leaders.leaderValue(leftKey))
+        assertContentEquals("f2".encodeToByteArray(), leaders.leaderValue(rightKey))
+
+        // 再送も同じ結果に収束する
+        assertEquals(stored, assertIs<KvResponse.Stored>(leaders.followerService.handle(PRINCIPAL, request)))
+    }
+
+    @Test
+    fun forwardedProposalIsUnavailableWhenParticipantLeaderIsElsewhere() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val leaders = twoNodeFixture(channel, followerNodeId = "n2", participantFollowers = setOf("right"))
+        val response = leaders.followerService.handle(
+            PRINCIPAL,
+            submitTxn("txn-f2", emptyList(), KvMutation.Put(leftKey, "f3".encodeToByteArray()), KvMutation.Put(rightKey, "f4".encodeToByteArray())),
+        )
+        val unavailable = assertIs<KvResponse.Unavailable>(response)
+        assertTrue("right" in unavailable.reason, unavailable.reason)
+        assertEquals(null, leaders.leaderValue(leftKey))
+    }
+
+    /**
+     * 1 ホップ制限: 転送された要求（handleForwarded）をジャーナルのリーダーでないノードが
+     * 受けても再転送せず `NOT_LEADER` を返す。
+     */
+    @Test
+    fun forwardedRequestIsNotForwardedAgain() = runTest {
+        val leaders = twoNodeFixture(InMemoryRaftRpcChannel(), followerNodeId = "n2")
+        val request = submitTxn(
+            "txn-f3",
+            emptyList(),
+            KvMutation.Put(leftKey, "f5".encodeToByteArray()),
+            KvMutation.Put(rightKey, "f6".encodeToByteArray()),
+        )
+
+        // n2 はジャーナルのフォロワー。転送済みの要求は再転送されず NOT_LEADER になる
+        val error = assertIs<KvResponse.Error>(
+            leaders.followerService.handleForwarded(PRINCIPAL, request),
+        )
+        assertEquals(KvErrorCode.NOT_LEADER, error.code)
+        assertEquals(null, leaders.leaderValue(leftKey))
+        assertEquals(null, leaders.leaderValue(rightKey))
+    }
+
+    /**
+     * 2 ノード構成を作る。リーダーノード（既定 n1）はジャーナルと全参加レンジのリーダーで、
+     * フォロワーノード（n2）の SubmitTxn は InMemory チャネル経由でリーダーへ転送される。
+     */
+    private suspend fun TestScope.twoNodeFixture(
+        channel: InMemoryRaftRpcChannel,
+        followerNodeId: String = "n2",
+        leaderNodeId: String = "n1",
+        participantFollowers: Set<String> = emptySet(),
+    ): TwoNodeFixture {
+        val resolver = RaftPeerResolver { RaftPeerAddress("127.0.0.1", 1) }
+        val leaderManager = RaftGroupManager(leaderNodeId, resolver)
+        val followerManager = RaftGroupManager(followerNodeId, resolver)
+        // グループごとに 1 つの共有 transport で 2 ノードの Raft 複製を結ぶ（heartbeat で
+        // フォロワーがリーダーを知り、転送先のヒントが決まる）。2 voter の選挙は
+        // 両方のランタイムを transport に登録してから行う
+        val metas = listOf(leftMeta, rightMeta)
+        val groupIds = metas.map { it.rangeId.value } + JOURNAL_RANGE_ID
+        val transports = groupIds.associateWith { LocalRaftTransport() }
+        val leaderRuntimes = mutableMapOf<String, RaftRuntime>()
+        val leaderMachines = mutableMapOf<String, StorageEngineStateMachine>()
+        val followerRuntimes = mutableMapOf<String, RaftRuntime>()
+
+        suspend fun startTwoVoterGroup(meta: RangeMetadata, leaderMachine: StorageEngineStateMachine): RaftRuntime {
+            val groupId = meta.rangeId.value
+            val leaderRuntime = runtime(
+                leaderNodeId,
+                setOf(followerNodeId),
+                leaderMachine,
+                elect = false,
+                transport = transports.getValue(groupId),
+            )
+            transports.getValue(groupId).register(leaderNodeId, leaderRuntime)
+            leaderManager.create(meta, leaderRuntime)
+            val followerMachine = StorageEngineStateMachine(MemoryMvccStorageEngine())
+            val followerRuntime = runtime(
+                followerNodeId,
+                setOf(leaderNodeId),
+                followerMachine,
+                elect = false,
+                transport = transports.getValue(groupId),
+            )
+            transports.getValue(groupId).register(followerNodeId, followerRuntime)
+            followerManager.create(meta, followerRuntime)
+            followerRuntimes[groupId] = followerRuntime
+            return leaderRuntime
+        }
+
+        for (meta in metas) {
+            val machine = StorageEngineStateMachine(MemoryMvccStorageEngine())
+            val leaderRuntime = startTwoVoterGroup(meta, machine)
+            leaderRuntimes[meta.rangeId.value] = leaderRuntime
+            leaderMachines[meta.rangeId.value] = machine
+            if (meta.rangeId.value !in participantFollowers) {
+                leaderRuntime.onElectionTimeout()
+                assertIs<LeaderNode>(leaderRuntime.currentNode)
+            }
+        }
+
+        // ジャーナルグループも 2 voter。選挙後に heartbeat を 1 回送り、フォロワーが
+        // リーダーのヒント（journalLeaderHint の source）を保持してから転送を検証する
+        val leaderJournalMachine = StorageEngineStateMachine(MemoryMvccStorageEngine())
+        val leaderJournalRuntime = startTwoVoterGroup(
+            RangeMetadata(KeyRange(JOURNAL_RANGE_ID, null, null)),
+            leaderJournalMachine,
+        )
+        leaderJournalRuntime.onElectionTimeout()
+        assertIs<LeaderNode>(leaderJournalRuntime.currentNode)
+        leaderJournalRuntime.replicate()
+
+        val leaderTransactions = KvTransactionCoordinator(
+            router,
+            leaderRuntimes.toMap(),
+            leaderJournalRuntime,
+        )
+        val leaderService = MultiGroupKvService(
+            router,
+            leaderRuntimes.mapValues { (_, runtime) -> SingleGroupKvService(runtime) },
+            MultiRangeKvService(leaderManager, router),
+            allowedPrincipals = setOf(PRINCIPAL),
+            transactions = leaderTransactions,
+        )
+        // 転送された要求は handleForwarded として処理する（1 ホップ制限を効かせる）
+        leaderManager.forwardSink = { principal, request -> leaderService.handleForwarded(principal, request) }
+
+        val codec = RaftRpcCodec()
+        val forwarder: suspend (String, String, KvRequest.SubmitTxn) -> KvResponse = { nodeId, principal, request ->
+            val frame = codec.encodeGroup(
+                GroupRaftRpcMessage(
+                    JOURNAL_RANGE_ID,
+                    RaftRpcMessage.ForwardProposal(followerNodeId, principal, request),
+                ),
+            )
+            val response = codec.decodeGroup(channel.request(nodeId, frame))
+            (response.message as? RaftRpcMessage.ForwardProposalResult)?.response
+                ?: error("unexpected forward response from $nodeId")
+        }
+        val followerTransactions = KvTransactionCoordinator(
+            router,
+            mapOf("left" to followerRuntimes.getValue("left"), "right" to followerRuntimes.getValue("right")),
+            followerRuntimes.getValue(JOURNAL_RANGE_ID),
+        )
+        val followerService = MultiGroupKvService(
+            router,
+            mapOf(
+                "left" to SingleGroupKvService(followerRuntimes.getValue("left")),
+                "right" to SingleGroupKvService(followerRuntimes.getValue("right")),
+            ),
+            MultiRangeKvService(followerManager, router),
+            allowedPrincipals = setOf(PRINCIPAL),
+            transactions = followerTransactions,
+            forwardSubmitTxn = forwarder,
+        )
+        followerManager.forwardSink = { principal, request -> followerService.handleForwarded(principal, request) }
+
+        channel.registerGroupManager(leaderManager)
+        channel.registerGroupManager(followerManager)
+
+        return TwoNodeFixture(
+            followerService,
+            leaderMachines.getValue("left"),
+            leaderMachines.getValue("right"),
+        )
+    }
+
+    private inner class TwoNodeFixture(
+        val followerService: KvService,
+        private val left: StorageEngineStateMachine,
+        private val right: StorageEngineStateMachine,
+    ) {
+        suspend fun leaderValue(key: ByteArray): ByteArray? =
+            if (key.contentEquals(leftKey)) left.get(key) else right.get(key)
+    }
+
     private companion object {
         const val PRINCIPAL = "submit-txn-test"
+        const val JOURNAL_RANGE_ID = "kv-transaction-journal"
     }
 }

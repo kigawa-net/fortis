@@ -2,6 +2,7 @@ package net.kigawa.fortis.server
 
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -12,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.io.fs.Fs
 import net.kigawa.fortis.io.fs.FortisFile
@@ -55,6 +57,10 @@ import net.kigawa.fortis.raft.transport.RaftPeerAddress
 import net.kigawa.fortis.raft.transport.RaftPeerResolver
 import net.kigawa.fortis.raft.transport.RaftRpcChannel
 import net.kigawa.fortis.raft.transport.RaftRpcHandler
+import net.kigawa.fortis.raft.transport.RaftTransportException
+import net.kigawa.fortis.raft.transport.codec.GroupRaftRpcMessage
+import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
+import net.kigawa.fortis.raft.transport.codec.RaftRpcMessage
 import net.kigawa.fortis.raft.transport.RaftTransport
 import net.kigawa.fortis.raft.transport.RpcRaftTransport
 import net.kigawa.fortis.raft.transport.netty.NettyQuicRaftRpcChannel
@@ -316,13 +322,49 @@ class FortisKvServer private constructor(
                     val transactions = transactionJournal?.let { journal ->
                         KvTransactionCoordinator(router, groups.toMap(), journal)
                     }
-                    MultiGroupKvService(router, services, rangeScan, config.allowedPrincipals, transactions)
+                    // 提案転送（docs/kv-transaction-protocol.md 5 節）: フォロワーはジャーナルの
+                    // リーダーへ SubmitTxn を 1 ホップで転送する。転送先がさらに転送することはない
+                    val forwardSubmitTxn: (suspend (String, String, KvRequest.SubmitTxn) -> KvResponse)? =
+                        if (peerChannel == null) {
+                            null
+                        } else {
+                            val channel = peerChannel
+                            suspend fun forward(nodeId: String, principal: String, request: KvRequest.SubmitTxn): KvResponse {
+                                if (nodeId == config.nodeId) {
+                                    return KvResponse.Error(KvErrorCode.NOT_LEADER, "journal leader hint points to this node")
+                                }
+                                try {
+                                    // 転送はグループ付きピア RPC の型付きメソッドで行う
+                                    val transport = RpcRaftTransport.forGroup(TXN_JOURNAL_RANGE_ID, channel)
+                                    return transport.forwardProposal(nodeId, config.nodeId, principal, request)
+                                } catch (cause: TimeoutCancellationException) {
+                                    // 転送先で処理が進んだか分からないため、結果不明として同じ要求の再送に任せる
+                                    return KvResponse.OutcomeUnknown
+                                } catch (cause: CancellationException) {
+                                    throw cause
+                                } catch (cause: Exception) {
+                                    return KvResponse.OutcomeUnknown
+                                }
+                            }
+                            ::forward
+                        }
+                    MultiGroupKvService(router, services, rangeScan, config.allowedPrincipals, transactions, forwardSubmitTxn)
+                    // 転送を受けたノードは、自分の KV サービスとして処理する（served は下で差し替える）
                 }
-                // KV API の要求数を種別と応答の型で数えてから処理へ回す
-                val counted: KvService = KvService { principal, request ->
-                    val response = service.handle(principal, request)
-                    serverMetrics.countRequest(request, response)
-                    response
+                // KV API の要求数を種別と応答の型で数えてから処理へ回す。
+                // 転送された要求（handleForwarded）も同じ集計対象なので、1 ホップ制限を保持する
+                val counted: KvService = object : KvService {
+                    override suspend fun handle(principal: String, request: KvRequest): KvResponse {
+                        val response = service.handle(principal, request)
+                        serverMetrics.countRequest(request, response)
+                        return response
+                    }
+
+                    override suspend fun handleForwarded(principal: String, request: KvRequest): KvResponse {
+                        val response = service.handleForwarded(principal, request)
+                        serverMetrics.countRequest(request, response)
+                        return response
+                    }
                 }
                 // 要求単位の構造化ログは FORTIS_REQUEST_LOG=true のときだけ。Raft ログとは別の
                 // ロガー名と水位にして、FORTIS_RAFT_LOG の既定（WARN 以上）に握りつぶされないようにする
@@ -330,6 +372,21 @@ class FortisKvServer private constructor(
                     RequestLoggingKvService(counted, SystemRaftLogger("net.kigawa.fortis.kv", LogLevel.INFO))
                 } else {
                     counted
+                }
+                if (!legacyLayout && ranges.size > 1) {
+                    // フォロワーから転送された提案は、このノードの KV サービス（メトリクス・要求ログ込み）で
+                    // handleForwarded として処理する。転送済みの要求が再転送されないよう 1 ホップ制限を効かせる
+                    manager.forwardSink = { principal, request ->
+                        try {
+                            served.handleForwarded(principal, request)
+                        } catch (cause: IllegalArgumentException) {
+                            KvResponse.Error(KvErrorCode.INVALID_ARGUMENT, cause.message ?: "invalid forwarded request")
+                        } catch (cause: CancellationException) {
+                            throw cause
+                        } catch (cause: Exception) {
+                            KvResponse.Error(KvErrorCode.INTERNAL, cause.message ?: "forwarded request failed")
+                        }
+                    }
                 }
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),
