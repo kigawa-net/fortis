@@ -13,6 +13,8 @@ import net.kigawa.fortis.raft.metrics.RaftMetrics
  * サーバのメトリクスを保持し、Prometheus の text 形式（0.0.4）で書き出す。
  *
  * - レンジごとに [FortisMetrics] を持ち、Raft ランタイムのカウンタ・ゲージを `range` ラベルで出す
+ * - トランザクション計（`KvTransactionCoordinator` が記録する `raft.txn_*`）はノード単位なので
+ *   `range` ラベルなしで出す
  * - KV API の要求数を `kind`（要求の型）と `response`（応答の型）で数える
  * - 型付きエラー（[KvResponse.Error]）は `fortis_kv_errors_total{kind,code}` でエラーコード別にも数える
  * - リーダー状態と readiness は書き出し時に [FortisKvServer] から聞いた値で出す
@@ -21,8 +23,13 @@ import net.kigawa.fortis.raft.metrics.RaftMetrics
  */
 internal class ServerMetrics(private val nodeId: String) {
     private val groups = LinkedHashMap<String, FortisMetrics>()
+    private val transactions = InMemoryMetrics()
     private val requests = ConcurrentHashMap<String, LongAdder>()
     private val errors = ConcurrentHashMap<String, LongAdder>()
+
+    /** トランザクション・コーディネーターに渡す [FortisMetrics]。`/metrics` にはノード単位で出る。 */
+    val transactionMetrics: FortisMetrics
+        get() = transactions
 
     /** レンジの Raft ランタイムに渡す [FortisMetrics] を作って登録する。 */
     @Synchronized
@@ -62,6 +69,16 @@ internal class ServerMetrics(private val nodeId: String) {
                     val values = if (spec.counter) snapshot.counters else snapshot.gauges
                     Sample(mapOf(RANGE_LABEL to rangeId), values[spec.source] ?: 0L)
                 },
+            )
+        }
+        // トランザクション計はレンジに属さないノード単位の値なので、range ラベルなしで出す
+        val txnSnapshot = transactions.snapshot()
+        for (spec in TXN_METRICS) {
+            families += Family(
+                name = prometheusName(spec.source, spec.counter),
+                type = if (spec.counter) "counter" else "gauge",
+                help = spec.help,
+                samples = listOf(Sample(emptyMap(), txnSnapshot.counters[spec.source] ?: 0L)),
             )
         }
         // 表に無い名前も、記録されていれば同じ規則で出す（将来追加されるメトリクス取りこぼし防止）
@@ -140,7 +157,7 @@ internal class ServerMetrics(private val nodeId: String) {
         const val KV_INFO = "kv_info"
         const val CODE_LABEL = "code"
 
-        /** Raft ランタイムと applier が記録するメトリクス。トランザクション系はサーバではまだ記録されないので含めない。 */
+        /** Raft ランタイムと applier が記録するメトリクス（range ラベル付き）。トランザクション系は [TXN_METRICS]。 */
         val RAFT_METRICS = listOf(
             Spec(RaftMetrics.APPLIED_ENTRIES, counter = true, help = "適用済みログエントリ数"),
             Spec(RaftMetrics.PROPOSALS_SUBMITTED, counter = true, help = "受理した提案数"),
@@ -165,6 +182,18 @@ internal class ServerMetrics(private val nodeId: String) {
             Spec(RaftMetrics.LOG_TRUNCATIONS, counter = true, help = "ログの切り詰め回数"),
         )
         val RAFT_SOURCES = RAFT_METRICS.map { it.source }.toSet()
+
+        /**
+         * トランザクション計（range ラベルなしのノード単位）。サーバのコーディネーター
+         * （`KvTransactionCoordinator`）が記録する 4 種。`raft.txn_recovered` は旧
+         * `TxnCoordinator`（presumed-abort）用で、サーバでは使わない。
+         */
+        val TXN_METRICS = listOf(
+            Spec(RaftMetrics.TXN_PREPARED, counter = true, help = "全参加者の prepare が成功したトランザクション数"),
+            Spec(RaftMetrics.TXN_COMMITTED, counter = true, help = "確定したトランザクション数"),
+            Spec(RaftMetrics.TXN_ABORTED, counter = true, help = "中断したトランザクション数"),
+            Spec(RaftMetrics.TXN_LOCK_WAITS, counter = true, help = "トランザクションロックの取得待ちが発生した回数"),
+        )
 
         fun prometheusName(source: String, counter: Boolean): String =
             PREFIX + source.replace('.', '_') + if (counter) "_total" else ""
