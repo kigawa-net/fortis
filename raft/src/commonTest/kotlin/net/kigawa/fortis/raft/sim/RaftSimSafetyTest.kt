@@ -208,6 +208,37 @@ class RaftSimSafetyTest {
         cluster.stopAll()
     }
 
+    @Test
+    fun crashRestartLosesVolatileProgressAndRecoversCommittedState() = runTest {
+        val cluster = SimCluster(this, listOf("node-1", "node-2", "node-3"))
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val committed = cluster.clientKvPut("crash-k", "v1")
+        assertEquals(KvOperationResult.Ok, committed?.result)
+
+        val follower = cluster.nodes().first { !it.isLeader }
+        cluster.crashAndRestart(follower.nodeId)
+        val restarted = cluster.node(follower.nodeId).observe()
+        assertEquals(0L, restarted.commitIndex, "commitIndex is volatile and must reset on restart")
+        assertEquals(0L, restarted.lastApplied, "lastApplied is volatile and must reset on restart")
+
+        // 状態機械の適用済み状態は残っているため、リーダーからの読み取りは引き続き可能。
+        assertEquals(KvOperationResult.ReadValue("v1"), cluster.clientKvRead("crash-k")?.result)
+
+        cluster.healAndSettle()
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val violations = cluster.checkInvariants()
+        assertTrue(violations.isEmpty(), "final violations=$violations")
+        val coverage = cluster.checkLedgerCoverage()
+        assertTrue(coverage.isEmpty(), "ledger violations=$coverage")
+        assertTrue(cluster.node(follower.nodeId).observe().lastApplied >= 1L, "restarted follower must catch up")
+        cluster.stopAll()
+    }
+
     /**
      * harness 効果の証明 1: 「fsync 前の追記を失う」壊れたディスクを模す。
      * リーダーと分断された多数派パートナだけが知る commit 済みエントリが、

@@ -92,7 +92,10 @@ class SimCluster(
         val transport = FaultyTransport(nodeId, network, local, seed, policy)
         val log = MemoryRaftLog()
         val stateMachine = SimStateMachine()
-        val volatileState = RaftVolatileState()
+
+        /** 再起動で破棄される揮発状態。クラッシュ再起動のたびに新しいインスタンスへ置き換える。 */
+        var volatileState = RaftVolatileState()
+            private set
         private val electionRandom = Random(seed)
         private val electionTimeoutBaseMs = 150L + nodeIndex * 40L
 
@@ -166,6 +169,9 @@ class SimCluster(
             stop()
             check(local.unregister(nodeId)) { "node was not registered: $nodeId" }
             if (truncateLogFrom != null) log.truncateFrom(truncateLogFrom)
+            // 揮発状態（commitIndex / lastApplied）はプロセスとともに失われる。
+            // 永続化された term / vote / log と状態機械の状態から作り直す。
+            volatileState = RaftVolatileState()
             startWith(RaftPersistentState(durableTerm, durableVote))
         }
 
