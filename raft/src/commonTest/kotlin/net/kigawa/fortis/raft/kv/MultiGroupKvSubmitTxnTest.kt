@@ -80,6 +80,9 @@ class MultiGroupKvSubmitTxnTest {
                 submit("conflict", leftKey, "a-conflict"),
             ),
         )
+        val conflict = assertIs<KvResponse.Value>(
+            fixture.service.handle(PRINCIPAL, get("get-2", leftKey)),
+        )
         val aborted = assertIs<KvResponse.Stored>(
             fixture.service.handle(
                 PRINCIPAL,
@@ -91,9 +94,59 @@ class MultiGroupKvSubmitTxnTest {
                 ),
             ),
         )
-        assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        val rejected = assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        assertEquals(0, rejected.failedCondition)
+        assertEquals(conflict.revision, rejected.observedRevision)
+        assertEquals(aborted.receipt.logIndex, rejected.raftIndex)
         assertContentEquals("a-conflict".encodeToByteArray(), fixture.value(leftKey))
         assertEquals(null, fixture.value(rightKey))
+
+        // 再送も失敗詳細を含む同じ結果に収束する
+        assertEquals(
+            aborted,
+            fixture.service.handle(
+                PRINCIPAL,
+                submitTxn(
+                    "txn-2",
+                    listOf(KvCondition.RevisionEquals(leftKey, observed.revision)),
+                    KvMutation.Put(leftKey, "a-txn".encodeToByteArray()),
+                    KvMutation.Put(rightKey, "z-txn".encodeToByteArray()),
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun failedConditionIsMappedToPublicConditionOrder() = runTest {
+        val fixture = fixture()
+        assertIs<KvResponse.Stored>(fixture.service.handle(PRINCIPAL, submit("seed-left", leftKey, "l0")))
+        assertIs<KvResponse.Stored>(fixture.service.handle(PRINCIPAL, submit("seed-right", rightKey, "r0")))
+        val rightObserved = assertIs<KvResponse.Value>(fixture.service.handle(PRINCIPAL, get("get-r", rightKey)))
+        val staleLeft = assertIs<KvResponse.Value>(fixture.service.handle(PRINCIPAL, get("get-l", leftKey)))
+        // left だけ動かし、公開条件列 [right（成立）, left（不成立）] の 2 番目を失敗させる
+        assertIs<KvResponse.Stored>(fixture.service.handle(PRINCIPAL, submit("bump-left", leftKey, "l1")))
+        val leftNow = assertIs<KvResponse.Value>(fixture.service.handle(PRINCIPAL, get("get-l2", leftKey)))
+
+        val aborted = assertIs<KvResponse.Stored>(
+            fixture.service.handle(
+                PRINCIPAL,
+                submitTxn(
+                    "txn-order",
+                    listOf(
+                        KvCondition.RevisionEquals(rightKey, rightObserved.revision),
+                        KvCondition.RevisionEquals(leftKey, staleLeft.revision),
+                    ),
+                    KvMutation.Put(leftKey, "l-txn".encodeToByteArray()),
+                    KvMutation.Put(rightKey, "r-txn".encodeToByteArray()),
+                ),
+            ),
+        )
+        val rejected = assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        // 参加者 batch 内では left の条件が先頭（index 0）だが、公開条件列の位置 1 に写像される
+        assertEquals(1, rejected.failedCondition)
+        assertEquals(leftNow.revision, rejected.observedRevision)
+        assertContentEquals("l1".encodeToByteArray(), fixture.value(leftKey))
+        assertContentEquals("r0".encodeToByteArray(), fixture.value(rightKey))
     }
 
     @Test
@@ -269,8 +322,9 @@ class MultiGroupKvSubmitTxnTest {
         )
         assertIs<KvOutcome.Applied>(applied.receipt.outcome)
 
-        // 条件が動いた後の提出は abort する
+        // 条件が動いた後の提出は abort する（条件のみの参加者の失敗も公開条件列へ写像する）
         assertIs<KvResponse.Stored>(fixture.service.handle(PRINCIPAL, submit("bump", leftKey, "a1")))
+        val bumped = assertIs<KvResponse.Value>(fixture.service.handle(PRINCIPAL, get("get-2", leftKey)))
         val aborted = assertIs<KvResponse.Stored>(
             fixture.service.handle(
                 PRINCIPAL,
@@ -281,7 +335,9 @@ class MultiGroupKvSubmitTxnTest {
                 ),
             ),
         )
-        assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        val rejected = assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        assertEquals(0, rejected.failedCondition)
+        assertEquals(bumped.revision, rejected.observedRevision)
         assertContentEquals("z8".encodeToByteArray(), fixture.value(rightKey))
     }
 
@@ -473,6 +529,45 @@ class MultiGroupKvSubmitTxnTest {
 
         // 再送も同じ結果に収束する
         assertEquals(stored, assertIs<KvResponse.Stored>(cluster.leaderService.handle(PRINCIPAL, request)))
+    }
+
+    /**
+     * 転送先（n2 の right リーダー）で条件不成立になった参加者提案の失敗詳細が、
+     * 転送応答を通って公開条件列へ写像されること。
+     */
+    @Test
+    fun forwardedParticipantRejectionCarriesFailureDetail() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val cluster = twoNodeFixture(channel, rangeLeaders = mapOf("right" to "n2"))
+        assertIs<KvResponse.Stored>(
+            cluster.leaderService.handle(
+                PRINCIPAL,
+                submitTxn("seed-r", emptyList(), KvMutation.Put(rightKey, "r0".encodeToByteArray())),
+            ),
+        )
+        // right のリーダーは n2 なので読み取りは n2 に届ける
+        val observed = assertIs<KvResponse.Value>(cluster.followerService.handle(PRINCIPAL, get("get-r", rightKey)))
+        assertIs<KvResponse.Stored>(
+            cluster.leaderService.handle(
+                PRINCIPAL,
+                submitTxn("bump-r", emptyList(), KvMutation.Put(rightKey, "r1".encodeToByteArray())),
+            ),
+        )
+        val current = assertIs<KvResponse.Value>(cluster.followerService.handle(PRINCIPAL, get("get-r2", rightKey)))
+        val request = submitTxn(
+            "txn-remote-abort",
+            listOf(KvCondition.RevisionEquals(rightKey, observed.revision)),
+            KvMutation.Put(leftKey, "l1".encodeToByteArray()),
+            KvMutation.Put(rightKey, "r2".encodeToByteArray()),
+        )
+        val aborted = assertIs<KvResponse.Stored>(cluster.leaderService.handle(PRINCIPAL, request))
+        val rejected = assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        assertEquals(0, rejected.failedCondition)
+        assertEquals(current.revision, rejected.observedRevision)
+        assertEquals(null, cluster.valueOn("n1", leftKey))
+        assertContentEquals("r1".encodeToByteArray(), cluster.valueOn("n2", rightKey))
+        // 再送も同じ失敗詳細を返す（ジャーナル記録から復元する）
+        assertEquals(aborted, assertIs<KvResponse.Stored>(cluster.leaderService.handle(PRINCIPAL, request)))
     }
 
     /**

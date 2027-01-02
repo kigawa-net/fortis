@@ -280,9 +280,11 @@ class RaftRpcCodec(
 
     private fun encodeForwardParticipantProposalResult(outcome: ParticipantProposalOutcome): ByteArray =
         when (outcome) {
-            is ParticipantProposalOutcome.Settled -> ByteArray(2).also {
+            is ParticipantProposalOutcome.Settled -> ByteArray(14).also {
                 it[0] = OUTCOME_SETTLED
                 writeBoolean(it, 1, outcome.applied)
+                writeInt(it, 2, outcome.failedCondition)
+                writeLong(it, 6, outcome.observedRevision)
             }
             ParticipantProposalOutcome.DigestMismatch -> byteArrayOf(OUTCOME_DIGEST_MISMATCH)
             ParticipantProposalOutcome.OutcomeUnknown -> byteArrayOf(OUTCOME_UNKNOWN)
@@ -534,10 +536,14 @@ class RaftRpcCodec(
         if (start >= end) return corrupted("Truncated forward participant proposal result")
         val outcome = when (data[start]) {
             OUTCOME_SETTLED -> {
-                if (end - start != 2) return corrupted("Invalid forward participant proposal result length")
+                if (end - start != 14) return corrupted("Invalid forward participant proposal result length")
                 val applied = readBoolean(data[start + 1])
                     ?: return corrupted("Invalid forward participant proposal applied flag")
-                ParticipantProposalOutcome.Settled(applied)
+                ParticipantProposalOutcome.Settled(
+                    applied = applied,
+                    failedCondition = readInt(data, start + 2),
+                    observedRevision = readLong(data, start + 6),
+                )
             }
 
             OUTCOME_DIGEST_MISMATCH -> {

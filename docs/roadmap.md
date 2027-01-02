@@ -86,6 +86,8 @@ fence の前に `drainForReconfiguration()` を実行できるようにした（
 `_lock_waits_total`）をノード単位（`range` ラベルなし）で `GET /metrics` に出すよう配線した。
 `TxnStatus`（`KvRequest.TxnStatus` → `KvResponse.TxnStatus(state, complete)`）を公開 API に追加した
 （記録なしは `ReceiptExpiredOrUnknown`、ジャーナルなしは `Unsupported`）。
+跨レンジ abort の応答は失敗した公開条件の位置と観測 revision を返すようにした（参加者の拒否を
+公開条件列へ写像し、失敗キーと観測 revision をジャーナル記録 v3 に保存。v1/v2 も読める）。
 残件は split / merge / 再配置経路への実際の配線（呼び出し側での
 drain コールバックの接続）、トランザクション間の並列確定、参加者受付記録の GC/retention。詳細は
 [kv-transaction-protocol.md](kv-transaction-protocol.md) 11 節。
