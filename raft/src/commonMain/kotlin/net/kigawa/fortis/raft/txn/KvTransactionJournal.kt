@@ -132,10 +132,26 @@ internal data class RangeBatch(val rangeId: String, val epoch: Long, val request
 /** 公開 API による提出の冪等性を保証するメタデータ。digest は正規形 requestDigest の16進表現。 */
 internal data class JournalClientRequest(val principal: String, val digest: String)
 
+/**
+ * 条件不成立で中断したときの失敗詳細。公開 API の `KvOutcome.Rejected` へ写像するため、
+ * 失敗した条件のキーと参加者が観測した revision を保持する（キーは公開条件列の位置へ写像する）。
+ */
+internal class JournalAbortFailure(val key: ByteArray, val observedRevision: Long) {
+    init {
+        require(observedRevision >= 0) { "Observed revision must not be negative" }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is JournalAbortFailure && observedRevision == other.observedRevision && key.contentEquals(other.key)
+
+    override fun hashCode(): Int = 31 * key.contentHashCode() + observedRevision.hashCode()
+}
+
 internal data class JournalRecord(
     val phase: JournalPhase,
     val batches: List<RangeBatch> = emptyList(),
     val clientRequest: JournalClientRequest? = null,
+    val abortFailure: JournalAbortFailure? = null,
 ) {
     fun encode(): ByteArray {
         val writer = BinaryWriter()
@@ -155,18 +171,26 @@ internal data class JournalRecord(
             writer.string(client.principal)
             writer.string(client.digest)
         }
+        val failure = abortFailure
+        if (failure == null) {
+            writer.byte(0)
+        } else {
+            writer.byte(1)
+            writer.bytes(failure.key)
+            writer.long(failure.observedRevision)
+        }
         val bytes = writer.toByteArray()
         require(bytes.size <= ConditionalBatchRequest.MAX_VALUE_BYTES) { "Transaction plan exceeds the Raft record limit" }
         return bytes
     }
 
     companion object {
-        private const val FORMAT_VERSION: Byte = 2
+        private const val FORMAT_VERSION: Byte = 3
 
         fun decode(bytes: ByteArray): JournalRecord {
             val reader = BinaryReader(bytes)
-            val version = reader.byte()
-            require(version == FORMAT_VERSION || version == 1.toByte()) {
+            val version = reader.byte().toInt()
+            require(version in 1..FORMAT_VERSION.toInt()) {
                 "Unsupported transaction record format"
             }
             val tag = reader.byte()
@@ -177,7 +201,7 @@ internal data class JournalRecord(
             val batches = List(count) {
                 RangeBatch(reader.string(), reader.long(), ConditionalBatchCodec.decode(reader.bytes()))
             }
-            val client = if (version == FORMAT_VERSION) {
+            val client = if (version >= 2) {
                 when (reader.byte()) {
                     0.toByte() -> null
                     1.toByte() -> JournalClientRequest(reader.string(), reader.string())
@@ -186,10 +210,42 @@ internal data class JournalRecord(
             } else {
                 null
             }
+            val failure = if (version >= FORMAT_VERSION.toInt()) {
+                when (reader.byte()) {
+                    0.toByte() -> null
+                    1.toByte() -> JournalAbortFailure(reader.bytes(), reader.long())
+                    else -> throw IllegalArgumentException("Invalid abort failure presence flag")
+                }
+            } else {
+                null
+            }
             reader.requireEnd()
-            return JournalRecord(phase, batches, client)
+            return JournalRecord(phase, batches, client, failure)
         }
     }
+}
+
+/** 参加者へ提案した結果。拒否のときは参加者 batch 内の失敗条件位置と観測 revision を持つ。 */
+internal data class ParticipantSubmission(
+    val applied: Boolean,
+    val failedCondition: Int = -1,
+    val observedRevision: Long = 0L,
+)
+
+internal suspend fun ConditionalBatchClient.submitParticipantFor(
+    id: TxnId,
+    request: ConditionalBatchRequest,
+): ParticipantSubmission = when (val result = submit(request)) {
+    is ConditionalBatchResponse.Stored -> when (val outcome = result.receipt.outcome) {
+        is BatchOutcome.Applied -> ParticipantSubmission(applied = true)
+        is BatchOutcome.Rejected -> ParticipantSubmission(
+            applied = false,
+            failedCondition = outcome.failedCondition,
+            observedRevision = outcome.observedRevision,
+        )
+    }
+    ConditionalBatchResponse.DigestMismatch -> throw KvTransactionDigestMismatchException(id)
+    ConditionalBatchResponse.OutcomeUnknown -> throw KvTransactionOutcomeUnknownException(id)
 }
 
 internal suspend fun ConditionalBatchClient.submitFor(id: TxnId, request: ConditionalBatchRequest): Boolean =

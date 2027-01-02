@@ -184,13 +184,18 @@ slice 2 で実装済み:
 - 可観測性（slice 3 の一部）: サーバの `ServerMetrics` にノード単位の `fortis_raft_txn_*`
   （prepared / committed / aborted / lock_waits、`range` ラベルなし）を追加し、
   `KvTransactionCoordinator` へ `ServerMetrics.transactionMetrics` を配線した
+- abort の失敗詳細: 参加者 batch が条件不成立で拒否されたとき、参加者の
+  `BatchOutcome.Rejected(failedCondition, observedRevision)` を公開条件列の位置へ写像し、
+  失敗した条件のキーと観測 revision をジャーナル記録（フォーマット v3。v1/v2 も読める）に保存する。
+  応答は `Stored(KvReceipt(logIndex, Rejected(公開条件列の位置, 観測 revision, logIndex)))`。
+  参加者提案の転送（`ParticipantProposalOutcome.Settled`）も失敗詳細を運び、再送・復旧でも同じ詳細を返す。
+  条件失敗以外の中断（OPEN の破棄・旧記録・ライブラリ `Transaction` の版競合）は
+  `failedCondition = -1`、`observedRevision = 0`
 
 slice の残件（slice 3 または #24 の残件）:
 
 - 参加レンジのリーダーが不明な間（選挙の過渡期）は `Unavailable` を返す。選挙完了後は次の提出で
   転送される
-- abort の応答は `Stored(KvReceipt(logIndex, Rejected(-1, 0, logIndex)))`。
-  どの条件が失敗したかは参加者ごとの失敗位置を公開側の条件列に写像していないため、`failedCondition` は `-1`
 - 公開 API 由来の完了済み記録は `collectGarbage` の対象外（冪等再試行を壊さないため。retention は #80）。
   `openBeforeRevision` で回収された未着手 OPEN 記録への再送は、ジャーナルに痕跡が無いため新規の記録として
   受け付ける。参加者の受付記録は退役しないため、同じ内容なら同じ確定結果に収束する（6 節の

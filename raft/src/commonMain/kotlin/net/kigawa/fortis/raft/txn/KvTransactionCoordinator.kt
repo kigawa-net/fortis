@@ -35,11 +35,18 @@ class KvTransactionOutcomeUnknownException(val transactionId: TxnId) :
 class KvTransactionDigestMismatchException(val transactionId: TxnId) :
     IllegalStateException("A different request is recorded for transaction: ${transactionId.value}")
 
-/** 公開 API の冪等提出結果。[journalRevision] はジャーナル記録の最終 Raft log index。 */
+/**
+ * 公開 API の冪等提出結果。[journalRevision] はジャーナル記録の最終 Raft log index。
+ * [state] が ABORTED のとき、[failedCondition] は公開条件列のうち成立しなかった条件の位置
+ * （写像できない・条件失敗以外なら -1）、[observedRevision] は参加者が観測したそのキーの revision
+ * （不明なら 0）。
+ */
 data class KvTransactionSubmission(
     val id: TxnId,
     val state: KvTransactionState,
     val journalRevision: Long,
+    val failedCondition: Int = -1,
+    val observedRevision: Long = 0L,
 )
 
 /**
@@ -211,7 +218,7 @@ class KvTransactionCoordinator(
             val stored = current.value
             if (stored != null) {
                 if (stored.clientRequest != client) throw KvTransactionDigestMismatchException(id)
-                if (stored.phase.complete) return submission(id, stored, current.revision)
+                if (stored.phase.complete) return submission(id, stored, current.revision, conditions)
                 val gate = journal.gate()
                 if (gate.value == null && stored.phase == JournalPhase.OPEN) {
                     journal.update(id, current, JournalRecord(JournalPhase.EXECUTING, batches, client), gate)
@@ -456,8 +463,23 @@ class KvTransactionCoordinator(
         }
     }
 
-    private fun submission(id: TxnId, record: JournalRecord, revision: Long) =
-        KvTransactionSubmission(id, record.phase.publicState, revision)
+    private fun submission(
+        id: TxnId,
+        record: JournalRecord,
+        revision: Long,
+        conditions: List<KvCondition>,
+    ): KvTransactionSubmission {
+        val failure = record.abortFailure
+        return KvTransactionSubmission(
+            id = id,
+            state = record.phase.publicState,
+            journalRevision = revision,
+            failedCondition = failure?.let { failed ->
+                conditions.indexOfFirst { it.key.contentEquals(failed.key) }
+            } ?: -1,
+            observedRevision = failure?.observedRevision ?: 0L,
+        )
+    }
 
     /**
      * 公開 batch を参加レンジごとに分割する。条件は参加者の適用時点で評価される。
@@ -520,9 +542,9 @@ class KvTransactionCoordinator(
     ) {
         val record = checkNotNull(current.value)
         record.batches.forEach(::checkRoute)
-        val next = when (record.phase) {
+        val execution = when (record.phase) {
             JournalPhase.EXECUTING -> execute(id, record.batches)
-            JournalPhase.PREPARED -> JournalPhase.COMMIT_DECIDED
+            JournalPhase.PREPARED -> Execution(JournalPhase.COMMIT_DECIDED)
             JournalPhase.COMMIT_DECIDED -> {
                 val results = fanOut(
                     record.batches
@@ -530,19 +552,21 @@ class KvTransactionCoordinator(
                         .map { batch ->
                             {
                                 val commit = batch.request.withMode(id.value, BatchMode.COMMIT_PREPARED)
-                                check(submitParticipant(id, batch.rangeId, commit)) {
+                                val result = submitParticipant(id, batch.rangeId, commit)
+                                check(result.applied) {
                                     "A prepared transaction must accept its commit decision"
                                 }
                             }
                         },
                 )
                 results.firstOrNull { it.isFailure }?.getOrThrow()
-                JournalPhase.COMMITTED
+                Execution(JournalPhase.COMMITTED)
             }
             else -> error("Unexpected active transaction phase: ${record.phase}")
         }
+        val next = execution.phase
         val nextRecord = if (next.complete) {
-            JournalRecord(next, clientRequest = record.clientRequest)
+            JournalRecord(next, clientRequest = record.clientRequest, abortFailure = execution.failure)
         } else {
             record.copy(phase = next)
         }
@@ -571,11 +595,15 @@ class KvTransactionCoordinator(
         }.awaitAll()
     }
 
-    private suspend fun execute(id: TxnId, batches: List<RangeBatch>): JournalPhase {
+    private suspend fun execute(id: TxnId, batches: List<RangeBatch>): Execution {
         if (batches.size == 1) {
             val batch = batches.single()
-            val applied = submitParticipant(id, batch.rangeId, batch.request)
-            return if (applied) JournalPhase.COMMITTED else JournalPhase.ABORTED
+            val submission = submitParticipant(id, batch.rangeId, batch.request)
+            return if (submission.applied) {
+                Execution(JournalPhase.COMMITTED)
+            } else {
+                Execution(JournalPhase.ABORTED, failureOf(batch, submission))
+            }
         }
         val results = fanOut(
             batches.map { batch ->
@@ -586,7 +614,20 @@ class KvTransactionCoordinator(
             },
         )
         results.firstOrNull { it.isFailure }?.getOrThrow()
-        return if (results.all { it.getOrThrow() }) JournalPhase.PREPARED else JournalPhase.ABORTED
+        val submissions = results.map { it.getOrThrow() }
+        val failed = submissions.indexOfFirst { !it.applied }
+        return if (failed < 0) {
+            Execution(JournalPhase.PREPARED)
+        } else {
+            Execution(JournalPhase.ABORTED, failureOf(batches[failed], submissions[failed]))
+        }
+    }
+
+    /** 拒否された参加者 batch の失敗条件を、公開条件列へ写像するためのキーと観測 revision に直す。 */
+    private fun failureOf(batch: RangeBatch, submission: ParticipantSubmission): JournalAbortFailure? {
+        val index = submission.failedCondition
+        if (index !in batch.request.conditions.indices) return null
+        return JournalAbortFailure(batch.request.conditions[index].key, submission.observedRevision)
     }
 
     /**
@@ -599,10 +640,10 @@ class KvTransactionCoordinator(
         id: TxnId,
         rangeId: String,
         request: ConditionalBatchRequest,
-    ): Boolean {
+    ): ParticipantSubmission {
         val runtime = ranges.getValue(rangeId)
         if (runtime.currentNode is LeaderNode) {
-            return clients.getValue(rangeId).submitFor(id, request)
+            return clients.getValue(rangeId).submitParticipantFor(id, request)
         }
         val forwarder = forwardParticipant
         val leaderId = runtime.knownLeaderId()
@@ -610,11 +651,21 @@ class KvTransactionCoordinator(
             throw KvTransactionOutcomeUnknownException(id)
         }
         return when (val outcome = forwarder(leaderId, rangeId, request)) {
-            is ParticipantProposalOutcome.Settled -> outcome.applied
+            is ParticipantProposalOutcome.Settled -> ParticipantSubmission(
+                applied = outcome.applied,
+                failedCondition = outcome.failedCondition,
+                observedRevision = outcome.observedRevision,
+            )
             ParticipantProposalOutcome.DigestMismatch -> throw KvTransactionDigestMismatchException(id)
             ParticipantProposalOutcome.OutcomeUnknown -> throw KvTransactionOutcomeUnknownException(id)
         }
     }
+
+    /** [execute] の結果。中断のときは公開条件へ写像するための失敗詳細を運ぶ。 */
+    private data class Execution(
+        val phase: JournalPhase,
+        val failure: JournalAbortFailure? = null,
+    )
 
     private fun checkRoute(batch: RangeBatch) {
         for (condition in batch.request.conditions) {

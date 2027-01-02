@@ -146,7 +146,14 @@ class MultiGroupKvService(
                 )
 
                 KvTransactionState.ABORTED -> KvResponse.Stored(
-                    KvReceipt(submission.journalRevision, KvOutcome.Rejected(-1, 0, submission.journalRevision)),
+                    KvReceipt(
+                        submission.journalRevision,
+                        KvOutcome.Rejected(
+                            submission.failedCondition,
+                            submission.observedRevision,
+                            submission.journalRevision,
+                        ),
+                    ),
                 )
 
                 else -> KvResponse.OutcomeUnknown

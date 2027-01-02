@@ -460,8 +460,14 @@ class RaftGroupManager(
             return ParticipantProposalOutcome.OutcomeUnknown
         }
         return when (val response = ConditionalBatchClient(group.runtime).submit(request)) {
-            is ConditionalBatchResponse.Stored ->
-                ParticipantProposalOutcome.Settled(response.receipt.outcome is BatchOutcome.Applied)
+            is ConditionalBatchResponse.Stored -> when (val outcome = response.receipt.outcome) {
+                is BatchOutcome.Applied -> ParticipantProposalOutcome.Settled(applied = true)
+                is BatchOutcome.Rejected -> ParticipantProposalOutcome.Settled(
+                    applied = false,
+                    failedCondition = outcome.failedCondition,
+                    observedRevision = outcome.observedRevision,
+                )
+            }
             ConditionalBatchResponse.DigestMismatch -> ParticipantProposalOutcome.DigestMismatch
             ConditionalBatchResponse.OutcomeUnknown -> ParticipantProposalOutcome.OutcomeUnknown
         }

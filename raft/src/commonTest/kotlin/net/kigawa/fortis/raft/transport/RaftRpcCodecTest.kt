@@ -75,7 +75,9 @@ class RaftRpcCodecTest {
             RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.Settled(true)),
         )
         assertRoundTrip(
-            RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.Settled(false)),
+            RaftRpcMessage.ForwardParticipantProposalResult(
+                ParticipantProposalOutcome.Settled(false, failedCondition = 2, observedRevision = 42L),
+            ),
         )
         assertRoundTrip(
             RaftRpcMessage.ForwardParticipantProposalResult(ParticipantProposalOutcome.DigestMismatch),

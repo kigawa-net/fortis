@@ -53,8 +53,10 @@ recl の Storage Port（`getLinearizable` / `submit` / `lookup` / `scanPrefix`�
 
 `SubmitTxn` の冪等性はジャーナルのトランザクション記録（`(principal, requestId)` から導出した TxnId）
 に束縛され、`Lookup` の対象外。確定結果は `Stored`（commit は `Applied`、版競合による abort は
-`Rejected`）、同じ `requestId` で別内容なら `DigestMismatch`。単一レンジに収まる `SubmitTxn` は
-`Submit` と同じ経路（レンジの受付記録）で処理するため、両者で同じ `requestId` を使い回さないこと。
+`Rejected`。`failedCondition` は公開条件列の位置、`observedRevision` は参加者が観測したそのキーの
+revision、写像できない中断は `-1` / `0`）、同じ `requestId` で別内容なら `DigestMismatch`。
+ジャーナルを持つ構成では単一レンジに収まる `SubmitTxn` もジャーナル経由で処理する（ジャーナルを
+持たない単一レンジ構成は `Submit` と同じ経路）。
 `SubmitTxn` の状態照会は `TxnStatus`（同じ `requestId` を渡す）で行い、`TxnStatus(state, complete)` または
 `ReceiptExpiredOrUnknown` を返す。
 
