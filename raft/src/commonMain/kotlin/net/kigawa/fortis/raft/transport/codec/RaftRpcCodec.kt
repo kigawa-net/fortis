@@ -5,6 +5,7 @@ import net.kigawa.fortis.raft.batch.BinaryWriter
 import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.kv.KvApiCodec
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
@@ -93,6 +94,17 @@ class RaftRpcCodec(
             is RaftRpcMessage.TimeoutNowResult -> {
                 type = RaftRpcMessageType.TIMEOUT_NOW_RESPONSE
                 encodeTimeoutNowResponse(message.response)
+            }
+
+            is RaftRpcMessage.ForwardProposal -> {
+                type = RaftRpcMessageType.FORWARD_PROPOSAL_REQUEST
+                encodeForwardProposal(message)
+            }
+
+            is RaftRpcMessage.ForwardProposalResult -> {
+                type = RaftRpcMessageType.FORWARD_PROPOSAL_RESPONSE
+                // 応答は KV API の codec でそのまま載せる
+                KvApiCodec.encodeResponse(message.response)
             }
         }
         require(payload.size <= maxPayloadLength) {
@@ -226,6 +238,21 @@ class RaftRpcCodec(
         candidateId.copyInto(payload, 12)
         writeLong(payload, 12 + candidateId.size, request.lastLogIndex)
         writeLong(payload, 20 + candidateId.size, request.lastLogTerm)
+        return payload
+    }
+
+    private fun encodeForwardProposal(message: RaftRpcMessage.ForwardProposal): ByteArray {
+        require(message.senderId.isNotEmpty()) { "Forward proposal sender must not be empty" }
+        require(message.principal.isNotEmpty()) { "Forward proposal principal must not be empty" }
+        val sender = message.senderId.encodeToByteArray(throwOnInvalidSequence = true)
+        val principal = message.principal.encodeToByteArray(throwOnInvalidSequence = true)
+        val request = KvApiCodec.encodeRequest(message.request)
+        val payload = ByteArray(requirePayloadSize(8 + sender.size + principal.size + request.size))
+        writeInt(payload, 0, sender.size)
+        sender.copyInto(payload, 4)
+        writeInt(payload, 4 + sender.size, principal.size)
+        principal.copyInto(payload, 8 + sender.size)
+        request.copyInto(payload, 8 + sender.size + principal.size)
         return payload
     }
 
@@ -419,7 +446,37 @@ class RaftRpcCodec(
         RaftRpcMessageType.INSTALL_SNAPSHOT_RESPONSE -> decodeInstallSnapshotResponse(data, start, end)
         RaftRpcMessageType.TIMEOUT_NOW_REQUEST -> decodeTimeoutNow(data, start, end)
         RaftRpcMessageType.TIMEOUT_NOW_RESPONSE -> decodeTimeoutNowResponse(data, start, end)
+        RaftRpcMessageType.FORWARD_PROPOSAL_REQUEST -> decodeForwardProposal(data, start, end)
+        RaftRpcMessageType.FORWARD_PROPOSAL_RESPONSE -> decodeForwardProposalResponse(data, start, end)
         else -> corrupted("Unknown Raft RPC message type: $type")
+    }
+
+    private fun decodeForwardProposal(data: ByteArray, start: Int, end: Int): PayloadResult {
+        if (end - start < 9) return corrupted("Truncated forward proposal payload")
+        val senderSize = readInt(data, start)
+        if (senderSize <= 0 || start + 4 + senderSize > end) return corrupted("Invalid forward proposal sender length")
+        val sender = decodeString(data, start + 4, start + 4 + senderSize)
+            ?: return corrupted("Invalid forward proposal sender encoding")
+        val principalSize = readInt(data, start + 4 + senderSize)
+        if (principalSize <= 0 || start + 8 + senderSize + principalSize > end) return corrupted("Invalid forward proposal principal length")
+        val principal = decodeString(data, start + 8 + senderSize, start + 8 + senderSize + principalSize)
+            ?: return corrupted("Invalid forward proposal principal encoding")
+        val requestStart = start + 8 + senderSize + principalSize
+        val request = try {
+            KvApiCodec.decodeRequest(data.copyOfRange(requestStart, end))
+        } catch (failure: Exception) {
+            return corrupted("Invalid forward proposal request: ${failure.message}")
+        }
+        return PayloadResult.Success(RaftRpcMessage.ForwardProposal(sender, principal, request))
+    }
+
+    private fun decodeForwardProposalResponse(data: ByteArray, start: Int, end: Int): PayloadResult {
+        val response = try {
+            KvApiCodec.decodeResponse(data.copyOfRange(start, end))
+        } catch (failure: Exception) {
+            return corrupted("Invalid forward proposal response: ${failure.message}")
+        }
+        return PayloadResult.Success(RaftRpcMessage.ForwardProposalResult(response))
     }
 
     private fun decodeTimeoutNow(data: ByteArray, start: Int, end: Int): PayloadResult {
@@ -796,6 +853,8 @@ class RaftRpcCodec(
             RaftRpcMessageType.INSTALL_SNAPSHOT_RESPONSE,
             RaftRpcMessageType.TIMEOUT_NOW_REQUEST,
             RaftRpcMessageType.TIMEOUT_NOW_RESPONSE,
+            RaftRpcMessageType.FORWARD_PROPOSAL_REQUEST,
+            RaftRpcMessageType.FORWARD_PROPOSAL_RESPONSE,
         )
     }
 }

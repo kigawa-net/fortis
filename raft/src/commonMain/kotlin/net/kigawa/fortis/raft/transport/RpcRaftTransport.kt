@@ -2,6 +2,8 @@ package net.kigawa.fortis.raft.transport
 
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.kv.KvRequest
+import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
@@ -63,6 +65,23 @@ class RpcRaftTransport private constructor(
             is RaftRpcMessage.TimeoutNowResult -> response.response
             else -> throw unexpectedResponse(response)
         }
+
+    /**
+     * クライアント要求を [peerId]（このグループのリーダーと解釈したノード）へ 1 ホップで転送する
+     * （docs/kv-transaction-protocol.md 5 節 案 2）。応答は転送先での処理結果そのまま。
+     * 転送先がリーダーでなくなっていた場合は転送先の `NOT_LEADER` / `UNAVAILABLE` が返る。
+     */
+    suspend fun forwardProposal(
+        peerId: String,
+        senderId: String,
+        principal: String,
+        request: KvRequest,
+    ): KvResponse = when (
+        val response = request(peerId, RaftRpcMessage.ForwardProposal(senderId, principal, request))
+    ) {
+        is RaftRpcMessage.ForwardProposalResult -> response.response
+        else -> throw unexpectedResponse(response)
+    }
 
     private suspend fun request(
         peerId: String,

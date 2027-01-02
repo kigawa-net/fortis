@@ -2,6 +2,8 @@ package net.kigawa.fortis.raft.transport.codec
 
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
+import net.kigawa.fortis.raft.kv.KvRequest
+import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunkResponse
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotRequest
@@ -49,4 +51,19 @@ sealed interface RaftRpcMessage {
 
     /** TimeoutNow の応答。 */
     data class TimeoutNowResult(val response: TimeoutNowResponse) : RaftRpcMessage
+
+    /**
+     * フォロワーがリーダーへ 1 ホップで転送するクライアント提案（docs/kv-transaction-protocol.md 5 節）。
+     * 転送先ではそのノードの [net.kigawa.fortis.raft.kv.KvService] として処理される。
+     * 転送先がさらに転送することはなく（1 ホップ限界）、リーダーでなければ既存の
+     * `NOT_LEADER` / `UNAVAILABLE` 応答がそのまま返る。
+     */
+    data class ForwardProposal(
+        val senderId: String,
+        val principal: String,
+        val request: KvRequest,
+    ) : RaftRpcMessage
+
+    /** [ForwardProposal] の応答。転送先で処理した結果をそのまま返す。 */
+    data class ForwardProposalResult(val response: KvResponse) : RaftRpcMessage
 }

@@ -119,9 +119,10 @@ probe ポートは認証しません。メトリクスに載るのは term・ind
   横断して処理する。レンジを跨ぐ一括更新は `SubmitTxn` で受け付け、mvcc エンジンではトランザクション・
   ジャーナル Group（レンジ ID `kv-transaction-journal`。データレンジと同じ名前空間に永続ファイルを置き、
   `rangeIds`・`/metrics` の range・probe の readiness には含めない）の 2PC で確定する
-  （[kv-transaction-protocol.md](kv-transaction-protocol.md)）。現状はジャーナルと全参加レンジのリーダーが
-  同一ノードのときだけ処理し、そうでなければ `NOT_LEADER`（ジャーナルのリーダーへのヒント）か
-  `Unavailable` を返す（提案の転送は未実装）。
+  （[kv-transaction-protocol.md](kv-transaction-protocol.md)）。ジャーナルのフォロワーに届いた
+  `SubmitTxn` は既知のジャーナルリーダーへ 1 ホップで転送され、転送先ノードの KV サービスが処理する
+  （案 2。転送先で参加レンジのリーダーが他ノードなら `Unavailable` がそのまま返る。
+  参加レンジへの提案の転送は未実装）。転送が無い構成では `NOT_LEADER`（ジャーナルのリーダーへのヒント）を返す。
   リーダー判定はレンジごとに行われ、`NOT_LEADER` のヒントもそのレンジのリーダーを指す。
   構成は静的で、実行中の split / merge や再配置には対応しない（全ノードで同じ値を指定する）。
 - **単一レンジ `default` の互換性。** `FORTIS_RANGES` を省略したときは、永続ファイルの配置

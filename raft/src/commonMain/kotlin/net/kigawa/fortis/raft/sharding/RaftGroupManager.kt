@@ -6,6 +6,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.StorageEngineStateMachine
+import net.kigawa.fortis.raft.kv.KvRequest
+import net.kigawa.fortis.raft.kv.KvResponse
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.runtime.RaftReadLeadershipLostException
 import net.kigawa.fortis.raft.runtime.RaftReadNotLeaderException
@@ -16,14 +18,26 @@ import net.kigawa.fortis.raft.transport.RaftPeerResolver
 import net.kigawa.fortis.raft.transport.RaftRpcHandler
 import net.kigawa.fortis.raft.transport.RaftTransportException
 import net.kigawa.fortis.raft.transport.codec.GroupRaftRpcMessage
+import net.kigawa.fortis.raft.transport.codec.RaftRpcMessage
 import net.kigawa.fortis.raft.transport.codec.senderId
 import net.kigawa.fortis.storage.engine.mvcc.MvccScanResult
+
+/** 提案転送の受け口。転送された要求は受け側ノードの公開 KV サービスで処理される。 */
+typealias ForwardedKvProposal = suspend (principal: String, request: KvRequest) -> KvResponse
 
 /** 同一ノードのレンジ別 Raft ランタイムを管理する。 */
 class RaftGroupManager(
     val nodeId: String,
     private val peerResolver: RaftPeerResolver,
 ) {
+    /**
+     * 提案転送（docs/kv-transaction-protocol.md 5 節）の受け口。フォロワーがリーダーへ
+     * 1 ホップで転送したクライアント提案を、このノードの KV サービスとして処理する。
+     * 起動後に公開 KV サービスを束縛するため可変。転送が使えない構成（ピアなし・単一レンジ）
+     * では null のままでよい。送信者の真正性はピアチャネルの mTLS が保証する。
+     */
+    var forwardSink: ForwardedKvProposal? = null
+
     private val metadataLock = Mutex()
     private val registryLock = Mutex()
     private val groups = mutableMapOf<RangeId, Group>()
@@ -39,7 +53,7 @@ class RaftGroupManager(
         val node = runtime.currentNode
         require(node.nodeId == nodeId) { "runtime belongs to another node" }
         val id = metadata.rangeId
-        val group = Group(metadata, runtime)
+        val group = Group(metadata, runtime, forwardSink)
         registryLock.withLock {
             require(id !in groups && id !in tombstones) { "range ID already registered: $id" }
             for (other in groups.values) {
@@ -396,6 +410,15 @@ class RaftGroupManager(
 
     /** 指定グループのピアから届いた Raft RPC を処理する。 */
     suspend fun handleRpc(request: GroupRaftRpcMessage): GroupRaftRpcMessage {
+        val inbound = request.message
+        if (inbound is RaftRpcMessage.ForwardProposal) {
+            val sink = forwardSink
+                ?: throw RaftTransportException("Proposal forwarding is not enabled on this node")
+            if (inbound.senderId.isEmpty() || inbound.senderId == nodeId) {
+                throw RaftTransportException("Invalid proposal forwarder: ${inbound.senderId}")
+            }
+            return GroupRaftRpcMessage(request.groupId, RaftRpcMessage.ForwardProposalResult(sink(inbound.principal, inbound.request)))
+        }
         val group = registryLock.withLock { groups[RangeId(request.groupId)] }
             ?: throw RaftTransportException("Unknown Raft group: ${request.groupId}")
         return group.rpcLock.withLock {
@@ -474,11 +497,15 @@ class RaftGroupManager(
         }
     }
 
-    private class Group(var metadata: RangeMetadata, val runtime: RaftRuntime) {
+    private class Group(var metadata: RangeMetadata, val runtime: RaftRuntime, forwarded: ForwardedKvProposal?) {
         val clientLock = Mutex()
         val rpcLock = Mutex()
         var retired = false // Protected by rpcLock.
         var frozen = false // Protected by clientLock and rpcLock.
-        val handler = RaftRpcHandler(runtime)
+
+        // forwardSink は起動後に差し替えられるため、呼び出し時点の値を読む
+        val handler = RaftRpcHandler(runtime) { principal, request ->
+            forwarded?.invoke(principal, request) ?: KvResponse.Unavailable("proposal forwarding is not enabled")
+        }
     }
 }

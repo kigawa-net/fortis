@@ -23,10 +23,21 @@ internal class RequestLoggingKvService(
     private val logger: RaftLogger,
     private val clock: () -> Long = System::nanoTime,
 ) : KvService {
-    override suspend fun handle(principal: String, request: KvRequest): KvResponse {
+    override suspend fun handle(principal: String, request: KvRequest): KvResponse =
+        logged(principal, request) { delegate.handle(principal, request) }
+
+    /** 転送された要求も通常の要求と同じ形式で記録する。1 ホップ制限は委譲先が担う。 */
+    override suspend fun handleForwarded(principal: String, request: KvRequest): KvResponse =
+        logged(principal, request) { delegate.handleForwarded(principal, request) }
+
+    private suspend fun logged(
+        principal: String,
+        request: KvRequest,
+        call: suspend () -> KvResponse,
+    ): KvResponse {
         val started = clock()
         try {
-            val response = delegate.handle(principal, request)
+            val response = call()
             log(principal, request, started) {
                 put("response", response::class.simpleName ?: "Unknown")
                 (response as? KvResponse.Error)?.let { put("code", it.code.name) }
