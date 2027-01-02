@@ -14,6 +14,12 @@ kotlin {
         macosArm64Main.get().dependsOn(nativeMain)
         linuxX64Main.get().dependsOn(nativeMain)
 
+        val nativeTest = create("nativeTest") {
+            dependsOn(commonTest.get())
+        }
+        macosArm64Test.get().dependsOn(nativeTest)
+        linuxX64Test.get().dependsOn(nativeTest)
+
         commonMain.dependencies {
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
         }

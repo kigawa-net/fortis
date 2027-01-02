@@ -70,13 +70,15 @@ macOS は開発・CI 用の支持とする（プロセス crashes と OS リブ�
 ## 6. Kubernetes PV の前提と起動時チェック
 
 - 前提: `ReadWriteOnce` のローカル / ブロック PV（ext4 / xfs）。NFS backed PV は非支持
-- 排他的書き込み所有権は `JvmExclusiveFileOwner`（#53、JVM）で保証する:
-  - `.fortis-writer.lock` への advisory lock（`tryLock`）。既に所有者がいると `WriterAlreadyOwned` で
-    起動しない → 重複 Pod 起動（overlapping replacement）は 2 重書き込みにならず失敗する
-  - lock ファイルの実体チェック（`NOFOLLOW_LINKS` + `fileKey` 照合）。symlink 化されたデータルート /
-    lock ファイルは拒否。`fileKey` を返せないファイルシステムは例外 = fail closed
-  - 制約: **JVM のみ提供**。Native 実装は未提供（#53 の残件）。ネットワーク FS 上のロック意味論は
-    範囲外（KDoc に明記済み）— これは 5 節の非支持行とも一致する
+- 排他的書き込み所有権は writer ロック実装（#53）で保証する:
+  - JVM: `JvmExclusiveFileOwner`。`.fortis-writer.lock` への advisory lock（`tryLock`）。既に所有者がいると
+    `WriterAlreadyOwned` で起動しない → 重複 Pod 起動（overlapping replacement）は 2 重書き込みにならず失敗する
+  - Native: `PosixExclusiveFileOwner`。`.fortis-writer.lock` への `fcntl` 書き込みロック + `fstat` / `lstat` の
+    `st_dev` / `st_ino` 照合（同一プロセス内の重複取得もレジストリで拒否）。symlink 祖先は `realpath` で正規化し、
+    symlink 化されたデータルート / lock ファイルは拒否。Linux x64 でテスト済み、macOS ARM64 は未検証
+  - lock ファイルの実体チェック（`NOFOLLOW_LINKS` + `fileKey` 照合 / `fstat`・`lstat` の dev/ino 照合）。
+    識別子を返せないファイルシステムや不一致は例外 = fail closed
+  - 制約: ネットワーク FS 上のロック意味論は範囲外（KDoc に明記済み）— これは 5 節の非支持行とも一致する
 - 起動順序の契約: 所有権の取得は WAL / RaftLog / Snapshot のどのファイルを開くよりも前に行う
 
 ## 7. エラーハンドリング契約
@@ -102,6 +104,5 @@ fsync の失敗が「不明」になる点は、KV の `OutcomeUnknown`（同じ
 ## 9. 残件（資格付けを進めるため）
 
 - [ ] 書き込み / fsync / rename / dirsync / close / 再開の各境界での決定論的 fault injection テストの拡充（独立プロセスでの reopen 検査を含む）
-- [ ] `#53` の Native 実装（advisory lock + identity check の Native 版）
 - [ ] JVM の dir flush 対応有無の起動時 fail-closed チェックの一般化（3 節）
 - [ ] 対応環境での実測に基づく電源断資格（UPS / ドライブキャッシュ設定込み）と、Kivra #71/#64 等の下流 cutover gate への証跡提供
