@@ -96,11 +96,12 @@ leader completeness の必要条件を検査する）。
 UNKNOWN 書き込み/削除の任意効果・pending 読み取り・再送識別子・不正な完了記録・
 seed 固定のランダム履歴と改変した非線形化可能履歴）にある。
 
-`SimCluster` には Put / Read をクライアントとして実行し `HistoryOperation` を
-`clientKvPut` / `clientKvRead` で記録する経路を追加した（`history` で取得）。
+`SimCluster` には Put / Delete / Read をクライアントとして実行し `HistoryOperation` を
+`clientKvPut` / `clientKvDelete` / `clientKvRead` で記録する経路を追加した（`history` で取得）。
 `RaftSimSafetyTest.recordedClientHistoryIsLinearizableUnderFaults` は seed 固定の
 故障シナリオ（分断・回復・クラッシュ再起動、drop/duplicate/delay 混在）で 12 操作を
-記録し、`LinearizabilityChecker` が実装履歴を受理することを検査する。Delete と
+記録し、`LinearizabilityChecker` が実装履歴を受理することを検査する。状態機械の重複判定は
+コマンド内容ベースのため、シミュレーションでは同じキーへの Delete は 1 回までとしている。
 条件付き batch の履歴記録は次のスライスとする。
 
 ## 6. リグレッション方針
@@ -115,7 +116,7 @@ seed 固定のランダム履歴と改変した非線形化可能履歴）にあ
 ## 7. 未実装（次のスライス）
 
 - [x] クライアント視点の履歴を記録し、逐次仕様に対して linearizability を検査する checker（invocation / completion 区間の記録、UNKNOWN は pending として扱う）
-- [x] `SimCluster` の実際のクライアント操作（Put / Read）を履歴として記録し、seed 実行で検査する接続（Delete・条件付き batch は次スライス）
+- [x] `SimCluster` の実際のクライアント操作（Put / Delete / Read）を履歴として記録し、seed 実行で検査する接続（条件付き batch は次スライス）
 - [x] 非対称分断（一方向切断）とフォロワー / リーダーの一時停止・再開のシミュレーション
 - [ ] timer の偏り・スナップショット境界（#40〜#43）との接続フック
 - [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査

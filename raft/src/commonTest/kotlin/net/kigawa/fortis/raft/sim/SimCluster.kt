@@ -210,16 +210,25 @@ class SimCluster(
     /** 再適用（再起動後の log リプレイ）を冪等に扱う状態機械。 */
     class SimStateMachine : RaftStateMachine {
         private val seen = mutableSetOf<List<Byte>>()
+        private val seenDeleteKeys = mutableSetOf<List<Byte>>()
         private val values = mutableMapOf<String, String>()
 
         /** 初回適用順の適用履歴。再起動後の同一コマンドの再適用は追記しない。 */
         val applied = mutableListOf<RaftCommand>()
 
         override suspend fun apply(command: RaftCommand) {
-            val put = command as? RaftCommand.Put
-            if (put != null) {
-                if (!seen.add(put.value.toList())) return
-                values[put.key.decodeToString()] = put.value.decodeToString()
+            when (command) {
+                is RaftCommand.Put -> {
+                    if (!seen.add(command.value.toList())) return
+                    values[command.key.decodeToString()] = command.value.decodeToString()
+                }
+                is RaftCommand.Delete -> {
+                    // シミュレーションでは Delete は同じキーについて高々 1 回だけ発行する
+                    // （内容で重複を判定するため、同じキーの再削除は再生と区別できない）。
+                    if (!seenDeleteKeys.add(command.key.toList())) return
+                    values.remove(command.key.decodeToString())
+                }
+                else -> {}
             }
             applied += command
         }
@@ -280,6 +289,34 @@ class SimCluster(
         val invoke = ++historyClock
         val operation = KvOperation.Put(key, value)
         val command = RaftCommand.Put(key.encodeToByteArray(), value.encodeToByteArray())
+        val result = try {
+            leader.runtime.appendCommand(command)
+            settle()
+            recordApplied()
+            if (leader.stateMachine.applied.contains(command)) {
+                KvOperationResult.Ok
+            } else {
+                KvOperationResult.Unknown
+            }
+        } catch (_: Exception) {
+            recordApplied()
+            KvOperationResult.Unknown
+        }
+        val recorded = HistoryOperation(requestId, operation, invoke, ++historyClock, result)
+        clientHistory += recorded
+        return recorded
+    }
+
+    /**
+     * クライアント履歴を記録する Delete。同じキーへの Delete は各シミュレーションで 1 回まで。
+     * リーダーがいないときは何も記録しない。
+     */
+    suspend fun clientKvDelete(key: String): HistoryOperation? {
+        val leader = nodes.values.firstOrNull { it.isLeader } ?: return null
+        val requestId = "kv-${nextRequestId++}"
+        val invoke = ++historyClock
+        val operation = KvOperation.Delete(key)
+        val command = RaftCommand.Delete(key.encodeToByteArray())
         val result = try {
             leader.runtime.appendCommand(command)
             settle()

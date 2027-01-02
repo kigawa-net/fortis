@@ -110,6 +110,7 @@ class RaftSimSafetyTest {
             ),
         )
         val rng = Random(11L * 17 + 3)
+        val deletedKeys = mutableSetOf<String>()
         var nextValue = 1
         cluster.start()
         cluster.advance(400.milliseconds)
@@ -127,10 +128,14 @@ class RaftSimSafetyTest {
                 else -> {}
             }
             val key = "k" + rng.nextInt(1, 3)
-            if (rng.nextBoolean()) {
-                cluster.clientKvPut(key, "v${nextValue++}")
-            } else {
-                cluster.clientKvRead(key)
+            when (rng.nextInt(3)) {
+                0 -> cluster.clientKvPut(key, "v${nextValue++}")
+                1 -> cluster.clientKvRead(key)
+                else -> if (deletedKeys.add(key)) {
+                    cluster.clientKvDelete(key)
+                } else {
+                    cluster.clientKvRead(key)
+                }
             }
             cluster.advance(SimCluster.HEARTBEAT * 2)
             cluster.recordApplied()
