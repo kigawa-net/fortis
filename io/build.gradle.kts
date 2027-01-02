@@ -1,5 +1,5 @@
 plugins {
-    kotlin("multiplatform") version "2.3.20"
+    kotlin("multiplatform") version "2.5.0"
 }
 
 kotlin {
@@ -15,7 +15,7 @@ kotlin {
         linuxX64Main.get().dependsOn(nativeMain)
 
         commonMain.dependencies {
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
