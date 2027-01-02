@@ -83,7 +83,9 @@
 fence の前に `drainForReconfiguration()` を実行できるようにした（新しい `begin` を止めるのは呼び出し側の責務）。
 トランザクション計（`fortis_raft_txn_prepared_total` / `_committed_total` / `_aborted_total` /
 `_lock_waits_total`）をノード単位（`range` ラベルなし）で `GET /metrics` に出すよう配線した。
-残件は `TxnStatus`（slice 3）、split / merge / 再配置経路への実際の配線（呼び出し側での
+`TxnStatus`（`KvRequest.TxnStatus` → `KvResponse.TxnStatus(state, complete)`）を公開 API に追加した
+（記録なしは `ReceiptExpiredOrUnknown`、ジャーナルなしは `Unsupported`）。
+残件は split / merge / 再配置経路への実際の配線（呼び出し側での
 drain コールバックの接続）、トランザクション間の並列確定、参加者受付記録の GC/retention。詳細は
 [kv-transaction-protocol.md](kv-transaction-protocol.md) 11 節。
 

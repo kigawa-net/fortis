@@ -5,6 +5,7 @@ import net.kigawa.fortis.raft.batch.BinaryReader
 import net.kigawa.fortis.raft.batch.BinaryWriter
 import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
 import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
+import net.kigawa.fortis.raft.txn.KvTransactionState
 
 /**
  * KV API のバイナリ表現（docs/kv-api-protocol.md 7 節）。
@@ -25,6 +26,7 @@ object KvApiCodec {
     private const val REQUEST_SCAN: Byte = 4
     private const val REQUEST_RANGE_SCAN: Byte = 5
     private const val REQUEST_SUBMIT_TXN: Byte = 6
+    private const val REQUEST_TXN_STATUS: Byte = 7
 
     private const val RESPONSE_VALUE: Byte = 16
     private const val RESPONSE_ABSENT: Byte = 17
@@ -44,6 +46,7 @@ object KvApiCodec {
     private const val RESPONSE_RANGE_REVISION_UNAVAILABLE: Byte = 31
     private const val RESPONSE_RANGE_UNAVAILABLE: Byte = 32
     private const val RESPONSE_INVALID_RANGE_CHANGE: Byte = 33
+    private const val RESPONSE_TXN_STATUS: Byte = 34
 
     private const val OUTCOME_APPLIED: Byte = 1
     private const val OUTCOME_REJECTED: Byte = 2
@@ -76,6 +79,8 @@ object KvApiCodec {
                 writer.byte(REQUEST_LOOKUP)
                 writer.bytes(encodeBatch(request.batch))
             }
+
+            is KvRequest.TxnStatus -> writer.byte(REQUEST_TXN_STATUS)
 
             is KvRequest.Scan -> {
                 writer.byte(REQUEST_SCAN)
@@ -146,6 +151,7 @@ object KvApiCodec {
             REQUEST_SUBMIT -> KvRequest.Submit(requestId, decodeBatch(reader.bytes()))
             REQUEST_SUBMIT_TXN -> KvRequest.SubmitTxn(requestId, decodeBatch(reader.bytes()))
             REQUEST_LOOKUP -> KvRequest.Lookup(requestId, decodeBatch(reader.bytes()))
+            REQUEST_TXN_STATUS -> KvRequest.TxnStatus(requestId)
             REQUEST_SCAN -> {
                 val prefix = reader.bytes()
                 require(prefix.size <= ConditionalBatchRequest.MAX_KEY_BYTES) {
@@ -237,6 +243,11 @@ object KvApiCodec {
             KvResponse.DigestMismatch -> writer.byte(RESPONSE_DIGEST_MISMATCH)
             KvResponse.ReceiptExpiredOrUnknown -> writer.byte(RESPONSE_RECEIPT_EXPIRED)
             KvResponse.OutcomeUnknown -> writer.byte(RESPONSE_OUTCOME_UNKNOWN)
+            is KvResponse.TxnStatus -> {
+                writer.byte(RESPONSE_TXN_STATUS)
+                writer.byte(txnStateTag(response.state))
+                writer.byte(if (response.complete) 1 else 0)
+            }
             is KvResponse.ScanPage -> {
                 writer.byte(RESPONSE_SCAN_PAGE)
                 writer.long(response.revision)
@@ -361,6 +372,15 @@ object KvApiCodec {
             RESPONSE_DIGEST_MISMATCH -> KvResponse.DigestMismatch
             RESPONSE_RECEIPT_EXPIRED -> KvResponse.ReceiptExpiredOrUnknown
             RESPONSE_OUTCOME_UNKNOWN -> KvResponse.OutcomeUnknown
+            RESPONSE_TXN_STATUS -> {
+                val state = txnStateOf(reader.byte())
+                val complete = when (val flag = reader.byte()) {
+                    0.toByte() -> false
+                    1.toByte() -> true
+                    else -> throw IllegalArgumentException("Invalid transaction complete flag: $flag")
+                }
+                KvResponse.TxnStatus(state, complete)
+            }
             RESPONSE_SCAN_PAGE -> {
                 val revision = reader.long()
                 val count = reader.int()
@@ -474,6 +494,22 @@ object KvApiCodec {
         }
         reader.requireEnd()
         return response
+    }
+
+    /** トランザクション状態のワイヤ表現。値は固定であり、enum の並び替えに影響されない。 */
+    private fun txnStateTag(state: KvTransactionState): Byte = when (state) {
+        KvTransactionState.IN_FLIGHT -> 1
+        KvTransactionState.PREPARED -> 2
+        KvTransactionState.COMMITTED -> 3
+        KvTransactionState.ABORTED -> 4
+    }
+
+    private fun txnStateOf(tag: Byte): KvTransactionState = when (tag) {
+        1.toByte() -> KvTransactionState.IN_FLIGHT
+        2.toByte() -> KvTransactionState.PREPARED
+        3.toByte() -> KvTransactionState.COMMITTED
+        4.toByte() -> KvTransactionState.ABORTED
+        else -> throw IllegalArgumentException("Unknown transaction state tag: $tag")
     }
 
     private fun encodeBatch(batch: KvConditionalBatch): ByteArray =

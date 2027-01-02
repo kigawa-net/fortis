@@ -7,6 +7,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
+import net.kigawa.fortis.raft.txn.KvTransactionState
 
 class KvApiCodecTest {
     private val key = "tenant/a".encodeToByteArray()
@@ -88,6 +89,18 @@ class KvApiCodecTest {
         ) as KvResponse.Error
         assertEquals("node-2", decodedError.leaderHint)
         assertNull((KvApiCodec.decodeResponse(KvApiCodec.encodeResponse(KvResponse.Error(KvErrorCode.UNAVAILABLE, "x"))) as KvResponse.Error).leaderHint)
+    }
+
+    @Test
+    fun txnStatusRequestAndResponseRoundTrip() {
+        val request = KvRequest.TxnStatus("req-status")
+        assertEquals(request, KvApiCodec.decodeRequest(KvApiCodec.encodeRequest(request)))
+        for (state in KvTransactionState.entries) {
+            for (complete in listOf(true, false)) {
+                val response = KvResponse.TxnStatus(state, complete)
+                assertEquals(response, KvApiCodec.decodeResponse(KvApiCodec.encodeResponse(response)))
+            }
+        }
     }
 
     @Test
