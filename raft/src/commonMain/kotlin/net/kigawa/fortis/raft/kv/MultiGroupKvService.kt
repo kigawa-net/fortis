@@ -12,6 +12,7 @@ import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
 import net.kigawa.fortis.raft.txn.KvTransactionDigestMismatchException
 import net.kigawa.fortis.raft.txn.KvTransactionOutcomeUnknownException
 import net.kigawa.fortis.raft.txn.KvTransactionState
+import net.kigawa.fortis.raft.txn.KvTransactionSubmission
 
 /**
  * 静的なレンジ構成で、単一 Group の [KvService] に要求を振り分けるサービス。
@@ -124,40 +125,32 @@ class MultiGroupKvService(
                 hint,
             )
         }
-        // 2PC の提案は参加レンジのリーダーからも行う。転送経路とリーダーヒントが無い
-        // 参加レンジがあれば、確定処理に入る前に UNAVAILABLE で返す
-        val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
-        val unreachable = transactions.rangesNotReachable(rangeIds)
-        if (unreachable.isNotEmpty()) {
-            return KvResponse.Unavailable(
-                "participant range leader is on another node: ${unreachable.sorted().joinToString(",")}",
-            )
-        }
         return try {
+            // 完了済みの再送は参加レンジのリーダーに触れずジャーナル記録だけで返す。
+            // 選挙の過渡期でも冪等再試行の結果を返し、別内容は DigestMismatch になる。
+            val existing = transactions.existingSubmission(
+                principal,
+                request.requestId,
+                request.batch.conditions,
+                request.batch.mutations,
+            )
+            if (existing != null) return submissionResponse(existing)
+            // 2PC の提案は参加レンジのリーダーからも行う。転送経路とリーダーヒントが無い
+            // 参加レンジがあれば、確定処理に入る前に UNAVAILABLE で返す
+            val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
+            val unreachable = transactions.rangesNotReachable(rangeIds)
+            if (unreachable.isNotEmpty()) {
+                return KvResponse.Unavailable(
+                    "participant range leader is on another node: ${unreachable.sorted().joinToString(",")}",
+                )
+            }
             val submission = transactions.submit(
                 principal,
                 request.requestId,
                 request.batch.conditions,
                 request.batch.mutations,
             )
-            when (submission.state) {
-                KvTransactionState.COMMITTED -> KvResponse.Stored(
-                    KvReceipt(submission.journalRevision, KvOutcome.Applied),
-                )
-
-                KvTransactionState.ABORTED -> KvResponse.Stored(
-                    KvReceipt(
-                        submission.journalRevision,
-                        KvOutcome.Rejected(
-                            submission.failedCondition,
-                            submission.observedRevision,
-                            submission.journalRevision,
-                        ),
-                    ),
-                )
-
-                else -> KvResponse.OutcomeUnknown
-            }
+            submissionResponse(submission)
         } catch (cause: KvTransactionDigestMismatchException) {
             KvResponse.DigestMismatch
         } catch (cause: KvTransactionOutcomeUnknownException) {
@@ -166,6 +159,26 @@ class MultiGroupKvService(
             if (cause.isUnconfirmedOutcome()) KvResponse.OutcomeUnknown else failure(cause)
         }
     }
+
+    private fun submissionResponse(submission: KvTransactionSubmission): KvResponse =
+        when (submission.state) {
+            KvTransactionState.COMMITTED -> KvResponse.Stored(
+                KvReceipt(submission.journalRevision, KvOutcome.Applied),
+            )
+
+            KvTransactionState.ABORTED -> KvResponse.Stored(
+                KvReceipt(
+                    submission.journalRevision,
+                    KvOutcome.Rejected(
+                        submission.failedCondition,
+                        submission.observedRevision,
+                        submission.journalRevision,
+                    ),
+                ),
+            )
+
+            else -> KvResponse.OutcomeUnknown
+        }
 
     /**
      * 公開 API のトランザクション状態照会。ジャーナル記録を線形化読み取りで確認する。

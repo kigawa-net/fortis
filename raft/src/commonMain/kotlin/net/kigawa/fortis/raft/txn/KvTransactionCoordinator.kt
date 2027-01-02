@@ -189,6 +189,27 @@ class KvTransactionCoordinator(
         }
 
     /**
+     * 既に確定・適用が完了したジャーナル記録があれば、その提出結果を返す（参加者へは触れない）。
+     * 記録が無い・未完了なら null。同じ requestId で別内容なら
+     * [KvTransactionDigestMismatchException] を投げる。
+     * 引数と記録サイズの検証は [submit] と同じくジャーナル参照前に行う。
+     */
+    suspend fun existingSubmission(
+        principal: String,
+        requestId: String,
+        conditions: List<KvCondition>,
+        mutations: List<KvMutation>,
+    ): KvTransactionSubmission? {
+        val input = encodeSubmission(principal, requestId, conditions, mutations)
+        val id = TxnId(publicRequestId(principal, requestId))
+        val current = journal.record(id)
+        val stored = current.value ?: return null
+        if (stored.clientRequest != input.client) throw KvTransactionDigestMismatchException(id)
+        if (!stored.phase.complete) return null
+        return submission(id, stored, current.revision, conditions)
+    }
+
+    /**
      * 条件付き batch を、参加レンジを跨ぐ 2PC として冪等に提出する。
      *
      * TxnId は `(principal, requestId)` から決定的に導出する。再送は同じジャーナル記録に
@@ -202,17 +223,10 @@ class KvTransactionCoordinator(
         conditions: List<KvCondition>,
         mutations: List<KvMutation>,
     ): KvTransactionSubmission {
-        require(principal.isNotEmpty()) { "principal must not be empty" }
-        require(requestId.isNotEmpty()) { "requestId must not be empty" }
-        require(mutations.isNotEmpty()) { "a transaction needs at least one mutation" }
-        val client = JournalClientRequest(
-            principal,
-            ConditionalBatchCodec.encodeRequestBody(conditions, mutations, BatchMode.APPLY).toHexString(),
-        )
+        val input = encodeSubmission(principal, requestId, conditions, mutations)
+        val client = input.client
+        val batches = input.batches
         val id = TxnId(publicRequestId(principal, requestId))
-        // 参加者への分割と記録サイズは、ジャーナルに触れる前に検証する（上限超過は INVALID_ARGUMENT）。
-        val batches = planFor(id, conditions, mutations)
-        JournalRecord(JournalPhase.EXECUTING, batches, client).encode()
         while (true) {
             val current = journal.record(id)
             val stored = current.value
@@ -487,6 +501,34 @@ class KvTransactionCoordinator(
      * 変更を持たない参加者（条件のみ）は `PREPARE` で参加する。2PC の確定判断だけを
      * ジャーナルに記録し、条件の評価は prepare の受付記録で確定させる。
      */
+    private data class SubmissionInput(
+        val client: JournalClientRequest,
+        val batches: List<RangeBatch>,
+    )
+
+    /**
+     * 公開提出の入力を検証し、参加者への分割と記録サイズを確定する。
+     * 上限超過はジャーナルに触れる前に IllegalArgumentException（API では INVALID_ARGUMENT）にする。
+     */
+    private fun encodeSubmission(
+        principal: String,
+        requestId: String,
+        conditions: List<KvCondition>,
+        mutations: List<KvMutation>,
+    ): SubmissionInput {
+        require(principal.isNotEmpty()) { "principal must not be empty" }
+        require(requestId.isNotEmpty()) { "requestId must not be empty" }
+        require(mutations.isNotEmpty()) { "a transaction needs at least one mutation" }
+        val client = JournalClientRequest(
+            principal,
+            ConditionalBatchCodec.encodeRequestBody(conditions, mutations, BatchMode.APPLY).toHexString(),
+        )
+        val id = TxnId(publicRequestId(principal, requestId))
+        val batches = planFor(id, conditions, mutations)
+        JournalRecord(JournalPhase.EXECUTING, batches, client).encode()
+        return SubmissionInput(client, batches)
+    }
+
     private fun planFor(
         id: TxnId,
         conditions: List<KvCondition>,

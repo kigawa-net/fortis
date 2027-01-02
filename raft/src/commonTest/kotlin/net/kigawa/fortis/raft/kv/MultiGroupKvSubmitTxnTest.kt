@@ -408,7 +408,7 @@ class MultiGroupKvSubmitTxnTest {
             allowedPrincipals = setOf(PRINCIPAL),
             transactions = transactions,
         )
-        return Fixture(service, machines.getValue("left"), machines.getValue("right"), journalMachine)
+        return Fixture(service, machines.getValue("left"), machines.getValue("right"), journalMachine, journalRuntime)
     }
 
     private suspend fun TestScope.runtime(
@@ -434,11 +434,76 @@ class MultiGroupKvSubmitTxnTest {
         return runtime
     }
 
+    @Test
+    fun completedRetryReplaysWithoutReachableParticipantLeaders() = runTest {
+        val fixture = fixture()
+        val request = submitTxn(
+            "txn-replay-done",
+            emptyList(),
+            KvMutation.Put(leftKey, "rd-left".encodeToByteArray()),
+            KvMutation.Put(rightKey, "rd-right".encodeToByteArray()),
+        )
+        val first = assertIs<KvResponse.Stored>(fixture.service.handle(PRINCIPAL, request))
+
+        // 参加レンジはリーダーでなく、既知のリーダーも無い（選挙の過渡期相当）。
+        // ジャーナルは同じリーダーなので完了済み記録を読める。
+        val leftFollower = runtime(
+            "follower-left",
+            emptySet(),
+            StorageEngineStateMachine(MemoryMvccStorageEngine()),
+            elect = false,
+        )
+        val rightFollower = runtime(
+            "follower-right",
+            emptySet(),
+            StorageEngineStateMachine(MemoryMvccStorageEngine()),
+            elect = false,
+        )
+        val transactions = KvTransactionCoordinator(
+            router,
+            mapOf("left" to leftFollower, "right" to rightFollower),
+            fixture.journalRuntime,
+        )
+        val manager = RaftGroupManager("follower-node", RaftPeerResolver { RaftPeerAddress("127.0.0.1", 1) })
+        val service = MultiGroupKvService(
+            router,
+            mapOf(
+                "left" to SingleGroupKvService(leftFollower),
+                "right" to SingleGroupKvService(rightFollower),
+            ),
+            MultiRangeKvService(manager, router),
+            allowedPrincipals = setOf(PRINCIPAL),
+            transactions = transactions,
+        )
+
+        // 同じ内容の再送は参加レンジに触れず同じ結果を返す
+        assertEquals(first, service.handle(PRINCIPAL, request))
+
+        // 同じ requestId の別内容は参加レンジの到達性に関係なく DigestMismatch
+        val mismatch = submitTxn(
+            "txn-replay-done",
+            emptyList(),
+            KvMutation.Put(leftKey, "rd-other".encodeToByteArray()),
+            KvMutation.Put(rightKey, "rd-other".encodeToByteArray()),
+        )
+        assertEquals(KvResponse.DigestMismatch, service.handle(PRINCIPAL, mismatch))
+
+        // 未記録の新しい要求は従来どおり参加レンジへ届けられないため Unavailable
+        val fresh = submitTxn(
+            "txn-replay-new",
+            emptyList(),
+            KvMutation.Put(leftKey, "rd-new".encodeToByteArray()),
+            KvMutation.Put(rightKey, "rd-new".encodeToByteArray()),
+        )
+        assertIs<KvResponse.Unavailable>(service.handle(PRINCIPAL, fresh))
+    }
+
     private inner class Fixture(
         val service: KvService,
         private val left: StorageEngineStateMachine,
         private val right: StorageEngineStateMachine,
         private val journal: StorageEngineStateMachine,
+        val journalRuntime: RaftRuntime,
     ) {
         suspend fun value(key: ByteArray): ByteArray? =
             if (key.contentEquals(leftKey)) left.get(key) else right.get(key)
