@@ -100,6 +100,16 @@ internal sealed interface ApplyResult {
 }
 
 /**
+ * 条件付き batch 1 件の適用計画。[Handled] は台帳の確認だけで終わる場合。
+ * [Record] は [mutations] を適用して [receipt] を記録することで確定する場合
+ * （PREPARE や拒否は [mutations] が空）。条件評価は計画時点の確定状態に対して行う。
+ */
+internal sealed interface ApplyPlan {
+    data class Handled(val result: ApplyResult) : ApplyPlan
+    data class Record(val receipt: RequestReceipt, val mutations: List<KvMutation>) : ApplyPlan
+}
+
+/**
  * Raft log の1エントリ分の条件付き batch を決定的に適用する。
  *
  * 受付記録の確認 → 全条件の評価 → 全変更 → 受付記録の保存、の順で行い、
@@ -111,14 +121,36 @@ internal object ConditionalBatchApplier {
         raftIndex: Long,
         storage: VersionedFortisStorageEngine,
         ledger: RequestReceiptLedger,
-    ): ApplyResult {
+    ): ApplyResult = when (val plan = plan(request, raftIndex, storage, ledger)) {
+        is ApplyPlan.Handled -> plan.result
+        is ApplyPlan.Record -> {
+            for (mutation in plan.mutations) {
+                when (mutation) {
+                    is KvMutation.Put -> storage.putAt(mutation.key, mutation.value, raftIndex)
+                    is KvMutation.Delete -> storage.deleteAt(mutation.key, raftIndex)
+                }
+            }
+            ledger.record(plan.receipt)
+            ApplyResult.Recorded(plan.receipt)
+        }
+    }
+
+    /** 条件を評価して適用計画を作る。状態と台帳は変更しない。 */
+    suspend fun plan(
+        request: ConditionalBatchRequest,
+        raftIndex: Long,
+        storage: VersionedFortisStorageEngine,
+        ledger: RequestReceiptLedger,
+    ): ApplyPlan {
         val existing = ledger.find(request.principal, request.requestId)
         if (existing != null) {
-            return if (existing.requestDigest.contentEquals(request.requestDigest)) {
-                ApplyResult.Replayed(existing)
-            } else {
-                ApplyResult.DigestMismatch(existing)
-            }
+            return ApplyPlan.Handled(
+                if (existing.requestDigest.contentEquals(request.requestDigest)) {
+                    ApplyResult.Replayed(existing)
+                } else {
+                    ApplyResult.DigestMismatch(existing)
+                },
+            )
         }
         val failure = if (request.mode == BatchMode.COMMIT_PREPARED) {
             val prepared = ledger.find(request.principal, request.requestId + PREPARED_BATCH_SUFFIX)
@@ -136,20 +168,10 @@ internal object ConditionalBatchApplier {
         }
         val outcome = failure?.let { (index, observed) ->
             BatchOutcome.Rejected(index, observed, raftIndex)
-        } ?: run {
-            if (request.mode != BatchMode.PREPARE) {
-                for (mutation in request.mutations) {
-                    when (mutation) {
-                        is KvMutation.Put -> storage.putAt(mutation.key, mutation.value, raftIndex)
-                        is KvMutation.Delete -> storage.deleteAt(mutation.key, raftIndex)
-                    }
-                }
-            }
-            BatchOutcome.Applied(raftIndex)
-        }
+        } ?: BatchOutcome.Applied(raftIndex)
         val receipt = RequestReceipt(request.principal, request.requestId, request.requestDigest, outcome)
-        ledger.record(receipt)
-        return ApplyResult.Recorded(receipt)
+        val mutations = if (failure == null && request.mode != BatchMode.PREPARE) request.mutations else emptyList()
+        return ApplyPlan.Record(receipt, mutations)
     }
 
     private suspend fun failedCondition(

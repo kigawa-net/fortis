@@ -2,6 +2,7 @@ package net.kigawa.fortis.raft.node
 
 import net.kigawa.fortis.raft.RaftPersistentStateStore
 import net.kigawa.fortis.raft.RaftStateMachine
+import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.follower.FollowerNode
 import net.kigawa.fortis.raft.log.RaftLog
 import net.kigawa.fortis.raft.metrics.FortisMetrics
@@ -35,6 +36,8 @@ data class RaftNodeBuilder(
         } else {
             check(log.snapshotMetadata() == null) { "Compacted log requires snapshot recovery" }
         }
+        // スナップショット復元の後、適用開始前に永続エンジンの復元済み状態を読み込む
+        (stateMachine as? StorageEngineStateMachine)?.bindToRaft()
         val state = persistentStateStore.load()
         check(state.currentTerm >= (log.snapshotMetadata()?.lastIncludedTerm ?: 0)) {
             "Persistent term is older than snapshot"

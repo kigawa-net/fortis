@@ -24,7 +24,9 @@ import net.kigawa.fortis.raft.node.RaftNodeBuilder
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.transport.LocalRaftTransport
 import net.kigawa.fortis.raft.vote.RaftVolatileState
+import net.kigawa.fortis.storage.engine.mvcc.FileMvccStorageEngine
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
+import net.kigawa.fortis.storage.engine.mvcc.RaftManagedMvccEngine
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.math.roundToLong
@@ -36,25 +38,35 @@ import kotlin.math.roundToLong
  * - `memory` / `file-log` : 単一 voter。後者は Raft ログと term/vote だけ 1 提案ごとに fsync する
  * - `memory-3voter` / `file-log-3voter` : 同一プロセス内の 3 voter（[LocalRaftTransport]）。
  *   過半数の承認で確定する**本物の合意パス**を、ネットワーク（QUIC）を介さずに計測する
+ * - `file-log-mvcc` / `file-log-mvcc-3voter` : 上記の `file-log*` に加えて KV エンジンも
+ *   永続 MVCC（[FileMvccStorageEngine]、base + tail、書き込みごとに sync）にする
  *
- * いずれも KV エンジンはメモリ。タイマーは動かさず、選挙は 1 回だけ手動で起こす
- * （ハートビート無し）。WAN・QUIC・耐久 KV エンジンの計測と SLO の決定は対象外（docs/benchmark.md）。
+ * タイマーは動かさず、選挙は 1 回だけ手動で起こす（ハートビート無し）。
+ * WAN・QUIC と SLO の決定は対象外（docs/benchmark.md）。
  */
 object RaftKvBenchmark {
-    /** 計測構成。[voters] と [durableLog] は成果物にも載せる。 */
+    /** 計測構成。[voters]・[durableLog]・[durableValue] は成果物にも載せる。 */
     enum class Config(
         val id: String,
         val voters: Int,
         val durableLog: Boolean,
+        val durableValue: Boolean,
     ) {
-        MEMORY("memory", voters = 1, durableLog = false),
-        FILE_LOG("file-log", voters = 1, durableLog = true),
-        MEMORY_3_VOTER("memory-3voter", voters = 3, durableLog = false),
-        FILE_LOG_3_VOTER("file-log-3voter", voters = 3, durableLog = true),
+        MEMORY("memory", voters = 1, durableLog = false, durableValue = false),
+        FILE_LOG("file-log", voters = 1, durableLog = true, durableValue = false),
+        MEMORY_3_VOTER("memory-3voter", voters = 3, durableLog = false, durableValue = false),
+        FILE_LOG_3_VOTER("file-log-3voter", voters = 3, durableLog = true, durableValue = false),
+        FILE_LOG_MVCC("file-log-mvcc", voters = 1, durableLog = true, durableValue = true),
+        FILE_LOG_MVCC_3_VOTER("file-log-mvcc-3voter", voters = 3, durableLog = true, durableValue = true),
         ;
+
+        /** 成果物に載せる KV エンジン種別。 */
+        val valueEngine: String get() = if (durableValue) "mvcc-disk" else "memory"
 
         companion object {
             fun of(id: String): Config? = entries.firstOrNull { it.id == id }
+
+            fun ids(): String = entries.joinToString(" / ") { it.id }
         }
     }
 
@@ -76,6 +88,7 @@ object RaftKvBenchmark {
         val config: String,
         val voters: Int,
         val durableLog: Boolean,
+        val valueEngine: String,
         val startedAt: String,
         val jvmVersion: String,
         val osName: String,
@@ -150,6 +163,7 @@ object RaftKvBenchmark {
             config = config.id,
             voters = config.voters,
             durableLog = config.durableLog,
+            valueEngine = config.valueEngine,
             startedAt = java.time.Instant.now().toString(),
             jvmVersion = System.getProperty("java.version"),
             osName = "${System.getProperty("os.name")}/${System.getProperty("os.arch")}",
@@ -167,9 +181,15 @@ object RaftKvBenchmark {
 
     /** 構成の解釈に必要な固定文言。数値は構成間で比較しない方針もここに書く。 */
     private fun notesFor(config: Config): List<String> = buildList {
-        add("single group, ${config.voters} voter(s); the KV engine stays in memory in every config")
+        add("single group, ${config.voters} voter(s)")
+        if (config.durableValue) {
+            add("the MVCC value engine is persisted to base + tail files and fsynced on every apply")
+        } else {
+            add("the KV engine stays in memory")
+        }
         if (config.durableLog) {
-            add("the raft log and term/vote are fsynced on every append and vote; the value engine is not durable")
+            add("the raft log and term/vote are fsynced on every append and vote")
+            if (!config.durableValue) add("the value engine is not durable")
         } else {
             add("the raft log and term/vote are not persisted; no fsync is involved")
         }
@@ -240,6 +260,7 @@ object RaftKvBenchmark {
     /** 1 構成 1 実行のベンチマーク対象。要求は先頭ノード（リーダー）へ送る。使い終わったら [close] で Raft を停止する。 */
     class BenchmarkGroup private constructor(
         private val runtimes: List<RaftRuntime>,
+        private val durableEngines: List<FileMvccStorageEngine>,
         leader: RaftRuntime,
         val valueBytes: Int,
         val distinctKeys: Int,
@@ -265,12 +286,14 @@ object RaftKvBenchmark {
 
         suspend fun close() {
             runtimes.forEach { it.stop() }
+            durableEngines.forEach { it.close() }
         }
 
         companion object {
             /**
              * 構成に応じて Raft Group を組み、先頭ノードをリーダーにする。
              * ログを永続化する構成は [workdir] のノード別ディレクトリに log と state を書く。
+             * KV エンジンが永続の構成は同じノードディレクトリの `mvcc/` に base と tail を書く。
              * タイマーは動かさず、選挙は先頭ノードの [RaftRuntime.onElectionTimeout] を 1 回だけ呼んで決める。
              */
             suspend fun open(
@@ -282,9 +305,11 @@ object RaftKvBenchmark {
                 val transport = LocalRaftTransport()
                 val nodeIds = (1..config.voters).map { "bench-$it" }
                 val context = CoroutineScope(Dispatchers.Default + SupervisorJob()).coroutineContext
-                val runtimes = nodeIds.map { nodeId ->
+                val built = nodeIds.map { nodeId ->
                     buildRuntime(config, nodeId, nodeIds, workdir, transport, context)
                 }
+                val runtimes = built.map { it.first }
+                val durableEngines = built.mapNotNull { it.second }
                 // 全ノードの生成後に登録する（転送先は実行中の runtime を参照するため）
                 nodeIds.zip(runtimes).forEach { (nodeId, runtime) -> transport.register(nodeId, runtime) }
                 runtimes.forEach { it.start() }
@@ -293,9 +318,10 @@ object RaftKvBenchmark {
                 check(leader.currentNode is LeaderNode) {
                     "leader election did not complete for ${config.id}: ${leader.currentNode}"
                 }
-                return BenchmarkGroup(runtimes, leader, valueBytes, distinctKeys)
+                return BenchmarkGroup(runtimes, durableEngines, leader, valueBytes, distinctKeys)
             }
 
+            /** ノードの runtime と、永続 KV エンジンを使う場合のそのエンジンを返す。 */
             private suspend fun buildRuntime(
                 config: Config,
                 nodeId: String,
@@ -303,7 +329,7 @@ object RaftKvBenchmark {
                 workdir: Path,
                 transport: LocalRaftTransport,
                 context: kotlin.coroutines.CoroutineContext,
-            ): RaftRuntime {
+            ): Pair<RaftRuntime, FileMvccStorageEngine?> {
                 val nodeDir = workdir.resolve(nodeId).also { Files.createDirectories(it) }
                 val (log, store) = if (config.durableLog) {
                     FileRaftLog.open(nodeDir.resolve("raft.log").toFortisFile()) to
@@ -311,7 +337,17 @@ object RaftKvBenchmark {
                 } else {
                     MemoryRaftLog() to MemoryRaftPersistentStateStore(RaftPersistentState(0))
                 }
-                val machine = StorageEngineStateMachine(MemoryMvccStorageEngine())
+                val durableEngine = if (config.durableValue) {
+                    val mvccDir = nodeDir.resolve("mvcc").also { Files.createDirectories(it) }
+                    FileMvccStorageEngine.open(
+                        mvccDir.resolve("base").toFortisFile(),
+                        mvccDir.resolve("tail").toFortisFile(),
+                    )
+                } else {
+                    null
+                }
+                val engine: RaftManagedMvccEngine = durableEngine ?: MemoryMvccStorageEngine()
+                val machine = StorageEngineStateMachine(engine)
                 val node = RaftNodeBuilder(
                     nodeId = nodeId,
                     peerIds = nodeIds.filter { it != nodeId }.toSet(),
@@ -320,7 +356,7 @@ object RaftKvBenchmark {
                     log = log,
                     stateMachine = machine,
                 ).build()
-                return RaftRuntime(node, transport, context)
+                return RaftRuntime(node, transport, context) to durableEngine
             }
         }
     }

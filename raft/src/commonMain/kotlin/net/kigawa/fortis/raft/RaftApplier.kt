@@ -23,7 +23,7 @@ class RaftApplier(
     private val mutex = Mutex()
 
     init {
-        (stateMachine as? StorageEngineStateMachine)?.bindToRaft()
+        (stateMachine as? StorageEngineStateMachine)?.ensureBound()
     }
 
     suspend fun applyCommitted(): Unit = mutex.withLock {

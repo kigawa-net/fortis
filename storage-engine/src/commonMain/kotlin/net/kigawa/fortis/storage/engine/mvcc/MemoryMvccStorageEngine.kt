@@ -30,7 +30,7 @@ class VersionedEntry(
 
 // メモリ常駐の MVCC 実装
 @OptIn(ExperimentalAtomicApi::class)
-class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
+class MemoryMvccStorageEngine : RaftManagedMvccEngine {
     private enum class Mode { UNBOUND, LOCAL, RAFT }
 
     private val mode = AtomicReference(Mode.UNBOUND)
@@ -46,7 +46,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     private val mutex = Mutex()
 
     /** Raft が版と GC 境界を管理する。ローカル counter / GC 使用後の切り替えは拒否する。 */
-    fun bindToRaft() {
+    override fun bindToRaft() {
         mode.compareAndSet(Mode.UNBOUND, Mode.RAFT)
         check(mode.load() == Mode.RAFT) { "Raft requires an engine without local writes or compaction" }
     }
@@ -146,7 +146,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     }
 
     /** 確定済み Raft ログの GC 境界を適用する。pin は release 用に保持する。 */
-    suspend fun applyReplicatedGcBoundary(safePoint: Long) = mutex.withLock {
+    override suspend fun applyReplicatedGcBoundary(safePoint: Long) = mutex.withLock {
         check(mode.load() == Mode.RAFT) { "Replicated GC requires Raft management" }
         if (safePoint <= 0) return@withLock
         val upToVersion = minOf(latest, safePoint - 1)
@@ -241,7 +241,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     }
 
     /** 復旧用に履歴・floor・発行済み版・未確定予約を原子的に取得する。 */
-    suspend fun checkpoint(): MvccCheckpoint = mutex.withLock {
+    override suspend fun checkpoint(): MvccCheckpoint = mutex.withLock {
         MvccCheckpoint(
             histories.flatMap { (key, history) ->
                 history.map { MvccHistoryRecord(key.bytes, it.version, it.value) }
@@ -268,7 +268,7 @@ class MemoryMvccStorageEngine : VersionedFortisStorageEngine {
     }
 
     /** Raft スナップショットで確定履歴と境界を置き換え、ローカルの pin と予約を破棄する。 */
-    suspend fun installCommittedSnapshot(
+    override suspend fun installCommittedSnapshot(
         history: List<MvccHistoryRecord>,
         floor: Long,
         issuedTimestamp: Long,

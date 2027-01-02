@@ -18,18 +18,26 @@ import net.kigawa.fortis.storage.engine.hasBytePrefix
  * 履歴を base（checkpoint）+ tail（追記 WAL）に永続化する MVCC エンジン
  * （設計: docs/persistent-mvcc-engine.md、形式: [MvccWalFormat]）。
  *
- * 段階 1 の範囲はスタンドアロン（ローカル版の発行）のみで、読み取りと契約は
- * [MemoryMvccStorageEngine] と同じである。Raft 管理下への配線（版 = log index、
- * InstallSnapshot による置き換え、スナップショット publish との同期）は段階 3。
+ * スタンドアロンではローカル版を発行し、[bindToRaft] 以降は Raft が版と GC 境界を管理する。
+ * 読み取りと契約は [MemoryMvccStorageEngine] と同じである。
  *
  * - 書き込みは tail へ追記してからメモリへ公開する。[syncEveryWrite] のときは追記ごとに
- *   sync する。FLOOR レコードは常に sync する（物理削除の前に floor を durable にするため）
+ *   sync する。FLOOR レコードと [installCommittedSnapshot] は常に sync する
+ *   （物理削除の前に floor を、適用の前に置き換えを durable にするため）
+ * - Raft 管理下の条件付き batch は [applyEntry] で変更と受付記録を 1 レコードにまとめる。
+ *   受付記録は [sideRecords] で読み戻せるので、スナップショットより新しい適用済み状態で
+ *   再起動したときもログ再生を省いて受付記録を失わない
  * - [open] は base → tail の順に復元する。tail の世代が base より古ければ、base 書き直しの
  *   中断（base 置き換え後・tail 置き換え前）とみなして tail を破棄する。tail 末尾の
  *   引き裂かれたレコードは切り捨てる。完全なレコードの検証失敗は [MvccCorruptionException]
  *   （empty state に暗黙変換しない）
  * - [rewriteBase] は現在の状態から base を書き直して tail を空にする。floor 以下の版の
- *   ファイルからの除去（物理削除）はここで起こる
+ *   ファイルからの除去（物理削除）はここで起こる。付随記録は残す（スナップショットが
+ *   受付記録を持つとは限らないため）。[onSnapshotPublished] と [installCommittedSnapshot]
+ *   は付随記録も破棄する
+ * - tail のサイズが [tailRewriteThresholdBytes]（[open] の設定、既定 1 MiB）を超えると、
+ *   次の追記の前に現在の状態から base を書き直す（自動書き直し、設計 §5 の契機 (b)）。
+ *   この書き直しでも付随記録は残る。閾値は tail ヘッダ長より大きい値が必須
  * - pin はプロセスローカルであり、復元時に持ち越さない
  *
  * 単一プロセスからの利用を想定し、複数プロセスからの同時オープンは想定しない。
@@ -38,12 +46,16 @@ class FileMvccStorageEngine private constructor(
     private val base: FortisFile,
     private val tail: FortisFile,
     private val syncEveryWrite: Boolean,
-) : VersionedFortisStorageEngine {
+    private val tailRewriteThresholdBytes: Long,
+) : RaftManagedMvccEngine {
     private val histories = mutableMapOf<ByteArrayKey, MutableList<VersionedEntry>>()
+    private val sides = mutableMapOf<Long, ByteArray>()
     private var latest = 0L
     private var issuedTimestamp = 0L
     private val pins = mutableMapOf<Long, Int>()
     private var compactedFloor = 0L
+    private var raftManaged = false
+    private var locallyWritten = false
     private var generation = 0
     private var tailOffset = 0L
     private var closed = false
@@ -53,16 +65,29 @@ class FileMvccStorageEngine private constructor(
         const val BASE_TMP_SUFFIX = ".base.tmp"
         const val TAIL_TMP_SUFFIX = ".tail.tmp"
 
+        /** [tailRewriteThresholdBytes] の既定値（1 MiB）。 */
+        const val DEFAULT_TAIL_REWRITE_THRESHOLD_BYTES: Long = 1L * 1024 * 1024
+
+        /** レコードが無い tail のバイト数（ヘッダのみ）。tail が空かどうかの確認に使う。 */
+        val TAIL_HEADER_BYTES: Int get() = MvccWalFormat.TAIL_HEADER_LENGTH
+
         /**
          * [base] と [tail] を開いて復元する。どちらも無ければ空の状態から始める。
          * 破損している場合は [MvccCorruptionException] を投げる。
+         *
+         * [tailRewriteThresholdBytes] は tail の容量閾値。超えると次の追記の前に
+         * 現在の状態から base を書き直す（自動書き直し）。
          */
         suspend fun open(
             base: FortisFile,
             tail: FortisFile,
             syncEveryWrite: Boolean = true,
+            tailRewriteThresholdBytes: Long = DEFAULT_TAIL_REWRITE_THRESHOLD_BYTES,
         ): FileMvccStorageEngine {
-            val engine = FileMvccStorageEngine(base, tail, syncEveryWrite)
+            require(tailRewriteThresholdBytes > TAIL_HEADER_BYTES) {
+                "tailRewriteThresholdBytes must exceed the tail header length ($tailRewriteThresholdBytes)"
+            }
+            val engine = FileMvccStorageEngine(base, tail, syncEveryWrite, tailRewriteThresholdBytes)
             engine.mutex.withLock { engine.recover() }
             return engine
         }
@@ -81,10 +106,23 @@ class FileMvccStorageEngine private constructor(
      * 現在の状態から base を書き直し、tail を空にする。物理削除（floor 以下の版の除去）はここで起こる。
      * 書き出した base は読み戻して一致を検証してから原子的に置き換える。
      */
-    suspend fun rewriteBase() = mutex.withLock {
+    suspend fun rewriteBase() = rewriteBase(clearSideRecords = false)
+
+    private suspend fun rewriteBase(clearSideRecords: Boolean) = mutex.withLock {
         check(!closed) { "mvcc engine is closed" }
+        rewriteBaseLocked(if (clearSideRecords) emptyList() else sides.toList(), clearSideRecords)
+    }
+
+    /**
+     * base を [sides] の内容で書き直し、tail を空にする。[clearSideRecords] のときは
+     * メモリの付随記録も破棄する。呼び出し側で mutex を保持し、適用を止めていること。
+     */
+    private suspend fun rewriteBaseLocked(sidesToWrite: List<Pair<Long, ByteArray>>, clearSideRecords: Boolean) {
         val next = generation + 1
-        val encoded = MvccWalFormat.encodeBase(next, checkpointLocked())
+        val encoded = MvccWalFormat.encodeBase(
+            next,
+            MvccBaseCheckpoint(latest, issuedTimestamp, compactedFloor, recordsLocked(), sidesToWrite),
+        )
 
         val temporary = sibling(base, BASE_TMP_SUFFIX)
         temporary.deleteIfExists()
@@ -112,14 +150,80 @@ class FileMvccStorageEngine private constructor(
 
         generation = next
         tailOffset = header.size.toLong()
+        if (clearSideRecords) sides.clear()
     }
 
-    /** 未 sync の追記を sync して閉じる。以降の操作は失敗する。 */
+    /** 未 sync の追記を sync して閉じる。以降の書き込みは失敗する。 */
     suspend fun close() = mutex.withLock {
         if (closed) return@withLock
         tail.openWrite(isCreate = true) { output -> output.sync() }
         closed = true
     }
+
+    // ---- Raft 管理 ----
+
+    override fun bindToRaft() {
+        check(!raftManaged) { "engine is already bound to Raft" }
+        check(!locallyWritten) { "Raft requires an engine without local writes or compaction" }
+        raftManaged = true
+    }
+
+    override suspend fun applyReplicatedGcBoundary(safePoint: Long) = mutex.withLock {
+        checkWritable()
+        check(raftManaged) { "replicated GC requires Raft management" }
+        if (safePoint <= 0) return@withLock
+        val upTo = minOf(latest, safePoint - 1)
+        if (upTo > compactedFloor) {
+            compactLocked(upTo)
+            appendLocked(MvccWalRecord(MvccWalKind.FLOOR, upTo, ByteArray(0), null), sync = true)
+        }
+    }
+
+    override suspend fun checkpoint(): MvccCheckpoint = mutex.withLock {
+        MvccCheckpoint(recordsLocked(), latest, issuedTimestamp, compactedFloor, emptyList())
+    }
+
+    override suspend fun installCommittedSnapshot(
+        history: List<MvccHistoryRecord>,
+        floor: Long,
+        issuedTimestamp: Long,
+    ) = mutex.withLock {
+        checkWritable()
+        require(floor >= 0 && issuedTimestamp >= 0 && history.all { it.version in 1..issuedTimestamp }) {
+            "Invalid MVCC snapshot metadata"
+        }
+        histories.clear()
+        latest = 0
+        sides.clear()
+        pins.clear()
+        for (record in history) {
+            val value = record.value
+            if (value == null) removeLocked(record.key, record.version) else addLocked(record.key, value, record.version)
+        }
+        this.issuedTimestamp = issuedTimestamp
+        compactedFloor = floor
+        // 置き換えをディスクに反映する。反映前に中断しても、次回起動はスナップショットから再び置き換える
+        rewriteBaseLocked(emptyList(), clearSideRecords = true)
+    }
+
+    override suspend fun applyEntry(index: Long, mutations: List<MvccMutation>, side: ByteArray?) = mutex.withLock {
+        checkWritable()
+        check(raftManaged) { "applyEntry requires Raft management" }
+        check(index > latest) { "entry $index is not newer than the applied version $latest" }
+        if (mutations.isEmpty() && side == null) return@withLock
+        appendLocked(MvccWalRecord(MvccWalKind.ENTRY, index, ByteArray(0), null, mutations, side), sync = syncEveryWrite)
+        applyMutationsLocked(index, mutations)
+        if (side != null) sides[index] = side
+    }
+
+    override suspend fun sideRecords(): Map<Long, ByteArray> = mutex.withLock { sides.toMap() }
+
+    // ディスクから復元した状態は base + tail にあり、それを包含するスナップショットで置き換えられる
+    override val restoresOverExistingState: Boolean = true
+
+    override suspend fun onSnapshotPublished() = rewriteBase(clearSideRecords = true)
+
+    // ---- 読み取り（メモリ実装と同じ契約） ----
 
     override suspend fun get(key: ByteArray): ByteArray? = mutex.withLock {
         newestAt(histories[ByteArrayKey(key)], Long.MAX_VALUE)?.copyOf()
@@ -127,26 +231,36 @@ class FileMvccStorageEngine private constructor(
 
     override suspend fun put(key: ByteArray, value: ByteArray) {
         mutex.withLock {
-            check(!closed) { "mvcc engine is closed" }
+            checkWritable()
+            requireLocalMode()
+            locallyWritten = true
             writeLocked(key.copyOf(), value.copyOf(), nextTimestampLocked())
         }
     }
 
     override suspend fun delete(key: ByteArray): Boolean {
         return mutex.withLock {
-            check(!closed) { "mvcc engine is closed" }
+            checkWritable()
+            requireLocalMode()
+            locallyWritten = true
             writeDeleteLocked(key.copyOf(), nextTimestampLocked())
         }
     }
 
     override suspend fun putAt(key: ByteArray, value: ByteArray, version: Long) {
         require(version > 0) { "version must be positive" }
-        mutex.withLock { writeLocked(key.copyOf(), value.copyOf(), version) }
+        mutex.withLock {
+            checkWritable()
+            writeLocked(key.copyOf(), value.copyOf(), version)
+        }
     }
 
     override suspend fun deleteAt(key: ByteArray, version: Long): Boolean {
         require(version > 0) { "version must be positive" }
-        return mutex.withLock { writeDeleteLocked(key.copyOf(), version) }
+        return mutex.withLock {
+            checkWritable()
+            writeDeleteLocked(key.copyOf(), version)
+        }
     }
 
     override suspend fun getAt(key: ByteArray, readVersion: Long): ByteArray? = mutex.withLock {
@@ -185,7 +299,9 @@ class FileMvccStorageEngine private constructor(
     }
 
     override suspend fun compact(upToVersion: Long) = mutex.withLock {
-        check(!closed) { "mvcc engine is closed" }
+        checkWritable()
+        requireLocalMode()
+        locallyWritten = true
         val pinned = pins.keys.minOrNull()
         require(pinned == null || upToVersion < pinned) {
             "compact($upToVersion) would destroy retained snapshot at version $pinned"
@@ -222,33 +338,47 @@ class FileMvccStorageEngine private constructor(
         MvccScanResult.Page(entries, hasMore = false)
     }
 
-    override suspend fun exportHistory(): List<MvccHistoryRecord> = mutex.withLock { checkpointLocked().records }
+    override suspend fun exportHistory(): List<MvccHistoryRecord> = mutex.withLock { recordsLocked() }
 
     // ---- 以下は mutex 保持中に呼ぶ ----
 
-    private fun checkpointLocked(): MvccBaseCheckpoint = MvccBaseCheckpoint(
-        latest = latest,
-        issuedTimestamp = issuedTimestamp,
-        floor = compactedFloor,
-        records = histories.flatMap { (key, history) ->
-            history.map { MvccHistoryRecord(key.bytes, it.version, it.value) }
-        }.sortedBy { it.version },
-    )
+    private fun checkWritable() {
+        check(!closed) { "mvcc engine is closed" }
+    }
+
+    private fun requireLocalMode() {
+        check(!raftManaged) { "Raft manages MVCC versions and compaction" }
+    }
+
+    private fun recordsLocked(): List<MvccHistoryRecord> = histories.flatMap { (key, history) ->
+        history.map { MvccHistoryRecord(key.bytes, it.version, it.value) }
+    }.sortedBy { it.version }
 
     /** tail へ追記してから公開する。追記が済むまでは読み取りに見えない。 */
     private suspend fun writeLocked(key: ByteArray, value: ByteArray, version: Long) {
-        check(!closed) { "mvcc engine is closed" }
         appendLocked(MvccWalRecord(MvccWalKind.PUT, version, key, value), sync = syncEveryWrite)
         addLocked(key, value, version)
     }
 
     private suspend fun writeDeleteLocked(key: ByteArray, version: Long): Boolean {
-        check(!closed) { "mvcc engine is closed" }
         appendLocked(MvccWalRecord(MvccWalKind.DELETE, version, key, null), sync = syncEveryWrite)
         return removeLocked(key, version)
     }
 
+    private fun applyMutationsLocked(version: Long, mutations: List<MvccMutation>) {
+        for (mutation in mutations) {
+            val value = mutation.value
+            if (value == null) removeLocked(mutation.key, version) else addLocked(mutation.key, value, version)
+        }
+    }
+
     private suspend fun appendLocked(record: MvccWalRecord, sync: Boolean) {
+        // tail が閾値を超えていたら、まず現在の状態から base を書き直す。書き直しは
+        // このレコードの反映前なので、base には古い状態だけが入り、このレコードは
+        // 新しい世代の tail に残る（ compact 後の FLOOR 追記でも同じ順序で整合する）
+        if (tailOffset >= tailRewriteThresholdBytes) {
+            rewriteBaseLocked(sides.toList(), clearSideRecords = false)
+        }
         val encoded = MvccWalFormat.encodeRecord(record)
         tail.openWrite(isCreate = true) { output ->
             val written = output.writeAppend(encoded, 0, encoded.size)
@@ -273,6 +403,7 @@ class FileMvccStorageEngine private constructor(
             latest = checkpoint.latest
             issuedTimestamp = checkpoint.issuedTimestamp
             compactedFloor = checkpoint.floor
+            for ((index, side) in checkpoint.sides) sides[index] = side
         }
 
         val tailBytes = readAll(tail)
@@ -312,9 +443,10 @@ class FileMvccStorageEngine private constructor(
         when (record.kind) {
             MvccWalKind.PUT -> addLocked(record.key, record.value ?: ByteArray(0), record.version)
             MvccWalKind.DELETE -> removeLocked(record.key, record.version)
-            MvccWalKind.FLOOR -> {
-                compactLocked(record.version)
-                if (record.version > compactedFloor) compactedFloor = record.version
+            MvccWalKind.FLOOR -> compactLocked(record.version)
+            MvccWalKind.ENTRY -> {
+                applyMutationsLocked(record.version, record.mutations)
+                record.side?.let { sides[record.version] = it }
             }
         }
     }

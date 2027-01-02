@@ -16,6 +16,7 @@ object BenchmarkJson {
             append("    \"config\": \"${report.config}\",\n")
             append("    \"voters\": ${report.voters},\n")
             append("    \"durable_log\": ${report.durableLog},\n")
+            append("    \"value_engine\": \"${report.valueEngine}\",\n")
             append("    \"started_at\": \"${report.startedAt}\",\n")
             append("    \"jvm_version\": \"${report.jvmVersion}\",\n")
             append("    \"os\": \"${escape(report.osName)}\",\n")

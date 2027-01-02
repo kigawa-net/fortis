@@ -417,4 +417,62 @@ class FileMvccStorageEngineTest {
             engine.close()
         }
     }
+
+    @Test
+    fun tailThresholdTriggersAutomaticBaseRewrite() = runTest {
+        withFiles { files ->
+            // PUT レコード（key 5 バイト / value 7 バイト）は 31 バイト。
+            // 閾値 113 = ヘッダ 13 + 100 なので、4 件目（106→137）の追記を越えた
+            // 5 件目の追記の开始前に書き直しが発火する
+            val threshold = MvccWalFormat.TAIL_HEADER_LENGTH.toLong() + 100
+            val engine = FileMvccStorageEngine.open(files.base, files.tail, tailRewriteThresholdBytes = threshold)
+            for (i in 1..5) engine.putAt(key(i), value(i), i.toLong())
+            assertEquals(1, engine.generation())
+            // 書き直しの後に追記された 1 件だけが残る
+            assertEquals(MvccWalFormat.TAIL_HEADER_LENGTH + 31, readAll(files.tail).size)
+            for (i in 1..5) assertContentEquals(value(i), engine.get(key(i)))
+            engine.close()
+
+            val reopened = FileMvccStorageEngine.open(files.base, files.tail, tailRewriteThresholdBytes = threshold)
+            try {
+                assertEquals(1, reopened.generation())
+                assertEquals(5, reopened.latestVersion())
+                for (i in 1..5) assertContentEquals(value(i), reopened.get(key(i)))
+                // 閾値を越えるごとに書き直しが繰り返し発火する
+                reopened.putAt(key(6), value(6), 6)
+                reopened.putAt(key(7), value(7), 7)
+                reopened.putAt(key(8), value(8), 8)
+                reopened.putAt(key(9), value(9), 9)
+                reopened.putAt(key(10), value(10), 10)
+                assertTrue(reopened.generation() >= 2)
+                assertContentEquals(value(10), reopened.get(key(10)))
+            } finally {
+                reopened.close()
+            }
+        }
+    }
+
+    @Test
+    fun belowThresholdTailIsNotRewritten() = runTest {
+        withFiles { files ->
+            val engine = FileMvccStorageEngine.open(files.base, files.tail)
+            for (i in 1..5) engine.putAt(key(i), value(i), i.toLong())
+            // 既定閾値（1 MiB）未満なので base は書き直されない
+            assertEquals(0, engine.generation())
+            assertEquals(0, MvccWalFormat.parseTailHeader(readAll(files.tail)))
+            engine.close()
+        }
+    }
+
+    @Test
+    fun thresholdMustExceedTailHeader() = runTest {
+        withFiles { files ->
+            assertFailsWith<IllegalArgumentException> {
+                FileMvccStorageEngine.open(files.base, files.tail, tailRewriteThresholdBytes = MvccWalFormat.TAIL_HEADER_LENGTH.toLong())
+            }
+            assertFailsWith<IllegalArgumentException> {
+                FileMvccStorageEngine.open(files.base, files.tail, tailRewriteThresholdBytes = 0)
+            }
+        }
+    }
 }

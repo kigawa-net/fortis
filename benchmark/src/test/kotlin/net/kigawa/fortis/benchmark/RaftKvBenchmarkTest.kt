@@ -19,11 +19,15 @@ class RaftKvBenchmarkTest {
         )
 
         assertEquals(
-            listOf("memory", "file-log", "memory-3voter", "file-log-3voter"),
+            listOf("memory", "file-log", "memory-3voter", "file-log-3voter", "file-log-mvcc", "file-log-mvcc-3voter"),
             reports.map { it.config },
         )
-        assertEquals(listOf(1, 1, 3, 3), reports.map { it.voters })
-        assertEquals(listOf(false, true, false, true), reports.map { it.durableLog })
+        assertEquals(listOf(1, 1, 3, 3, 1, 3), reports.map { it.voters })
+        assertEquals(listOf(false, true, false, true, true, true), reports.map { it.durableLog })
+        assertEquals(
+            listOf("memory", "memory", "memory", "memory", "mvcc-disk", "mvcc-disk"),
+            reports.map { it.valueEngine },
+        )
         for (report in reports) {
             assertEquals(
                 listOf("sequential_put", "concurrent_put", "sequential_get", "concurrent_get"),
@@ -92,6 +96,7 @@ class RaftKvBenchmarkTest {
         assertTrue("\"config\": \"memory\"" in json)
         assertTrue("\"voters\": 1" in json)
         assertTrue("\"durable_log\": false" in json)
+        assertTrue("\"value_engine\": \"memory\"" in json)
         assertTrue("\"commit_sha\": \"abc123\"" in json)
         assertTrue("\"name\": \"sequential_put\"" in json)
         assertTrue("\"ops_per_sec\":" in json)

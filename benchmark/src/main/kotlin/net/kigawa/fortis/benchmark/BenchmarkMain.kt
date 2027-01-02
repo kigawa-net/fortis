@@ -17,7 +17,7 @@ import java.nio.file.Paths
 suspend fun main(args: Array<String>) {
     val options = parseArgs(args)
     val configs = options.configId?.let { id ->
-        listOf(RaftKvBenchmark.Config.of(id) ?: error("unknown config: $id (memory / file-log)"))
+        listOf(RaftKvBenchmark.Config.of(id) ?: error("unknown config: $id (${RaftKvBenchmark.Config.ids()})"))
     } ?: RaftKvBenchmark.Config.entries
     val commitSha = options.commitSha
         ?: System.getenv("FORTIS_BENCHMARK_COMMIT_SHA")

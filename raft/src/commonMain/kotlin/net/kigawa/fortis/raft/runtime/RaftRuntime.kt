@@ -208,15 +208,21 @@ class RaftRuntime(
      * 再起動には [StorageEngineStateMachine.restoreSnapshot]、受信側には
      * [StorageEngineStateMachine.installSnapshot] をスナップショット適用関数として設定する。
      */
-    suspend fun saveMvccSnapshot(): SnapshotMetadata = saveAppliedSnapshot {
-        storageStateMachine(node).snapshotData()
-    }
+    suspend fun saveMvccSnapshot(): SnapshotMetadata = saveAppliedSnapshot(
+        encode = { storageStateMachine(node).snapshotData() },
+        afterSave = { storageStateMachine(node).onSnapshotPublished() },
+    )
 
-    internal suspend fun saveAppliedSnapshot(encode: suspend () -> ByteArray): SnapshotMetadata = mutex.withLock {
+    /** [afterSave] は保存とログ圧縮の後、適用を止めたまま呼ぶ（永続エンジンの base をスナップショットに揃える）。 */
+    internal suspend fun saveAppliedSnapshot(
+        afterSave: suspend () -> Unit = {},
+        encode: suspend () -> ByteArray,
+    ): SnapshotMetadata = mutex.withLock {
         val index = node.volatileState.lastApplied
         check(index > 0) { "No applied Raft state to snapshot" }
         val metadata = SnapshotMetadata(index, checkNotNull(node.log.termAt(index)))
         saveSnapshotLocked(metadata, encode())
+        afterSave()
         metadata
     }
 

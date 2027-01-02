@@ -12,7 +12,7 @@ $ ./gradlew :benchmark:run --args="--ops 2000 --concurrency 4 --value-bytes 1024
 
 | 引数 | 既定 | 内容 |
 | --- | --- | --- |
-| `--config` | 全部 | `memory` / `file-log` / `memory-3voter` / `file-log-3voter` のいずれかを指定して 1 構成だけ計測する |
+| `--config` | 全部 | `memory` / `file-log` / `memory-3voter` / `file-log-3voter` / `file-log-mvcc` / `file-log-mvcc-3voter` のいずれかを指定して 1 構成だけ計測する |
 | `--ops` | 2000 | 1 フェーズの測定対象操作数 |
 | `--concurrency` | 4 | 並列フェーズのワーカー数 |
 | `--value-bytes` | 1024 | PUT する値のバイト数 |
@@ -33,9 +33,13 @@ $ ./gradlew :benchmark:run --args="--ops 2000 --concurrency 4 --value-bytes 1024
 | `file-log` | 1 | 1 提案ごとに fsync | 1 保存ごとに fsync | メモリ | 耐久ログ込みの単一ノード値。KV エンジンは耐久でない |
 | `memory-3voter` | 3 | メモリ | メモリ | メモリ | 過半数承認の合意パス（ネットワーク無し）の純粋なオーバーヘッド |
 | `file-log-3voter` | 3 | 1 提案ごとに fsync | 1 保存ごとに fsync | メモリ | 耐久ログ込みの 3 voter 合意。**3 replica 構成の参照値はこれ** |
+| `file-log-mvcc` | 1 | 1 提案ごとに fsync | 1 保存ごとに fsync | 永続 MVCC（base + tail、適用ごとに fsync） | 耐久ログ + 耐久 KV エンジンの単一ノード |
+| `file-log-mvcc-3voter` | 3 | 1 提案ごとに fsync | 1 保存ごとに fsync | 永続 MVCC（base + tail、適用ごとに fsync） | 耐久ログ + 耐久 MVCC の 3 voter 合意。**永続 MVCC の 3 replica 参照値はこれ** |
 
-構成は**別々の実行として**出力され、混ぜて比較しない。`file-log*` は耐久 KV エンジン
-（Merkle / MVCC のディスク書き込み）を含まない点に注意。
+構成は**別々の実行として**出力され、混ぜて比較しない。`file-log` / `file-log-3voter` は KV エンジンが
+メモリで、`file-log-mvcc*` だけが耐久 MVCC エンジン（`FileMvccStorageEngine`、設計は
+[persistent-mvcc-engine.md](persistent-mvcc-engine.md)）を含む点に注意。`file-log-mvcc*` の
+`mvcc/base` と `mvcc/tail` は各ノードの作業ディレクトリに書かれ、適用のたびに fsync する。
 
 ### 3 voter 構成の前提
 
@@ -65,6 +69,7 @@ PUT は条件無し batch（1 ミューテーション）、GET は ReadIndex �
 | フィールド | 内容 |
 | --- | --- |
 | `config` / `voters` / `durable_log` | 構成 ID とその形状（voter 数、ログを永続化するか） |
+| `value_engine` | KV エンジン種別（`memory` / `mvcc-disk`） |
 | `started_at` | 実行開始時刻（UTC） |
 | `workdir_root` | log / state を書いた作業ディレクトリの親（`system temp` または指定パス） |
 | `jvm_version` / `os` / `available_cores` | 実行環境。記録時にハードウェアと FS / PV も併記すること |
@@ -79,7 +84,7 @@ PUT は条件無し batch（1 ミューテーション）、GET は ReadIndex �
 
 | 日付 | commit | 構成 | 環境 | payload | phase | p50 | p95 | p99 | ops/sec |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | memory / file-log / *-3voter | （CPU・メモリ・FS・PV） | | | | | | |
+| | | memory / file-log / *-3voter / file-log-mvcc* | （CPU・メモリ・FS・PV） | | | | | | |
 
 回帰のしきい値は baseline のレビュー後に決める（issue #58 の受入）。この文書に
 しきい値を先に書かない。

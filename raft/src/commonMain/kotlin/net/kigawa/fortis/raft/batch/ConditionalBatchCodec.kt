@@ -165,22 +165,7 @@ object ConditionalBatchCodec {
         }
         writer.int(receipts.size)
         for (receipt in receipts) {
-            writer.string(receipt.principal)
-            writer.string(receipt.requestId)
-            writer.bytes(receipt.requestDigest)
-            when (val outcome = receipt.outcome) {
-                is BatchOutcome.Applied -> {
-                    writer.byte(OUTCOME_APPLIED)
-                    writer.long(outcome.raftIndex)
-                }
-
-                is BatchOutcome.Rejected -> {
-                    writer.byte(OUTCOME_REJECTED_WITH_INDEX)
-                    writer.int(outcome.failedCondition)
-                    writer.long(outcome.observedRevision)
-                    writer.long(outcome.raftIndex)
-                }
-            }
+            writeReceipt(writer, receipt)
         }
         return writer.toByteArray()
     }
@@ -211,23 +196,58 @@ object ConditionalBatchCodec {
         }
         val receiptCount = reader.int()
         require(receiptCount in 0..reader.remaining / 21) { "Invalid receipt count" }
-        val receipts = List(receiptCount) {
-            val principal = reader.string()
-            val requestId = reader.string()
-            val digest = reader.bytes()
-            val outcome = when (val tag = reader.byte()) {
-                OUTCOME_APPLIED -> BatchOutcome.Applied(reader.long())
-                OUTCOME_REJECTED -> BatchOutcome.Rejected(reader.int(), reader.long())
-                OUTCOME_REJECTED_WITH_INDEX -> BatchOutcome.Rejected(reader.int(), reader.long(), reader.long())
-                else -> throw IllegalArgumentException("Unknown outcome tag: $tag")
-            }
-            RequestReceipt(principal, requestId, digest, outcome)
-        }
+        val receipts = List(receiptCount) { readReceipt(reader) }
         reader.requireEnd()
         require(receipts.distinctBy { it.principal to it.requestId }.size == receipts.size) {
             "Duplicate snapshot receipt"
         }
         return StorageSnapshot(history, receipts, mvcc)
+    }
+
+    /** 受付記録 1 件。スナップショットの受付記録欄と同じ形式で、エンジンの付随記録に使う。 */
+    internal fun encodeReceipt(receipt: RequestReceipt): ByteArray {
+        val writer = BinaryWriter()
+        writeReceipt(writer, receipt)
+        return writer.toByteArray()
+    }
+
+    internal fun decodeReceipt(data: ByteArray): RequestReceipt {
+        val reader = BinaryReader(data)
+        val receipt = readReceipt(reader)
+        reader.requireEnd()
+        return receipt
+    }
+
+    private fun writeReceipt(writer: BinaryWriter, receipt: RequestReceipt) {
+        writer.string(receipt.principal)
+        writer.string(receipt.requestId)
+        writer.bytes(receipt.requestDigest)
+        when (val outcome = receipt.outcome) {
+            is BatchOutcome.Applied -> {
+                writer.byte(OUTCOME_APPLIED)
+                writer.long(outcome.raftIndex)
+            }
+
+            is BatchOutcome.Rejected -> {
+                writer.byte(OUTCOME_REJECTED_WITH_INDEX)
+                writer.int(outcome.failedCondition)
+                writer.long(outcome.observedRevision)
+                writer.long(outcome.raftIndex)
+            }
+        }
+    }
+
+    private fun readReceipt(reader: BinaryReader): RequestReceipt {
+        val principal = reader.string()
+        val requestId = reader.string()
+        val digest = reader.bytes()
+        val outcome = when (val tag = reader.byte()) {
+            OUTCOME_APPLIED -> BatchOutcome.Applied(reader.long())
+            OUTCOME_REJECTED -> BatchOutcome.Rejected(reader.int(), reader.long())
+            OUTCOME_REJECTED_WITH_INDEX -> BatchOutcome.Rejected(reader.int(), reader.long(), reader.long())
+            else -> throw IllegalArgumentException("Unknown outcome tag: $tag")
+        }
+        return RequestReceipt(principal, requestId, digest, outcome)
     }
 
     private const val OUTCOME_APPLIED: Byte = 1
