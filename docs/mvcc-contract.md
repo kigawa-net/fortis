@@ -1,6 +1,7 @@
 # MVCC 契約（#21）
 
-この checkout の version store は `storage-engine/.../mvcc/MemoryMvccStorageEngine`。
+この checkout の version store は `storage-engine/.../mvcc/MemoryMvccStorageEngine`（メモリ）と
+`FileMvccStorageEngine`（base + tail に永続化。設計は [persistent-mvcc-engine.md](persistent-mvcc-engine.md)）。
 既存の `VersionedFortisStorageEngine` のメソッドは維持し、新しい操作は具象クラスに追加する。
 
 ## Timestamp と write intent

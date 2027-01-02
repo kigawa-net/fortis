@@ -1,10 +1,10 @@
-# 永続 MVCC Storage Engine の設計（提案）
+# 永続 MVCC Storage Engine の設計（#82・実装済み）
 
 対象: #82「永続 MVCC Storage Engine と Snapshot Store の統合」（#21 の後課題）。
-現在の MVCC はメモリ常駐（`storage-engine/.../mvcc/MemoryMvccStorageEngine`）で、
-KV サーバ（`FORTIS_VALUE_ENGINE=mvcc`）の履歴は Raft ログとスナップショットから
-再構築される。本書は履歴をエンジン自身のファイルに永続化する設計を決めるための提案であり、
-実装は確定後に段階的に行う。契約の基礎は [mvcc-contract.md](mvcc-contract.md)。
+MVCC はメモリ常駐の `MemoryMvccStorageEngine`（`FORTIS_VALUE_ENGINE=mvcc`、既定）に加え、
+履歴を base + tail に永続化する `FileMvccStorageEngine` を持つ
+（サーバでは `FORTIS_VALUE_ENGINE=mvcc-disk`）。本書は設計と実装の対応を記録する。
+実装の段階は §12、残件は §13。契約の基礎は [mvcc-contract.md](mvcc-contract.md)。
 
 ## 1. 現状の耐久モデルと課題
 

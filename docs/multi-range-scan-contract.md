@@ -164,7 +164,8 @@ Raft Group を起動する（[KV サーバ](kv-server.md) の「挙動」参照�
   検証し、rangeId は単一のパス要素でなければならない。未指定時は従来どおり単一レンジ `default`。
 - 永続配置: 複数レンジではレンジごとに `RaftStorageNamespace(dataDir, nodeId).range(rangeId)` の
   `raft.log` / `raft.state` / `raft.snapshot` を使い、状態機械はレンジ毎の
-  `StorageEngineStateMachine(MemoryMvccStorageEngine())`（`FORTIS_VALUE_ENGINE=merkle` なら
+  `StorageEngineStateMachine(MemoryMvccStorageEngine())`（`FORTIS_VALUE_ENGINE=mvcc-disk` なら
+  同じ名前空間の `mvcc/` に `FileMvccStorageEngine` を開く。`FORTIS_VALUE_ENGINE=merkle` なら
   `MerkleKvStateMachine`。この場合 `RangeScan` は `Unsupported`）。
   単一レンジ `default` では従来の `log` / `state` / `snapshot` の配置を保つ。
 - Raft ランタイム: 各レンジに `RaftNodeBuilder` + `RaftRuntime` を生成し、
