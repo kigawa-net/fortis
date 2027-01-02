@@ -6,6 +6,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import net.kigawa.fortis.kv.engine.KeyRef
@@ -50,6 +51,63 @@ class RangeMergeMigratorTest {
         "n1" to MemoryMerkleNodeStore(),
         "n2" to MemoryMerkleNodeStore(),
     )
+
+    @Test
+    fun drainsTransactionsBeforeFence() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val first = RaftGroupManager("n1", resolver)
+        val second = RaftGroupManager("n2", resolver)
+        channel.registerGroupManager(first)
+        channel.registerGroupManager(second)
+        val leftOnFirst = runtime(first, leftRange, channel, peers = setOf("n2"))
+        runtime(second, leftRange, channel, peers = setOf("n1"))
+        runtime(first, rightRange, channel, peers = setOf("n2"))
+        val rightOnSecond = runtime(second, rightRange, channel, peers = setOf("n1"))
+        leftOnFirst.onElectionTimeout()
+        rightOnSecond.onElectionTimeout()
+
+        val meta = MetaRaft.open(
+            "n1", "n1", RpcRaftTransport(channel),
+            coroutineContext = backgroundScope.coroutineContext,
+        )
+        meta.bootstrap()
+        meta.putRange(leftRange)
+        meta.putRange(rightRange)
+        val initialRouter = meta.snapshot().toRouter()
+        val leftRoute = initialRouter.routeWithEpoch(key(1))
+        val rightRoute = initialRouter.routeWithEpoch(key(200))
+        assertIs<RangeResponse.Success<*>>(first.put(leftRoute, key(1), key(1)))
+        assertIs<RangeResponse.Success<*>>(second.put(rightRoute, key(128), key(128)))
+
+        val managers = mapOf("n1" to first, "n2" to second)
+        var drains = 0
+        var activeDuringDrain = false
+        val result = RangeMergeMigrator(managers).migrate(
+            leftLeaderNodeId = "n1",
+            rightLeaderNodeId = "n2",
+            left = leftRoute,
+            right = rightRoute,
+            merged = mergedId,
+            drainTransactions = {
+                drains++
+                // fence 前なので左右レンジへの書き込みがまだ通る。ここで書いた値も移行対象になる。
+                activeDuringDrain =
+                    first.put(leftRoute, key(2), key(2)) is RangeResponse.Success<*> &&
+                        second.put(rightRoute, key(129), key(129)) is RangeResponse.Success<*>
+            },
+        ) { mergedMeta ->
+            val mergedRuntimes = mutableMapOf<String, RaftRuntime>()
+            for ((nodeId, manager) in managers) {
+                mergedRuntimes[nodeId] = runtime(manager, mergedMeta, channel, managers.keys - nodeId)
+            }
+            mergedRuntimes.getValue("n1").onElectionTimeout()
+        }
+
+        assertEquals(1, drains)
+        assertTrue(activeDuringDrain)
+        // drain 中に書いた 2 件を含めて移行される
+        assertEquals(4, result.moved)
+    }
 
     @Test
     fun metaBeginMergeFencesAndMergeMigratesIntoOneRange() = runTest {

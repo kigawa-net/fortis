@@ -55,6 +55,10 @@ class RangeSplitMigrator(
      * [leaderNodeId] は親レンジのリーダーのノード ID。[prepareChildren] は子レンジの
      * メタデータを受け取り、全ノードで子グループを作る際に呼ぶ（子のリーダー選出もここで）。
      * 冪等: 途中失敗しても同じ [parent] 経路で呼び直せる（beginSplit は再開可能）。
+     *
+     * [drainTransactions] は fence の前に呼ばれる。確定処理中のトランザクションがレンジへ
+     * commit できるうちに片付けるためで、新しい `begin` を止めるのは呼び出し側の責務
+     * （[net.kigawa.fortis.raft.txn.KvTransactionCoordinator.drainForReconfiguration] を渡す）。
      */
     suspend fun migrate(
         leaderNodeId: String,
@@ -63,9 +67,13 @@ class RangeSplitMigrator(
         left: RangeId,
         right: RangeId,
         pageSize: Int = DEFAULT_PAGE_SIZE,
+        drainTransactions: suspend () -> Unit = {},
         prepareChildren: suspend (left: RangeMetadata, right: RangeMetadata) -> Unit,
     ): Result {
         require(pageSize > 0) { "page size must be positive" }
+        // 0. 未確定トランザクションの片付け（新しい begin は呼び出し側が止めておく）。
+        //    fence 後は確定処理中の取引がレンジへ commit できないため、フェンス前に呼ぶ。
+        drainTransactions()
         // 1. fence: 親レプリカ全ノードのローカル metadata を SPLITTING にする（冪等）。
         //    リーダー交代しても新しいリーダーが書き込みを受けないことを保証する。
         for (manager in managers.values) {

@@ -267,6 +267,58 @@ class RangeSplitMigratorTest {
         }
     }
 
+    @Test
+    fun drainsTransactionsBeforeFence() = runTest {
+        val channel = InMemoryRaftRpcChannel()
+        val first = RaftGroupManager("n1", resolver)
+        val second = RaftGroupManager("n2", resolver)
+        channel.registerGroupManager(first)
+        channel.registerGroupManager(second)
+        val parentOnFirst = runtime(first, parent, channel, peers = setOf("n2"))
+        runtime(second, parent, channel, peers = setOf("n1"))
+        parentOnFirst.onElectionTimeout()
+
+        val meta = MetaRaft.open(
+            "n1", "n1", RpcRaftTransport(channel),
+            coroutineContext = backgroundScope.coroutineContext,
+        )
+        meta.bootstrap()
+        meta.putRange(parent)
+        val parentRoute = meta.snapshot().toRouter().routeWithEpoch(key(1))
+        assertIs<RangeResponse.Success<*>>(first.put(parentRoute, key(1), key(1)))
+
+        val managers = mapOf("n1" to first, "n2" to second)
+        var drains = 0
+        var activeDuringDrain = false
+        val result = RangeSplitMigrator(managers).migrate(
+            leaderNodeId = "n1",
+            parent = parentRoute,
+            splitKey = splitKey,
+            left = leftId,
+            right = rightId,
+            drainTransactions = {
+                drains++
+                // fence 前なので親レンジへの書き込みがまだ通る。ここで書いた値も移行対象になる。
+                activeDuringDrain = first.put(parentRoute, key(200), key(200)) is RangeResponse.Success<*>
+            },
+        ) { leftMeta, rightMeta ->
+            val leftRuntimes = mutableMapOf<String, RaftRuntime>()
+            val rightRuntimes = mutableMapOf<String, RaftRuntime>()
+            for ((nodeId, manager) in managers) {
+                val peers = managers.keys - nodeId
+                leftRuntimes[nodeId] = runtime(manager, leftMeta, channel, peers)
+                rightRuntimes[nodeId] = runtime(manager, rightMeta, channel, peers)
+            }
+            leftRuntimes.getValue("n1").onElectionTimeout()
+            rightRuntimes.getValue("n2").onElectionTimeout()
+        }
+
+        assertEquals(1, drains)
+        assertTrue(activeDuringDrain)
+        // drain 中に書いた key(200) も含めて移行される
+        assertEquals(2, result.moved)
+    }
+
     private suspend fun TestScope.runtime(
         manager: RaftGroupManager,
         metadata: RangeMetadata,

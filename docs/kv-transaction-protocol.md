@@ -87,7 +87,11 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
   `OutcomeUnknown` を返す（[multi-range-scan-contract.md](multi-range-scan-contract.md) 9 節と
   同様の「結果不明として扱う」契約）
 - 確定処理が途切れた記録は `recover()` が進める。レンジ再構成の前には
-  `drainForReconfiguration()` で全 coordinator を片付ける（#33 で実装済み）
+  `drainForReconfiguration()` で全 coordinator を片付ける（#33 で実装済み）。
+  移行器（`RangeSplitMigrator` / `RangeMergeMigrator` / `RangeReplicaMigrator`）は
+  `drainTransactions` フックを fence の前に呼ぶので、呼び出し側は新しい `begin` を
+  止めた状態で `drainForReconfiguration()` を渡す（fence 後は確定処理中の取引が
+  レンジへ commit できないため、drain は fence より前に行う）
 - 参加者の受付記録は冪等性のため退役しない（現行どおり）。retention は #80 の残件
 
 ## 7. 可観測性

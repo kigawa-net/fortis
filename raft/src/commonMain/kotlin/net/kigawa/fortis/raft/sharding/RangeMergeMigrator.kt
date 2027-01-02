@@ -48,6 +48,10 @@ class RangeMergeMigrator(
      * [leftLeaderNodeId]・[rightLeaderNodeId] は各レンジのリーダーのノード ID。
      * [prepareMerged] は統合先のメタデータを受け取り、全ノードでグループを作る際に呼ぶ
      * （リーダー選出もここで）。冪等: 途中失敗しても同じ経路で呼び直せる（beginMerge は再開可能）。
+     *
+     * [drainTransactions] は fence の前に呼ばれる。確定処理中のトランザクションがレンジへ
+     * commit できるうちに片付けるためで、新しい `begin` を止めるのは呼び出し側の責務
+     * （[net.kigawa.fortis.raft.txn.KvTransactionCoordinator.drainForReconfiguration] を渡す）。
      */
     suspend fun migrate(
         leftLeaderNodeId: String,
@@ -56,9 +60,13 @@ class RangeMergeMigrator(
         right: RangeRoute,
         merged: RangeId,
         pageSize: Int = RangeSplitMigrator.DEFAULT_PAGE_SIZE,
+        drainTransactions: suspend () -> Unit = {},
         prepareMerged: suspend (RangeMetadata) -> Unit,
     ): Result {
         require(pageSize > 0) { "page size must be positive" }
+        // 0. 未確定トランザクションの片付け（新しい begin は呼び出し側が止めておく）。
+        //    fence 後は確定処理中の取引がレンジへ commit できないため、フェンス前に呼ぶ。
+        drainTransactions()
         // 1. fence: 左右レプリカ全ノードのローカル metadata を MERGING にする（冪等）。
         for (manager in managers.values) {
             for (route in listOf(left, right)) {

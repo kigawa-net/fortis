@@ -5,6 +5,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlin.test.assertNull
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -95,7 +96,39 @@ class RangeReplicaMigratorTest {
         assertNull(read(fixture.managers.getValue("n2"), newRoute, key(3)))
     }
 
-    private suspend fun TestScope.fixture(): Fixture {
+    @Test
+    fun drainsTransactionsBeforeFreeze() = runTest {
+        lateinit var fixture: Fixture
+        var drains = 0
+        var activeDuringDrain = false
+        fixture = fixture(
+            drainTransactions = {
+                drains++
+                // freeze 前なので旧レンジへの書き込みがまだ通る。ここで書いた値も移行対象になる。
+                activeDuringDrain =
+                    fixture.managers.getValue("n1").put(fixture.oldRoute, key(9), byteArrayOf(9)) is RangeResponse.Success<*>
+            },
+        )
+        val values = fixture.insertData()
+
+        RebalanceController(fixture.meta, fixture.migrator)
+            .run("op-drain", listOf(ReplicaMigration(fixture.range.rangeId, "n1", "n3")))
+
+        assertEquals(1, drains)
+        assertTrue(activeDuringDrain)
+        val switched = fixture.meta.snapshot()
+        val newRoute = switched.toRouter().routeWithEpoch(key(1))
+        val leader = fixture.managers.getValue("n2")
+        // insertData の 2 件 + drain 中の書き込み 1 件が移行される
+        assertContentEquals(values[1], read(leader, newRoute, key(1)))
+        assertContentEquals(values[2], read(leader, newRoute, key(2)))
+        assertContentEquals(byteArrayOf(9), read(leader, newRoute, key(9)))
+        assertNull(read(leader, newRoute, key(3)))
+    }
+
+    private suspend fun TestScope.fixture(
+        drainTransactions: suspend () -> Unit = {},
+    ): Fixture {
         val channel = InMemoryRaftRpcChannel()
         val managers = listOf("n1", "n2", "n3").associateWith { nodeId ->
             RaftGroupManager(nodeId, resolver).also { manager -> channel.registerGroupManager(manager) }
@@ -130,6 +163,7 @@ class RangeReplicaMigratorTest {
                 // 新レプリカの先頭をリーダーにする
                 created.getValue(target.replicas.first()).onElectionTimeout()
             },
+            drainTransactions = drainTransactions,
         )
         return Fixture(meta, managers, range, oldRoute, migrator)
     }

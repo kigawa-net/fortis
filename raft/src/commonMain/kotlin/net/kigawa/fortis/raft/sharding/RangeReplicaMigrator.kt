@@ -20,12 +20,17 @@ import net.kigawa.fortis.raft.meta.ReplicaMigrationExecutor
  *
  * [prepareReplica] は新しいメタデータを受け取り、全新レプリカで新しいグループを作る
  * （リーダー選出もここで行う）。既存の split / merge 移行器と同じ責務分担。
+ *
+ * [drainTransactions] は freeze の前に呼ばれる。確定処理中のトランザクションがレンジへ
+ * commit できるうちに片付けるためで、新しい `begin` を止めるのは呼び出し側の責務
+ * （[net.kigawa.fortis.raft.txn.KvTransactionCoordinator.drainForReconfiguration] を渡す）。
  */
 class RangeReplicaMigrator(
     private val managers: Map<String, RaftGroupManager>,
     private val meta: MetaRaft,
     private val prepareReplica: suspend (RangeMetadata) -> Unit,
     private val pageSize: Int = DEFAULT_MIGRATION_PAGE_SIZE,
+    private val drainTransactions: suspend () -> Unit = {},
 ) : ReplicaMigrationExecutor {
     init {
         require(managers.isNotEmpty()) { "at least one node manager is required" }
@@ -52,6 +57,10 @@ class RangeReplicaMigrator(
         val oldRoute = RangeRoute(GroupHandle(range.rangeId.value), range.epoch)
         val target = range.relocated(newReplicas)
         val newRoute = RangeRoute(GroupHandle(target.rangeId.value), target.epoch)
+
+        // 0. 未確定トランザクションの片付け（新しい begin は呼び出し側が止めておく）。
+        //    freeze 後は確定処理中の取引がレンジへ commit できないため、freeze 前に呼ぶ。
+        drainTransactions()
 
         // 1. 旧レプリカを全て freeze し、それ以降の書き込みを止める（冪等）。
         for (nodeId in range.replicas) {
