@@ -93,6 +93,13 @@ leader completeness の必要条件を検査する）。
 UNKNOWN 書き込み/削除の任意効果・pending 読み取り・再送識別子・不正な完了記録・
 seed 固定のランダム履歴と改変した非線形化可能履歴）にある。
 
+`SimCluster` には Put / Read をクライアントとして実行し `HistoryOperation` を
+`clientKvPut` / `clientKvRead` で記録する経路を追加した（`history` で取得）。
+`RaftSimSafetyTest.recordedClientHistoryIsLinearizableUnderFaults` は seed 固定の
+故障シナリオ（分断・回復・クラッシュ再起動、drop/duplicate/delay 混在）で 12 操作を
+記録し、`LinearizabilityChecker` が実装履歴を受理することを検査する。Delete と
+条件付き batch の履歴記録は次のスライスとする。
+
 ## 6. リグレッション方針
 
 - 安全性不変条件の違反は、原因の切り分けに使える最小の反例（seed・ステップ・違反内容）を
@@ -105,7 +112,8 @@ seed 固定のランダム履歴と改変した非線形化可能履歴）にあ
 ## 7. 未実装（次のスライス）
 
 - [x] クライアント視点の履歴を記録し、逐次仕様に対して linearizability を検査する checker（invocation / completion 区間の記録、UNKNOWN は pending として扱う）
-- [ ] `SimCluster` の実際のクライアント操作（読み取りを含む）を履歴として記録し、seed 実行で検査する接続
-- [ ] 非対称分断・timer の偏り・スナップショット境界（#40〜#43）との接続フック
+- [x] `SimCluster` の実際のクライアント操作（Put / Read）を履歴として記録し、seed 実行で検査する接続（Delete・条件付き batch は次スライス）
+- [x] 非対称分断（一方向切断）のシミュレーション
+- [ ] timer の偏り・スナップショット境界（#40〜#43）との接続フック
 - [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査
 - [ ] 反例の自動最小化と成果物（artifact）としての保存

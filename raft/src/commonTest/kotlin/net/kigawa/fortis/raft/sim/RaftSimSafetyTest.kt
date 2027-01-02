@@ -94,6 +94,67 @@ class RaftSimSafetyTest {
     }
 
     /**
+     * クライアント履歴の接続: seed 固定の故障シナリオで Put / Read を記録し、
+     * 実際の Raft 実装が返した履歴が線形化可能であることを検査する。
+     */
+    @Test
+    fun recordedClientHistoryIsLinearizableUnderFaults() = runTest {
+        val cluster = SimCluster(
+            scope = this,
+            nodeIds = listOf("node-1", "node-2", "node-3"),
+            seed = 11L,
+            policy = FaultPolicy(
+                dropProbability = 0.05,
+                duplicateProbability = 0.05,
+                delayedResponseProbability = 0.1,
+            ),
+        )
+        val rng = Random(11L * 17 + 3)
+        var nextValue = 1
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+
+        repeat(12) { step ->
+            when (rng.nextInt(10)) {
+                in 0..2 -> cluster.randomCut()
+                3 -> cluster.heal()
+                4 -> {
+                    val target = cluster.nodes()[rng.nextInt(cluster.nodes().size)].nodeId
+                    cluster.crashAndRestart(target)
+                }
+                else -> {}
+            }
+            val key = "k" + rng.nextInt(1, 3)
+            if (rng.nextBoolean()) {
+                cluster.clientKvPut(key, "v${nextValue++}")
+            } else {
+                cluster.clientKvRead(key)
+            }
+            cluster.advance(SimCluster.HEARTBEAT * 2)
+            cluster.recordApplied()
+            val violations = cluster.checkInvariants()
+            assertTrue(violations.isEmpty(), "step=$step violations=$violations")
+        }
+
+        cluster.healAndSettle()
+        cluster.advance(1.seconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val violations = cluster.checkInvariants()
+        assertTrue(violations.isEmpty(), "final violations=$violations")
+        val coverage = cluster.checkLedgerCoverage()
+        assertTrue(coverage.isEmpty(), "ledger violations=$coverage")
+
+        val history = cluster.history()
+        assertTrue(history.isNotEmpty(), "history must contain recorded operations")
+        val check = LinearizabilityChecker.check(history)
+        assertTrue(check.ok, "history is not linearizable: ${check.violation} history=$history")
+        cluster.stopAll()
+    }
+
+    /**
      * harness 効果の証明 1: 「fsync 前の追記を失う」壊れたディスクを模す。
      * リーダーと分断された多数派パートナだけが知る commit 済みエントリが、
      * 両ノードの喪失（片方は log だけ破壊）で失われたとき、台帳の網羅検査がそれを検出する。

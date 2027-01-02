@@ -59,6 +59,10 @@ class SimCluster(
     private val committedLedger = LinkedHashSet<RaftCommand>()
     private var nextPutValue = 1
 
+    private val clientHistory = mutableListOf<HistoryOperation>()
+    private var historyClock = 0L
+    private var nextRequestId = 1
+
     init {
         require(nodeIds.size >= 3) { "simulation needs at least 3 voters" }
         nodes = nodeIds.associateWith { nodeId ->
@@ -175,15 +179,22 @@ class SimCluster(
     /** 再適用（再起動後の log リプレイ）を冪等に扱う状態機械。 */
     class SimStateMachine : RaftStateMachine {
         private val seen = mutableSetOf<List<Byte>>()
+        private val values = mutableMapOf<String, String>()
 
         /** 初回適用順の適用履歴。再起動後の同一コマンドの再適用は追記しない。 */
         val applied = mutableListOf<RaftCommand>()
 
         override suspend fun apply(command: RaftCommand) {
             val put = command as? RaftCommand.Put
-            if (put != null && !seen.add(put.value.toList())) return
+            if (put != null) {
+                if (!seen.add(put.value.toList())) return
+                values[put.key.decodeToString()] = put.value.decodeToString()
+            }
             applied += command
         }
+
+        /** 線形化読み取り用に、適用済みのキーの値を返す（無ければ null）。 */
+        fun value(key: String): String? = values[key]
     }
 
     fun node(nodeId: String): SimNode = nodes.getValue(nodeId)
@@ -227,6 +238,58 @@ class SimCluster(
             ClientPut(PutOutcome.UNKNOWN, null)
         }
     }
+
+    /**
+     * クライアント履歴（[HistoryOperation]）を記録する Put。値は一意にし、結果が確定できなければ
+     * UNKNOWN（pending）として残す。リーダーがいないときは何も記録しない。
+     */
+    suspend fun clientKvPut(key: String, value: String): HistoryOperation? {
+        val leader = nodes.values.firstOrNull { it.isLeader } ?: return null
+        val requestId = "kv-${nextRequestId++}"
+        val invoke = ++historyClock
+        val operation = KvOperation.Put(key, value)
+        val command = RaftCommand.Put(key.encodeToByteArray(), value.encodeToByteArray())
+        val result = try {
+            leader.runtime.appendCommand(command)
+            settle()
+            recordApplied()
+            if (leader.stateMachine.applied.contains(command)) {
+                KvOperationResult.Ok
+            } else {
+                KvOperationResult.Unknown
+            }
+        } catch (_: Exception) {
+            recordApplied()
+            KvOperationResult.Unknown
+        }
+        val recorded = HistoryOperation(requestId, operation, invoke, ++historyClock, result)
+        clientHistory += recorded
+        return recorded
+    }
+
+    /**
+     * クライアント履歴を記録する線形化可能読み取り。リーダーがいないときは何も記録しない。
+     * リーダー交代などで結果が得られなければ UNKNOWN（pending の読み取り）として残す。
+     */
+    suspend fun clientKvRead(key: String): HistoryOperation? {
+        val leader = nodes.values.firstOrNull { it.isLeader } ?: return null
+        val requestId = "kv-${nextRequestId++}"
+        val invoke = ++historyClock
+        val result = try {
+            val value = leader.runtime.linearizableRead { machine ->
+                (machine as SimStateMachine).value(key)
+            }
+            KvOperationResult.ReadValue(value)
+        } catch (_: Exception) {
+            KvOperationResult.Unknown
+        }
+        val recorded = HistoryOperation(requestId, KvOperation.Read(key), invoke, ++historyClock, result)
+        clientHistory += recorded
+        return recorded
+    }
+
+    /** ここまでに記録したクライアント履歴のコピー。 */
+    fun history(): List<HistoryOperation> = clientHistory.toList()
 
     /** 観測された適用を台帳に追加し、進行の観測を取る。各ステップの末尾で呼ぶ。 */
     fun recordApplied() {
