@@ -68,22 +68,20 @@ class MultiRangeHaServerTest {
                     val storedRight = submitViaLeader(servers, clients, "right", "ha-r1", rightKey)
                     assertNotNull(storedRight.receipt.logIndex)
 
-                    // リーダーでないノードへの書き込みは NOT_LEADER（ヒント付き）。レンジごとに判定される
-                    val rejected = withTimeout(HaTestSupport.AWAIT) {
-                        var observed: KvResponse.Error? = null
-                        while (observed == null || observed.code != KvErrorCode.NOT_LEADER || observed.leaderHint == null) {
+                    // リーダーでないノードへの書き込みは、キーの担当レンジのリーダーへ転送されて確定する
+                    // （Submit のフォロワー受付）。左レンジのフォロワーに送る
+                    val forwarded = withTimeout(HaTestSupport.AWAIT) {
+                        var observed: KvResponse.Stored? = null
+                        while (observed == null) {
                             val leaderNow = HaTestSupport.singleLeader(servers, "left") ?: leftLeader
                             val followerNow = nodeIds.first { it != leaderNow }
-                            observed = submit(clients.getValue(followerNow), followerNow, "ha-l2", leftKey) as? KvResponse.Error
-                            if (observed == null || observed.code != KvErrorCode.NOT_LEADER || observed.leaderHint == null) {
-                                delay(200.milliseconds)
-                                observed = null
-                            }
+                            observed = submit(clients.getValue(followerNow), followerNow, "ha-l2", leftKey) as? KvResponse.Stored
+                            if (observed == null) delay(200.milliseconds)
                         }
-                        assertNotNull(observed.leaderHint)
                         observed
                     }
-                    assertEquals(KvErrorCode.NOT_LEADER, rejected.code)
+                    assertNotNull(forwarded.receipt.logIndex)
+                    assertContentEquals(value, readViaLeader(servers, clients, "left", "ha-g3", leftKey).value)
 
                     // 左レンジのリーダーを落としても、残り 2 ノードで新しいリーダーが選ばれデータは残る
                     val leaderToDrop = HaTestSupport.singleLeader(servers, "left") ?: leftLeader

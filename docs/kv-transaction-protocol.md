@@ -5,7 +5,7 @@
 冪等提出、サーバへの journal グループ配線、ジャーナルと参加レンジのリーダーへの提案転送
 （`ForwardProposal` / `ForwardParticipantProposal`、1 ホップ）、トランザクション計の `/metrics` 配線
 （`fortis_raft_txn_*`、ノード単位）までを実装した。
-`Submit` のフォロワー受付は未実装。`TxnStatus` は実装済み（要求 kind 7、11 節）。
+`SubmitTxn` とレンジ内 `Submit` のフォロワー受付は実装済み。`TxnStatus` は実装済み（要求 kind 7、11 節）。
 
 対象: #24 の残件「レンジを跨ぐ一括更新」。現在の KV サーバは、レンジを跨ぐ
 `Submit`（条件付き batch）を `INVALID_ARGUMENT` で拒否する
@@ -138,7 +138,7 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
    全レンジのリーダーでないノードは `NOT_LEADER` / `UNAVAILABLE` を返す
 2. **slice 2**: `ForwardProposal` / `ForwardParticipantProposal` フレームと転送経路（案 2）。
    クライアント提案のフォロワー受付と、ジャーナルリーダーから参加レンジリーダーへの参加者提案転送
-   （KV API のフォロワー受付は未実装）
+   （レンジ内 `Submit` のフォロワー受付も `ForwardingKvService` で実装済み）
 3. **slice 3**: メトリクス配線（実装済み）、`TxnStatus`（実装済み）、docs
 
 未決（この doc で決めないこと）: 跨レンジ分岐（方式 C）、対話セッション、
@@ -171,7 +171,13 @@ slice 2 で実装済み:
     `SubmitTxn` は、既知のジャーナルリーダーへ 1 ホップで転送され、転送先ノードの KV サービス
     （メトリクス・要求ログ込み）が処理する。転送先がさらに転送することはない。転送の受け口は
     `RaftGroupManager.forwardSink`、送信側は `MultiGroupKvService` の `forwardSubmitTxn`。
-    転送が無い構成（ピアなし・単一レンジ・テスト）では従来どおり `NOT_LEADER`（ヒント付き）
+    転送が無い構成（ピアなし・単一ノード）では従来どおり `NOT_LEADER`（ヒント付き）
+  - レンジ内 `Submit` のフォロワー受付: `ForwardingKvService` がローカルの応答 `NOT_LEADER`
+    （リーダーヒント付き）を、そのキーの担当レンジのリーダーへの 1 ホップ転送に置き換える。
+    単一レンジ `default`（従来のグループなしピア RPC）と複数レンジ（グループ付きピア RPC）の
+    両方で動く。転送された要求は `handleForwarded` で処理し再転送しない。読み取り
+    （`GetWithRevision` / `Lookup` / `Scan`）は転送せず、従来どおり `NOT_LEADER`（ヒント付き）を返す。
+    転送中のタイムアウト・例外は `OutcomeUnknown` に写像し、同じ requestId の再送に任せる
   - 参加者提案: ピア RPC に `RaftRpcMessage.ForwardParticipantProposal /
     ForwardParticipantProposalResult`（type 14 / 15、`ConditionalBatchCodec` で参加者 batch を内包）を
     追加。ジャーナルリーダーのコーディネーターは、自分がリーダーでない参加レンジの

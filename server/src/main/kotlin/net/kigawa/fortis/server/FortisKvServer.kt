@@ -27,6 +27,7 @@ import net.kigawa.fortis.raft.MerkleKvStateMachine
 import net.kigawa.fortis.raft.RaftStateMachine
 import net.kigawa.fortis.raft.StorageEngineStateMachine
 import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
+import net.kigawa.fortis.raft.kv.ForwardingKvService
 import net.kigawa.fortis.raft.kv.KvErrorCode
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
@@ -365,23 +366,7 @@ class FortisKvServer private constructor(
                     )
                 }
 
-                if (peerChannel != null) {
-                    peerServer = if (legacyLayout) {
-                        NettyQuicRaftRpcServer(
-                            RaftPeerAddress(config.peerHost, config.peerPort),
-                            RaftRpcHandler(groups.getValue(ServerConfig.DEFAULT_RANGE_ID)),
-                            tlsConfig,
-                        )
-                    } else {
-                        NettyQuicRaftRpcServer.forGroups(
-                            RaftPeerAddress(config.peerHost, config.peerPort),
-                            manager,
-                            tlsConfig,
-                        )
-                    }
-                    peerServer.start()
-                }
-
+                // ピア RPC サーバは転送の受け口（served）を組み立てた後に起動する
                 val router = MultiRaftRouter.fromMetadata(ranges.map { RangeMetadata(it) })
                 val rangeScan: KvService = if (ServerConfig.isMvcc(config.valueEngine)) {
                     MultiRangeKvService(manager, router, config.allowedPrincipals)
@@ -472,19 +457,57 @@ class FortisKvServer private constructor(
                     MultiGroupKvService(router, services, rangeScan, config.allowedPrincipals, transactions, forwardSubmitTxn)
                     // 転送を受けたノードは、自分の KV サービスとして処理する（served は下で差し替える）
                 }
+                // フォロワーに届いた単一レンジの Submit は、応答のリーダーヒントが指すノードへ
+                // 1 ホップ転送する（docs/kv-transaction-protocol.md 5 節 案 2）
+                val forwardSubmit: (suspend (String, String, KvRequest.Submit) -> KvResponse)? =
+                    if (peerChannel == null) {
+                        null
+                    } else {
+                        val channel = peerChannel
+                        suspend fun forward(nodeId: String, principal: String, request: KvRequest.Submit): KvResponse {
+                            if (nodeId == config.nodeId) {
+                                return KvResponse.Error(KvErrorCode.NOT_LEADER, "range leader hint points to this node")
+                            }
+                            val transport = if (legacyLayout) {
+                                RpcRaftTransport(channel)
+                            } else {
+                                // 複数レンジでは、キーの担当レンジのグループ付きピア RPC で送る
+                                val rangeId = if (ranges.size == 1) {
+                                    ranges.single().rangeId
+                                } else {
+                                    val key = request.batch.conditions.firstOrNull()?.key
+                                        ?: request.batch.mutations.first().key
+                                    router.rangeIdOf(key)
+                                }
+                                RpcRaftTransport.forGroup(rangeId, channel)
+                            }
+                            return try {
+                                transport.forwardProposal(nodeId, config.nodeId, principal, request)
+                            } catch (cause: TimeoutCancellationException) {
+                                // 転送先で処理が進んだか分からないため、結果不明として同じ要求の再送に任せる
+                                KvResponse.OutcomeUnknown
+                            } catch (cause: CancellationException) {
+                                throw cause
+                            } catch (cause: Exception) {
+                                KvResponse.OutcomeUnknown
+                            }
+                        }
+                        ::forward
+                    }
+                val forwarding = ForwardingKvService(service, config.nodeId, forwardSubmit)
                 // KV API の要求数を種別と応答の型で数えてから処理へ回す。
                 // 転送された要求（handleForwarded）も同じ集計対象なので、1 ホップ制限を保持する
                 val counted: KvService = object : KvService {
                     override suspend fun handle(principal: String, request: KvRequest): KvResponse {
                         val began = System.nanoTime()
-                        val response = service.handle(principal, request)
+                        val response = forwarding.handle(principal, request)
                         serverMetrics.countRequest(request, response, System.nanoTime() - began)
                         return response
                     }
 
                     override suspend fun handleForwarded(principal: String, request: KvRequest): KvResponse {
                         val began = System.nanoTime()
-                        val response = service.handleForwarded(principal, request)
+                        val response = forwarding.handleForwarded(principal, request)
                         serverMetrics.countRequest(request, response, System.nanoTime() - began)
                         return response
                     }
@@ -496,20 +519,35 @@ class FortisKvServer private constructor(
                 } else {
                     counted
                 }
-                if (!legacyLayout && ranges.size > 1) {
-                    // フォロワーから転送された提案は、このノードの KV サービス（メトリクス・要求ログ込み）で
-                    // handleForwarded として処理する。転送済みの要求が再転送されないよう 1 ホップ制限を効かせる
-                    manager.forwardSink = { principal, request ->
-                        try {
-                            served.handleForwarded(principal, request)
-                        } catch (cause: IllegalArgumentException) {
-                            KvResponse.Error(KvErrorCode.INVALID_ARGUMENT, cause.message ?: "invalid forwarded request")
-                        } catch (cause: CancellationException) {
-                            throw cause
-                        } catch (cause: Exception) {
-                            KvResponse.Error(KvErrorCode.INTERNAL, cause.message ?: "forwarded request failed")
-                        }
+                // フォロワーから転送された提案は、このノードの KV サービス（メトリクス・要求ログ込み）で
+                // handleForwarded として処理する。転送済みの要求が再転送されないよう 1 ホップ制限を効かせる
+                suspend fun handleForwarded(principal: String, request: KvRequest): KvResponse = try {
+                    served.handleForwarded(principal, request)
+                } catch (cause: IllegalArgumentException) {
+                    KvResponse.Error(KvErrorCode.INVALID_ARGUMENT, cause.message ?: "invalid forwarded request")
+                } catch (cause: CancellationException) {
+                    throw cause
+                } catch (cause: Exception) {
+                    KvResponse.Error(KvErrorCode.INTERNAL, cause.message ?: "forwarded request failed")
+                }
+                if (!legacyLayout) {
+                    manager.forwardSink = ::handleForwarded
+                }
+                if (peerChannel != null) {
+                    peerServer = if (legacyLayout) {
+                        NettyQuicRaftRpcServer(
+                            RaftPeerAddress(config.peerHost, config.peerPort),
+                            RaftRpcHandler(groups.getValue(ServerConfig.DEFAULT_RANGE_ID), ::handleForwarded),
+                            tlsConfig,
+                        )
+                    } else {
+                        NettyQuicRaftRpcServer.forGroups(
+                            RaftPeerAddress(config.peerHost, config.peerPort),
+                            manager,
+                            tlsConfig,
+                        )
                     }
+                    peerServer.start()
                 }
                 val kvServer = NettyQuicKvServer(
                     RaftPeerAddress(config.kvHost, config.kvPort),

@@ -92,6 +92,9 @@ fence の前に `drainForReconfiguration()` を実行できるようにした（
 フォロワーへの跨レンジ `SubmitTxn` がクライアント提案転送と参加者提案転送を経由して確定し、
 再送・読み取り・`TxnStatus` が揃うことを実 QUIC の HA テストで確認した
 （`MultiRangeHaServerTest.crossRangeSubmitTxnCommitsWithDistributedLeaders`）。
+レンジ内 `Submit` のフォロワー受付も実装した（`ForwardingKvService` がリーダーヒントで 1 ホップ転送し、
+単一レンジの従来 RPC と複数レンジのグループ付き RPC の両方に対応。転送された要求は再転送しない）。
+読み取り（`GetWithRevision` / `Lookup` / `Scan`）は引き続き `NOT_LEADER`（ヒント付き）で拒否する。
 残件は split / merge / 再配置経路への実際の配線（呼び出し側での
 drain コールバックの接続）、トランザクション間の並列確定、参加者受付記録の GC/retention。詳細は
 [kv-transaction-protocol.md](kv-transaction-protocol.md) 11 節。

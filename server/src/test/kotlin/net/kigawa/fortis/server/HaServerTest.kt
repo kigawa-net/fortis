@@ -12,7 +12,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.kv.KvConditionalBatch
-import net.kigawa.fortis.raft.kv.KvErrorCode
 import net.kigawa.fortis.raft.kv.KvNodeResolver
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
@@ -89,32 +88,39 @@ class HaServerTest {
                         }
                         assertNotNull(stored.receipt.logIndex)
 
-                        // フォロワーへの書き込みは NOT_LEADER（ヒント付き）。
-                        // リーダーが揺れても NOT_LEADER が観測できるまで現在のリーダーを
-                        // 取り直してリトライする。
-                        val rejected = withTimeout(HaTestSupport.AWAIT) {
-                            var observed: KvResponse.Error? = null
-                            while (observed == null || observed.code != KvErrorCode.NOT_LEADER ||
-                                observed.leaderHint == null
-                            ) {
+                        // フォロワーへの書き込みは、リーダーへ 1 ホップ転送されて確定する
+                        // （Submit のフォロワー受付）。リーダーが揺れても Stored が得られるまで
+                        // 現在のフォロワーを取り直して同じ requestId でリトライする。
+                        val forwarded = withTimeout(HaTestSupport.AWAIT) {
+                            var observed: KvResponse.Stored? = null
+                            while (observed == null) {
                                 val leaderNow = currentLeader(servers, leaderId)
                                 val followerNow = nodeIds.first { it != leaderNow }
                                 observed =
                                     clients.getValue(followerNow).call(
                                         followerNow,
                                         KvRequest.Submit("ha-s2", batch()),
-                                    ) as? KvResponse.Error
-                                if (observed == null || observed.code != KvErrorCode.NOT_LEADER ||
-                                    observed.leaderHint == null
-                                ) {
-                                    delay(200.milliseconds)
-                                    observed = null
-                                }
+                                    ) as? KvResponse.Stored
+                                if (observed == null) delay(200.milliseconds)
                             }
-                            assertNotNull(observed.leaderHint)
                             observed
                         }
-                        assertEquals(KvErrorCode.NOT_LEADER, rejected.code)
+                        assertNotNull(forwarded.receipt.logIndex)
+
+                        // 転送された書き込みもリーダーに適用されている（読み取りはリーダーで確認）
+                        val forwardedRead = withTimeout(HaTestSupport.AWAIT) {
+                            var observed: KvResponse.Value? = null
+                            while (observed == null) {
+                                val leaderNow = currentLeader(servers, leaderId)
+                                observed = clients.getValue(leaderNow).call(
+                                    leaderNow,
+                                    KvRequest.GetWithRevision("ha-g2", key),
+                                ) as? KvResponse.Value
+                                if (observed == null) delay(200.milliseconds)
+                            }
+                            observed
+                        }
+                        assertContentEquals(value, forwardedRead.value)
 
                         // リーダーを落としても、残り 2 ノードで新しいリーダーが選ばれる
                         clients.getValue(leaderId).close()
