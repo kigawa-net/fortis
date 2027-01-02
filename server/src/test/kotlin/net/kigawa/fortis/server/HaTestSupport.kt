@@ -42,9 +42,17 @@ internal object HaTestSupport {
         }
     }
 
-    /** 各ノードのレンジ別リーダー状態（タイムアウト時の診断用）。 */
-    fun describe(servers: Map<String, FortisKvServer>): String = servers.entries.joinToString(" ") { (nodeId, server) ->
-        val leaders = server.rangeIds.associateWith { runCatching { server.isLeader(it) }.getOrDefault(false) }
-        "$nodeId=$leaders"
+    /** 各ノードのレンジ別の Raft 状態（タイムアウト時の診断用）。 */
+    suspend fun describe(servers: Map<String, FortisKvServer>): String {
+        val parts = mutableListOf<String>()
+        for ((nodeId, server) in servers) {
+            val ranges = mutableListOf<String>()
+            for (rangeId in server.rangeIds) {
+                ranges += runCatching { server.rangeDiagnostics(rangeId) }
+                    .getOrElse { "$rangeId:error=${it::class.simpleName}" }
+            }
+            parts += "$nodeId={${ranges.joinToString(";")}}"
+        }
+        return parts.joinToString(" ")
     }
 }

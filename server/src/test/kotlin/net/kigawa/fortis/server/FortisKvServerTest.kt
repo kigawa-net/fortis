@@ -57,6 +57,9 @@ class FortisKvServerTest {
                 assertEquals(stored.receipt.logIndex, read.revision)
                 assertEquals(200, status(first.healthPort, "/health"))
                 assertEquals(200, status(first.healthPort, "/ready"))
+                val diagnostics = first.rangeDiagnostics(first.rangeIds.single())
+                assertTrue(diagnostics.contains("role=leader"), diagnostics)
+                assertTrue(diagnostics.contains("term="), diagnostics)
             } finally {
                 client.close()
             }

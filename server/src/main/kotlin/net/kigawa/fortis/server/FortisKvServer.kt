@@ -35,6 +35,8 @@ import net.kigawa.fortis.raft.kv.MultiGroupKvService
 import net.kigawa.fortis.raft.kv.MultiRangeKvService
 import net.kigawa.fortis.raft.kv.NettyQuicKvServer
 import net.kigawa.fortis.raft.kv.SingleGroupKvService
+import net.kigawa.fortis.raft.candidate.CandidateNode
+import net.kigawa.fortis.raft.follower.FollowerNode
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.logging.LogLevel
 import net.kigawa.fortis.raft.logging.RaftLogger
@@ -132,6 +134,28 @@ class FortisKvServer private constructor(
 
     /** 指定レンジでリーダーなら true。停止後は false。 */
     fun isLeader(rangeId: String): Boolean = !closed && groups.getValue(rangeId).currentNode is LeaderNode
+
+    /**
+     * テストのタイムアウト診断用に、指定レンジの Raft 進行状態を 1 行で返す。
+     * 状態ロックを取らずに読むため、厳密なスナップショットではない。
+     */
+    internal suspend fun rangeDiagnostics(rangeId: String): String {
+        val runtime = groups[rangeId] ?: return "$rangeId:missing"
+        val node = runtime.currentNode
+        val role = when (node) {
+            is LeaderNode -> "leader"
+            is CandidateNode -> "candidate"
+            is FollowerNode -> "follower"
+            else -> "other"
+        }
+        val persistent = node.persistentState
+        val volatile = node.volatileState
+        val lastIndex = node.log.lastIndex()
+        return "$rangeId:role=$role,term=${persistent.currentTerm}," +
+            "votedFor=${persistent.votedFor ?: "-"}," +
+            "commit=${volatile.commitIndex},applied=${volatile.lastApplied}," +
+            "lastLog=$lastIndex,lastLogTerm=${node.log.termAt(lastIndex) ?: 0}"
+    }
 
     /**
      * `GET /metrics` と同じ本文（Prometheus text 形式）。
