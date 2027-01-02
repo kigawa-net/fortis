@@ -58,6 +58,11 @@ class SimCluster(
     nodeIds: List<String>,
     seed: Long = 0L,
     policy: FaultPolicy = FaultPolicy(),
+    /**
+     * ノードごとに選挙タイムアウトの基準値へ加える偏り（ms、既定 0）。非負のみ。
+     * 値が大きいノードほど選挙を起こしにくく、小さいノードがリーダーになりやすい。
+     */
+    timerSkewMs: Map<String, Long> = emptyMap(),
 ) {
     private val network = SimNetwork(nodeIds.toSet())
     private val local = LocalRaftTransport()
@@ -74,6 +79,8 @@ class SimCluster(
 
     init {
         require(nodeIds.size >= 3) { "simulation needs at least 3 voters" }
+        require(timerSkewMs.keys.all { it in nodeIds }) { "timerSkewMs has unknown node: $timerSkewMs" }
+        require(timerSkewMs.values.all { it >= 0L }) { "timerSkewMs must be non-negative: $timerSkewMs" }
         nodes = nodeIds.associateWith { nodeId ->
             SimNode(
                 scope = scope,
@@ -84,6 +91,7 @@ class SimCluster(
                 network = network,
                 local = local,
                 policy = policy,
+                timerSkewMs = timerSkewMs[nodeId] ?: 0L,
             )
         }
     }
@@ -97,6 +105,7 @@ class SimCluster(
         network: SimNetwork,
         private val local: LocalRaftTransport,
         policy: FaultPolicy,
+        timerSkewMs: Long = 0L,
     ) {
         val transport = FaultyTransport(nodeId, network, local, seed, policy)
         val log = MemoryRaftLog()
@@ -106,7 +115,7 @@ class SimCluster(
         var volatileState = RaftVolatileState()
             private set
         private val electionRandom = Random(seed)
-        private val electionTimeoutBaseMs = 150L + nodeIndex * 40L
+        private val electionTimeoutBaseMs = 150L + nodeIndex * 40L + timerSkewMs
 
         /** 再起動のたびに 1 進める。進行の単調性は同一 generation 内でのみ検証する。 */
         var generation = 0

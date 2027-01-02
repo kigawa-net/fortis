@@ -21,6 +21,9 @@ Raft 単一グループの安全性と KV の正しさを、実ネットワー�
   `TestScope` に揃えており、readIndex の確認 RPC が実スレッドで動いて仮想時間と競合しない
 - `pause()` / `resume()` でフォロワーやリーダーを一時停止・再開できる（状態とログは保持し、
   タイマ・RPC・クライアント操作からだけ外す）
+- `SimCluster(..., timerSkewMs = mapOf(nodeId to ms))` でノードごとに選挙タイムアウトの基準値を
+  ずらせる（非負。大きいノードほど選挙を起こしにくい）。偏りを与えても安全性不変条件と
+  収束検査は同じように適用できる
 - クラッシュ再起動は `crashAndRestart()` で行う。揮発状態（commitIndex / lastApplied）は失われ、
   durable な term / vote と log は残る。再起動のたびに generation が進む
 
@@ -65,6 +68,9 @@ leader completeness の必要条件を検査する）。
   残りの多数派が新リーダーを選び、回復後に台帳へ収束する
 - 1 実行は仮想時間で完結し wall clock の sleep がない。CI での実行時間は既存の
   `RaftNetworkPartitionTest` と同程度（数秒）に収まる
+- 選挙タイムアウトの偏り（`timerSkewSteersElectionAndPreservesSafety`）も検証する:
+  大きな偏りを入れたノードは他ノードが生きている間は初期選挙で勝たず、偏り + 故障混在でも
+  不変条件・台帳網羅が保たれる
 - seed の追加は `RaftSimSafetyTest` のループ範囲を広げるだけでよい。CI の実行時間上限を
   守るため、seed 数の大幅な増加は別 PR で段階的に行う
 
@@ -126,6 +132,6 @@ seed 固定のランダム履歴と改変した非線形化可能履歴）にあ
 - [x] クライアント視点の履歴を記録し、逐次仕様に対して linearizability を検査する checker（invocation / completion 区間の記録、UNKNOWN は pending として扱う）
 - [x] `SimCluster` の実際のクライアント操作（Put / Delete / Read）を履歴として記録し、seed 実行で検査する接続（条件付き batch は次スライス）
 - [x] 非対称分断（一方向切断）とフォロワー / リーダーの一時停止・再開のシミュレーション
-- [ ] timer の偏り・スナップショット境界（#40〜#43）との接続フック
+- [ ] timer の偏り・スナップショット境界（#40〜#43）との接続フック（timer の偏りは `timerSkewMs` として実装済み。スナップショット境界は未実装）
 - [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査（単一キー `Absent` の `PutIfAbsent` と retry の冪等性は実装済み。複数キーと `RevisionEquals` 条件が残り）
 - [ ] 反例の自動最小化と成果物（artifact）としての保存

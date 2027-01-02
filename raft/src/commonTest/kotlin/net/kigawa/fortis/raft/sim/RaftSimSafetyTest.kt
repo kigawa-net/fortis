@@ -95,6 +95,41 @@ class RaftSimSafetyTest {
     }
 
     /**
+     * 選挙タイムアウトの偏り: 大きな偏りを入れたノードは他ノードが応答できる間は
+     * リーダーになりにくく、偏りがある状態でも故障混在の安全性不変条件と収束を保つ。
+     */
+    @Test
+    fun timerSkewSteersElectionAndPreservesSafety() = runTest {
+        val cluster = SimCluster(
+            scope = this,
+            nodeIds = listOf("node-1", "node-2", "node-3"),
+            timerSkewMs = mapOf("node-1" to 2000L),
+        )
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+        val leader = cluster.nodes().single { it.isLeader }
+        assertTrue(leader.nodeId != "node-1", "heavily skewed node must not win the initial election")
+        assertEquals(PutOutcome.COMMITTED, cluster.clientPut().outcome)
+        assertTrue(cluster.checkInvariants().isEmpty(), "violations: ${cluster.checkInvariants()}")
+        cluster.stopAll()
+
+        val skewed = SimCluster(
+            scope = this,
+            nodeIds = listOf("node-1", "node-2", "node-3"),
+            seed = 7L,
+            policy = FaultPolicy(
+                dropProbability = 0.08,
+                duplicateProbability = 0.08,
+                delayedResponseProbability = 0.2,
+            ),
+            timerSkewMs = mapOf("node-1" to 1200L, "node-3" to 600L),
+        )
+        runFaultScenario(skewed, seed = 7L, steps = 10)
+    }
+
+    /**
      * クライアント履歴の接続: seed 固定の故障シナリオで Put / Read を記録し、
      * 実際の Raft 実装が返した履歴が線形化可能であることを検査する。
      */
