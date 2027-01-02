@@ -111,6 +111,8 @@ probe ポートは認証しません。メトリクスに載るのは term・ind
 - **writer ロック。** 起動時に `FORTIS_DATA_DIR` で `JvmExclusiveFileOwner` を取り、取れるまで
   WAL / ログを開きません。別プロセスが保持している場合は
   `Another durable writer owns replica directory: ...` で失敗します。
+  ロック取得直後、WAL / ログを開く前に `verifyDirectorySyncSupport()` でディレクトリ flush の対応を
+  確認し、非対応環境では `Directory sync is not supported for ...` で失敗します（[io-durability.md](io-durability.md) 3 節）。
   クローズ（SIGTERM / SIGINT）でロックを解放します。
 - **複数レンジ（`FORTIS_RANGES`）。** レンジごとに独立した Raft Group（ログ・永続状態・スナップショット・
   状態機械・選挙）を起動し、ピア RPC は 1 つの QUIC サーバ上でグループ ID 付きのフレームに多重化する。

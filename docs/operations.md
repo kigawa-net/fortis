@@ -60,6 +60,7 @@ probe ポートは認証しない。kubelet と Prometheus が届く範囲にだ
 | `FORTIS_HEARTBEAT_INTERVAL_MS must be less than FORTIS_ELECTION_TIMEOUT_MIN_MS` | タイマー設定の矛盾 |
 | `Another durable writer owns replica directory: ...` | 別プロセスが同じ `FORTIS_DATA_DIR` を掴んでいる（前の Pod が残っているなど）。ロックはプロセス終了で解放される |
 | `Replica data root must be an existing non-symlink directory` | `FORTIS_DATA_DIR` がシンボリックリンク。実ディレクトリを渡す |
+| `Directory sync is not supported for ...` | この JDK / OS / FS はディレクトリ flush 非対応（fail closed）。ローカル FS と対応 JDK を使う（[io-durability.md](io-durability.md) 3 節） |
 | `could not read X.509 certificates` / `must contain a PKCS#8 "BEGIN PRIVATE KEY" block` | 証明書か秘密鍵の形式（7 節） |
 | クライアント側で証明書エラー | サーバ証明書の SAN `fortis://raft/<nodeId>` と `FORTIS_NODE_ID` が一致していない。クライアントは接続先 nodeId と SAN を照合する |
 
