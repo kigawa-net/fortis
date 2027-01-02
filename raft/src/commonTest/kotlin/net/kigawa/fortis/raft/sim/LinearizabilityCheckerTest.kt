@@ -154,6 +154,52 @@ class LinearizabilityCheckerTest {
         }
     }
 
+    @Test
+    fun putIfAbsentConditionAndRetryAreChecked() {
+        val linearizable = listOf(
+            op("p1", KvOperation.Put("k", "v1"), 0, 2, KvOperationResult.Ok),
+            op("c1", KvOperation.PutIfAbsent("k", "v2"), 3, 5, KvOperationResult.ConditionFailed),
+            op("r1", KvOperation.Read("k"), 6, 7, KvOperationResult.ReadValue("v1")),
+            op("d1", KvOperation.Delete("k"), 8, 9, KvOperationResult.Ok),
+            op("c2", KvOperation.PutIfAbsent("k", "v3"), 10, 12, KvOperationResult.Ok),
+            op("r2", KvOperation.Read("k"), 13, 14, KvOperationResult.ReadValue("v3")),
+        )
+        assertTrue(LinearizabilityChecker.check(linearizable).ok)
+
+        val impossibleSuccess = listOf(
+            op("p1", KvOperation.Put("k", "v1"), 0, 2, KvOperationResult.Ok),
+            op("c1", KvOperation.PutIfAbsent("k", "v2"), 3, 5, KvOperationResult.Ok),
+        )
+        assertFalse(LinearizabilityChecker.check(impossibleSuccess).ok)
+
+        val impossibleFailure = listOf(
+            op("c1", KvOperation.PutIfAbsent("k", "v2"), 0, 2, KvOperationResult.ConditionFailed),
+        )
+        assertFalse(LinearizabilityChecker.check(impossibleFailure).ok)
+
+        val unknownMayOrMayNotApply = listOf(
+            op("c1", KvOperation.PutIfAbsent("k", "v2"), 0, 2, KvOperationResult.Unknown),
+        )
+        assertTrue(
+            LinearizabilityChecker.check(
+                unknownMayOrMayNotApply + op("r1", KvOperation.Read("k"), 3, 4, KvOperationResult.ReadValue("v2")),
+            ).ok,
+        )
+        assertTrue(
+            LinearizabilityChecker.check(
+                unknownMayOrMayNotApply + op("r1", KvOperation.Read("k"), 3, 4, KvOperationResult.ReadValue(null)),
+            ).ok,
+        )
+
+        // 同じ requestId の再送は 1 つの論理操作として扱う（2 回目の Ok は条件不一致にならない）。
+        val retried = listOf(
+            op("c1", KvOperation.PutIfAbsent("k", "v2"), 0, 2, KvOperationResult.Ok),
+            op("c1", KvOperation.PutIfAbsent("k", "v2"), 3, 5, KvOperationResult.Ok),
+            op("r1", KvOperation.Read("k"), 6, 7, KvOperationResult.ReadValue("v2")),
+        )
+        assertTrue(LinearizabilityChecker.check(retried).ok)
+    }
+
     private fun generateHistory(seed: Long): List<HistoryOperation> {
         val random = Random(seed)
         val state = mutableMapOf<String, String>()
@@ -161,9 +207,10 @@ class LinearizabilityCheckerTest {
         var point = 100L
         repeat(8) { index ->
             val key = "k" + random.nextInt(1, 3)
-            val operation = when (random.nextInt(3)) {
+            val operation = when (random.nextInt(4)) {
                 0 -> KvOperation.Put(key, "v$index")
                 1 -> KvOperation.Delete(key)
+                2 -> KvOperation.PutIfAbsent(key, "v$index")
                 else -> KvOperation.Read(key)
             }
             val result = when (operation) {
@@ -174,6 +221,14 @@ class LinearizabilityCheckerTest {
                 is KvOperation.Delete -> {
                     state.remove(key)
                     KvOperationResult.Ok
+                }
+                is KvOperation.PutIfAbsent -> {
+                    if (state[key] == null) {
+                        state[key] = operation.value
+                        KvOperationResult.Ok
+                    } else {
+                        KvOperationResult.ConditionFailed
+                    }
                 }
                 is KvOperation.Read -> KvOperationResult.ReadValue(state[key])
             }

@@ -2,6 +2,7 @@ package net.kigawa.fortis.raft.sim
 
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
+import net.kigawa.fortis.raft.RaftCommand
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -128,14 +129,15 @@ class RaftSimSafetyTest {
                 else -> {}
             }
             val key = "k" + rng.nextInt(1, 3)
-            when (rng.nextInt(3)) {
+            when (rng.nextInt(4)) {
                 0 -> cluster.clientKvPut(key, "v${nextValue++}")
                 1 -> cluster.clientKvRead(key)
-                else -> if (deletedKeys.add(key)) {
+                2 -> if (deletedKeys.add(key)) {
                     cluster.clientKvDelete(key)
                 } else {
                     cluster.clientKvRead(key)
                 }
+                else -> cluster.clientKvPutIfAbsent(key, "v${nextValue++}")
             }
             cluster.advance(SimCluster.HEARTBEAT * 2)
             cluster.recordApplied()
@@ -156,6 +158,53 @@ class RaftSimSafetyTest {
         assertTrue(history.isNotEmpty(), "history must contain recorded operations")
         val check = LinearizabilityChecker.check(history)
         assertTrue(check.ok, "history is not linearizable: ${check.violation} history=$history")
+        cluster.stopAll()
+    }
+
+    /**
+     * 条件付き batch の履歴と冪等再送: 不在時の PutIfAbsent は適用され、存在時は
+     * ConditionFailed になる。同じ requestId の再送は再適用せず同じ結果を返し、
+     * 1 度目の呼び出しと再送をまとめた履歴も線形化可能である。
+     */
+    @Test
+    fun conditionalBatchHistoryAndRetryIdempotencyAreChecked() = runTest {
+        val cluster = SimCluster(this, listOf("node-1", "node-2", "node-3"))
+        cluster.start()
+        cluster.advance(400.milliseconds)
+        cluster.settle()
+        cluster.recordApplied()
+
+        assertEquals(KvOperationResult.Ok, cluster.clientKvPut("cond-k", "v1")?.result)
+        assertEquals(
+            KvOperationResult.ConditionFailed,
+            cluster.clientKvPutIfAbsent("cond-k", "v2")?.result,
+        )
+        assertEquals(KvOperationResult.ReadValue("v1"), cluster.clientKvRead("cond-k")?.result)
+        assertEquals(KvOperationResult.Ok, cluster.clientKvDelete("cond-k")?.result)
+
+        assertEquals(
+            KvOperationResult.Ok,
+            cluster.clientKvPutIfAbsent("cond-k", "v3", requestId = "batch-retry")?.result,
+        )
+        val appliedBefore = cluster.nodes().sumOf { node ->
+            node.stateMachine.applied.count { it is RaftCommand.ConditionalBatch }
+        }
+        assertEquals(
+            KvOperationResult.Ok,
+            cluster.clientKvPutIfAbsent("cond-k", "v3", requestId = "batch-retry")?.result,
+        )
+        val appliedAfter = cluster.nodes().sumOf { node ->
+            node.stateMachine.applied.count { it is RaftCommand.ConditionalBatch }
+        }
+        assertEquals(appliedBefore, appliedAfter, "retry must not re-apply the conditional batch")
+        assertEquals(KvOperationResult.ReadValue("v3"), cluster.clientKvRead("cond-k")?.result)
+
+        val history = cluster.history()
+        val check = LinearizabilityChecker.check(history)
+        assertTrue(check.ok, "history is not linearizable: ${check.violation} history=$history")
+        assertTrue(cluster.checkInvariants().isEmpty(), "violations: ${cluster.checkInvariants()}")
+        cluster.healAndSettle()
+        assertTrue(cluster.checkLedgerCoverage().isEmpty(), "ledger violations=${cluster.checkLedgerCoverage()}")
         cluster.stopAll()
     }
 

@@ -70,8 +70,8 @@ leader completeness の必要条件を検査する）。
 
 ## 5. クライアント履歴の線形化検査（`LinearizabilityChecker`）
 
-`raft/.../sim/LinearizabilityChecker.kt` に、Put / Delete / Read の単一キー KV 逐次仕様
-（初期値は存在しない）に対する線形化チェッカーを追加した（#57 の受け入れ条件 3）。
+`raft/.../sim/LinearizabilityChecker.kt` に、Put / Delete / PutIfAbsent / Read の単一キー
+KV 逐次仕様（初期値は存在しない）に対する線形化チェッカーを追加した（#57 の受け入れ条件 3）。
 
 - 履歴は `HistoryOperation(requestId, operation, invoke, complete, result)` の列で表す。
   `invoke` は呼び出し時刻、`complete` は応答時刻（仮想時間の論理 tick）。
@@ -87,7 +87,11 @@ leader completeness の必要条件を検査する）。
   無視する。そのため UNKNOWN の書き込みがあっても、後続の読み取りが旧値でも新値でも
   整合する場合は線形化可能と判定される
 - `requestId` は #44 の冪等再送と同じ安定した要求識別子。同じ `requestId` の試行は同じ操作で、
-  完了した `result` が一致しなければならない（不一致は違反として返す）
+  完了した `result` が一致しなければならない（不一致は違反として返す）。同じ `requestId` の
+  複数試行は 1 つの論理操作にまとめ、最初の呼び出しから最初の完了応答までの区間で線形化点を探す
+- `PutIfAbsent` はキーが不在（削除済みを含む）のときだけ書き込み、成功なら `Ok`、キーが
+  存在すると `ConditionFailed` を返す単一キー条件付き batch（#44 の `KvCondition.Absent` +
+  `KvMutation.Put`）のモデル。UNKNOWN は条件の成立次第で適用・条件不一致の両方を探索する
 - 結果は `LinearizabilityCheck(linearization, violation)`。成功時は `requestId` の
   線形化順を返し、失敗時は探索の対象履歴を含む違反理由を返す。履歴が大きいと探索が
   指数的になるため、CI では小さなトレース（テストでは 8 操作 × seed 1〜5）に限定する
@@ -96,13 +100,17 @@ leader completeness の必要条件を検査する）。
 UNKNOWN 書き込み/削除の任意効果・pending 読み取り・再送識別子・不正な完了記録・
 seed 固定のランダム履歴と改変した非線形化可能履歴）にある。
 
-`SimCluster` には Put / Delete / Read をクライアントとして実行し `HistoryOperation` を
-`clientKvPut` / `clientKvDelete` / `clientKvRead` で記録する経路を追加した（`history` で取得）。
-`RaftSimSafetyTest.recordedClientHistoryIsLinearizableUnderFaults` は seed 固定の
-故障シナリオ（分断・回復・クラッシュ再起動、drop/duplicate/delay 混在）で 12 操作を
-記録し、`LinearizabilityChecker` が実装履歴を受理することを検査する。状態機械の重複判定は
-コマンド内容ベースのため、シミュレーションでは同じキーへの Delete は 1 回までとしている。
-条件付き batch の履歴記録は次のスライスとする。
+`SimCluster` には Put / Delete / PutIfAbsent / Read をクライアントとして実行し `HistoryOperation` を
+`clientKvPut` / `clientKvDelete` / `clientKvPutIfAbsent` / `clientKvRead` で記録する経路を追加した
+（`history` で取得）。`clientKvPutIfAbsent` は単一キーの `Absent` 条件付き batch を
+`RaftCommand.ConditionalBatch` として提案し、受付記録（principal と requestId）があれば再適用せず
+同じ結果を返す。`RaftSimSafetyTest.recordedClientHistoryIsLinearizableUnderFaults` は seed 固定の
+故障シナリオ（分断・回復・クラッシュ再起動、drop/duplicate/delay 混在）で履歴を記録し、
+`LinearizabilityChecker` が実装履歴を受理することを検査する。`conditionalBatchHistoryAndRetryIdempotencyAreChecked`
+は不在時の適用・存在時の `ConditionFailed`・同じ requestId の再送が再適用されないこと・
+それらを含む履歴の線形化を確認する。状態機械の重複判定はコマンド内容ベースのため、
+シミュレーションでは同じキーへの Delete は 1 回までとしている。複数キー・`RevisionEquals` 条件の
+条件付き batch 履歴は次のスライスとする。
 
 ## 6. リグレッション方針
 
@@ -119,5 +127,5 @@ seed 固定のランダム履歴と改変した非線形化可能履歴）にあ
 - [x] `SimCluster` の実際のクライアント操作（Put / Delete / Read）を履歴として記録し、seed 実行で検査する接続（条件付き batch は次スライス）
 - [x] 非対称分断（一方向切断）とフォロワー / リーダーの一時停止・再開のシミュレーション
 - [ ] timer の偏り・スナップショット境界（#40〜#43）との接続フック
-- [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査
+- [ ] 条件付き batch（#44）のモデルへの追加と、その冪等性契約の検査（単一キー `Absent` の `PutIfAbsent` と retry の冪等性は実装済み。複数キーと `RevisionEquals` 条件が残り）
 - [ ] 反例の自動最小化と成果物（artifact）としての保存

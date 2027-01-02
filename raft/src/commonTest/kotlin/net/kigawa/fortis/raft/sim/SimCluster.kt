@@ -8,6 +8,9 @@ import net.kigawa.fortis.raft.MemoryRaftPersistentStateStore
 import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.RaftPersistentState
 import net.kigawa.fortis.raft.RaftStateMachine
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
+import net.kigawa.fortis.raft.batch.KvCondition
+import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.MemoryRaftLog
 import net.kigawa.fortis.raft.node.CoroutineRaftTimer
@@ -32,6 +35,12 @@ enum class PutOutcome { COMMITTED, UNKNOWN, NO_LEADER }
 
 /** クライアント書き込みの結果。UNKNOWN は結果不明（失敗ではない）。[index] は commit した log index。 */
 data class ClientPut(val outcome: PutOutcome, val index: Long?)
+
+/**
+ * 条件付き batch の適用結果。`applied = false` のときは [failedCondition] が最初に
+ * 成立しなかった条件の位置（conditions の添字）を表す。
+ */
+data class SimBatchOutcome(val applied: Boolean, val failedCondition: Int?)
 
 /** シミュレーションで書き込むコマンド。値で一意に識別できる。 */
 fun put(value: Int): RaftCommand = RaftCommand.Put(byteArrayOf(value.toByte()), byteArrayOf(value.toByte()))
@@ -212,6 +221,8 @@ class SimCluster(
         private val seen = mutableSetOf<List<Byte>>()
         private val seenDeleteKeys = mutableSetOf<List<Byte>>()
         private val values = mutableMapOf<String, String>()
+        private val revisions = mutableMapOf<String, Long>()
+        private val batchReceipts = mutableMapOf<Pair<String, String>, BatchReceipt>()
 
         /** 初回適用順の適用履歴。再起動後の同一コマンドの再適用は追記しない。 */
         val applied = mutableListOf<RaftCommand>()
@@ -220,13 +231,36 @@ class SimCluster(
             when (command) {
                 is RaftCommand.Put -> {
                     if (!seen.add(command.value.toList())) return
-                    values[command.key.decodeToString()] = command.value.decodeToString()
+                    val key = command.key.decodeToString()
+                    values[key] = command.value.decodeToString()
+                    revisions[key] = (revisions[key] ?: 0L) + 1L
                 }
                 is RaftCommand.Delete -> {
                     // シミュレーションでは Delete は同じキーについて高々 1 回だけ発行する
                     // （内容で重複を判定するため、同じキーの再削除は再生と区別できない）。
                     if (!seenDeleteKeys.add(command.key.toList())) return
-                    values.remove(command.key.decodeToString())
+                    val key = command.key.decodeToString()
+                    values.remove(key)
+                    revisions[key] = (revisions[key] ?: 0L) + 1L
+                }
+                is RaftCommand.ConditionalBatch -> {
+                    val request = command.request
+                    val receiptKey = request.principal to request.requestId
+                    val digest = request.requestDigest.toList()
+                    val existing = batchReceipts[receiptKey]
+                    if (existing != null) {
+                        // 同じ requestId は何度適用しても最初の結果だけを記録し、状態を変えない。
+                        // 別内容の再適用は受付記録の照会で DigestMismatch になる契約のため無視する。
+                        return
+                    }
+                    val failed = request.conditions.indexOfFirst { !conditionHolds(it) }
+                    val outcome = if (failed >= 0) {
+                        SimBatchOutcome(applied = false, failedCondition = failed)
+                    } else {
+                        for (mutation in request.mutations) applyMutation(mutation)
+                        SimBatchOutcome(applied = true, failedCondition = null)
+                    }
+                    batchReceipts[receiptKey] = BatchReceipt(digest, outcome)
                 }
                 else -> {}
             }
@@ -235,6 +269,29 @@ class SimCluster(
 
         /** 線形化読み取り用に、適用済みのキーの値を返す（無ければ null）。 */
         fun value(key: String): String? = values[key]
+
+        /** キーのシミュレーション上の revision（初回書き込み前は 0）。 */
+        fun revision(key: String): Long = revisions[key] ?: 0L
+
+        /** 適用済みの条件付き batch の結果（未適用・未記録なら null）。 */
+        fun batchOutcome(principal: String, requestId: String): SimBatchOutcome? =
+            batchReceipts[principal to requestId]?.outcome
+
+        private fun conditionHolds(condition: KvCondition): Boolean = when (condition) {
+            is KvCondition.Absent -> values[condition.key.decodeToString()] == null
+            is KvCondition.RevisionEquals -> revision(condition.key.decodeToString()) == condition.revision
+        }
+
+        private fun applyMutation(mutation: KvMutation) {
+            val key = mutation.key.decodeToString()
+            when (mutation) {
+                is KvMutation.Put -> values[key] = mutation.value.decodeToString()
+                is KvMutation.Delete -> values.remove(key)
+            }
+            revisions[key] = (revisions[key] ?: 0L) + 1L
+        }
+
+        private data class BatchReceipt(val digest: List<Byte>, val outcome: SimBatchOutcome)
     }
 
     fun node(nodeId: String): SimNode = nodes.getValue(nodeId)
@@ -334,6 +391,52 @@ class SimCluster(
         clientHistory += recorded
         return recorded
     }
+
+    /**
+     * クライアント履歴を記録する条件付き書き込み（キーが不在のときだけ Put する）
+     * 単一キー条件付き batch（#44 / #57）。
+     *
+     * [requestId] を指定すると同じ要求の再送を模せる。受付記録が既にある場合は再適用せず
+     * 同じ結果を返す。リーダーがいないときは何も記録しない。
+     */
+    suspend fun clientKvPutIfAbsent(
+        key: String,
+        value: String,
+        requestId: String? = null,
+    ): HistoryOperation? {
+        val leader = nodes.values.firstOrNull { it.isLeader } ?: return null
+        val id = requestId ?: "batch-${nextRequestId++}"
+        val invoke = ++historyClock
+        val operation = KvOperation.PutIfAbsent(key, value)
+        val request = ConditionalBatchRequest(
+            principal = "sim",
+            requestId = id,
+            conditions = listOf(KvCondition.Absent(key.encodeToByteArray())),
+            mutations = listOf(KvMutation.Put(key.encodeToByteArray(), value.encodeToByteArray())),
+        )
+        val command = RaftCommand.ConditionalBatch(request)
+        val result = try {
+            val known = leader.stateMachine.batchOutcome(request.principal, request.requestId)
+            if (known != null) {
+                batchResult(known)
+            } else {
+                leader.runtime.appendCommand(command)
+                settle()
+                recordApplied()
+                val outcome = leader.stateMachine.batchOutcome(request.principal, request.requestId)
+                if (outcome == null) KvOperationResult.Unknown else batchResult(outcome)
+            }
+        } catch (_: Exception) {
+            recordApplied()
+            KvOperationResult.Unknown
+        }
+        val recorded = HistoryOperation(id, operation, invoke, ++historyClock, result)
+        clientHistory += recorded
+        return recorded
+    }
+
+    private fun batchResult(outcome: SimBatchOutcome): KvOperationResult =
+        if (outcome.applied) KvOperationResult.Ok else KvOperationResult.ConditionFailed
 
     /**
      * クライアント履歴を記録する線形化可能読み取り。リーダーがいないときは何も記録しない。
