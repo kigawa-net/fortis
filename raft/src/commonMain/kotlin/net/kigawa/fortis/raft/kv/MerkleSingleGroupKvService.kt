@@ -51,6 +51,8 @@ class MerkleSingleGroupKvService(
                 is KvRequest.GetWithRevision -> getWithRevision(request)
                 is KvRequest.Submit, is KvRequest.SubmitTxn -> submit(request)
                 is KvRequest.Lookup -> KvResponse.Unsupported("lookup is not supported by the merkle engine")
+                is KvRequest.TxnStatus ->
+                    KvResponse.Unsupported("transaction status requires a transaction journal")
                 is KvRequest.Scan -> KvResponse.Unsupported("scan is not supported by the merkle engine")
                 is KvRequest.RangeScan -> KvResponse.Unsupported("range scan is not supported by the merkle engine")
             }

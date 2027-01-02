@@ -52,6 +52,8 @@ class SingleGroupKvService(
                 is KvRequest.GetWithRevision -> getWithRevision(request)
                 is KvRequest.Submit, is KvRequest.SubmitTxn -> submit(principal, request)
                 is KvRequest.Lookup -> lookup(principal, request)
+                is KvRequest.TxnStatus ->
+                    KvResponse.Unsupported("transaction status requires a transaction journal")
                 is KvRequest.Scan -> scan(request)
                 is KvRequest.RangeScan -> KvResponse.Unsupported("range scan requires a multi-range service")
             }

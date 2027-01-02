@@ -26,6 +26,7 @@ import net.kigawa.fortis.raft.transport.codec.RaftRpcCodec
 import net.kigawa.fortis.raft.transport.RaftTransport
 import net.kigawa.fortis.raft.transport.codec.RaftRpcMessage
 import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
+import net.kigawa.fortis.raft.txn.KvTransactionState
 import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
@@ -167,6 +168,68 @@ class MultiGroupKvSubmitTxnTest {
                 PRINCIPAL,
                 submitTxn("txn-6", emptyList(), KvMutation.Put(leftKey, "a6".encodeToByteArray()), KvMutation.Put(rightKey, "z6".encodeToByteArray())),
             ),
+        )
+        assertEquals(KvErrorCode.NOT_LEADER, error.code)
+    }
+
+    @Test
+    fun txnStatusReportsJournalStateAndUnknownRequest() = runTest {
+        val fixture = fixture()
+        assertIs<KvResponse.ReceiptExpiredOrUnknown>(
+            fixture.service.handle(PRINCIPAL, KvRequest.TxnStatus("txn-status-none")),
+        )
+
+        // コミット済みトランザクションの状態
+        assertIs<KvResponse.Stored>(
+            fixture.service.handle(
+                PRINCIPAL,
+                submitTxn("txn-status-1", emptyList(), KvMutation.Put(leftKey, "s1".encodeToByteArray())),
+            ),
+        )
+        val committed = assertIs<KvResponse.TxnStatus>(
+            fixture.service.handle(PRINCIPAL, KvRequest.TxnStatus("txn-status-1")),
+        )
+        assertEquals(KvTransactionState.COMMITTED, committed.state)
+        assertTrue(committed.complete)
+
+        // 版競合で abort したトランザクションの状態
+        assertIs<KvResponse.Stored>(fixture.service.handle(PRINCIPAL, submit("seed-s", leftKey, "s0")))
+        val observed = assertIs<KvResponse.Value>(fixture.service.handle(PRINCIPAL, get("get-s", leftKey)))
+        assertIs<KvResponse.Stored>(
+            fixture.service.handle(PRINCIPAL, submit("conflict-s", leftKey, "s-conflict")),
+        )
+        val aborted = assertIs<KvResponse.Stored>(
+            fixture.service.handle(
+                PRINCIPAL,
+                submitTxn(
+                    "txn-status-2",
+                    listOf(KvCondition.RevisionEquals(leftKey, observed.revision)),
+                    KvMutation.Put(leftKey, "s-txn".encodeToByteArray()),
+                ),
+            ),
+        )
+        assertIs<KvOutcome.Rejected>(aborted.receipt.outcome)
+        val abortedStatus = assertIs<KvResponse.TxnStatus>(
+            fixture.service.handle(PRINCIPAL, KvRequest.TxnStatus("txn-status-2")),
+        )
+        assertEquals(KvTransactionState.ABORTED, abortedStatus.state)
+        assertTrue(abortedStatus.complete)
+    }
+
+    @Test
+    fun txnStatusWithoutJournalIsUnsupported() = runTest {
+        val fixture = fixture(withJournal = false)
+        val unsupported = assertIs<KvResponse.Unsupported>(
+            fixture.service.handle(PRINCIPAL, KvRequest.TxnStatus("txn-status-3")),
+        )
+        assertEquals("transaction status requires a transaction journal", unsupported.reason)
+    }
+
+    @Test
+    fun txnStatusOnJournalFollowerReturnsNotLeader() = runTest {
+        val fixture = fixture(journalLeader = false)
+        val error = assertIs<KvResponse.Error>(
+            fixture.service.handle(PRINCIPAL, KvRequest.TxnStatus("txn-status-4")),
         )
         assertEquals(KvErrorCode.NOT_LEADER, error.code)
     }

@@ -113,6 +113,17 @@ class KvTransactionCoordinator(
      */
     suspend fun record(id: TxnId): KvTransactionRecord? = journal.record(id).value?.view(id)
 
+    /**
+     * 公開 API の `(principal, requestId)` に対応するトランザクションの状態を照会する。
+     * [record] と同じく、記録が無い（未提出または GC 済み）場合は null。
+     * ジャーナルのリーダーでなければ線形化読み取りが失敗する。
+     */
+    suspend fun status(principal: String, requestId: String): KvTransactionRecord? {
+        require(principal.isNotEmpty()) { "principal must not be empty" }
+        require(requestId.isNotEmpty()) { "requestId must not be empty" }
+        return record(TxnId(publicRequestId(principal, requestId)))
+    }
+
     /** 現在確定処理中（gate が指す）トランザクションの状態。処理中がなければ null。 */
     suspend fun activeRecord(): KvTransactionRecord? {
         val (gate, record) = journal.active()

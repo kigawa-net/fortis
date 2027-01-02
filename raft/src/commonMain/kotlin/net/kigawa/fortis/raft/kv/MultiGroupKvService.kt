@@ -56,12 +56,14 @@ class MultiGroupKvService(
         if (request is KvRequest.RangeScan) return rangeScan.handle(principal, request)
         if (request is KvRequest.Scan) return handleScan(principal, request)
         if (request is KvRequest.SubmitTxn) return submitTxn(principal, request)
+        if (request is KvRequest.TxnStatus) return txnStatus(principal, request)
 
         val keys = when (request) {
             is KvRequest.GetWithRevision -> listOf(request.key)
             is KvRequest.Submit -> request.batch.keys()
             is KvRequest.Lookup -> request.batch.keys()
             is KvRequest.SubmitTxn -> error("handled above")
+            is KvRequest.TxnStatus -> error("handled above")
             is KvRequest.Scan -> error("handled above")
             is KvRequest.RangeScan -> error("handled above")
         }
@@ -155,6 +157,36 @@ class MultiGroupKvService(
             KvResponse.OutcomeUnknown
         } catch (cause: Exception) {
             if (cause.isUnconfirmedOutcome()) KvResponse.OutcomeUnknown else failure(cause)
+        }
+    }
+
+    /**
+     * 公開 API のトランザクション状態照会。ジャーナル記録を線形化読み取りで確認する。
+     * 記録が無ければ `ReceiptExpiredOrUnknown`（未提出・GC 済みは区別しない）。
+     */
+    private suspend fun txnStatus(principal: String, request: KvRequest.TxnStatus): KvResponse {
+        val transactions = transactions
+            ?: return unsupported("transaction status requires a transaction journal")
+        return try {
+            val record = transactions.status(principal, request.requestId)
+                ?: return KvResponse.ReceiptExpiredOrUnknown
+            KvResponse.TxnStatus(record.state, record.complete)
+        } catch (cause: RaftReadNotLeaderException) {
+            KvResponse.Error(
+                KvErrorCode.NOT_LEADER,
+                "not the transaction journal leader",
+                transactions.journalLeaderHint(),
+            )
+        } catch (cause: TimeoutCancellationException) {
+            KvResponse.Unavailable("TIMEOUT")
+        } catch (cause: RaftReadLeadershipLostException) {
+            KvResponse.Unavailable("LEADERSHIP_LOST")
+        } catch (cause: RaftReadStoppedException) {
+            KvResponse.Unavailable("STOPPED")
+        } catch (cause: IllegalArgumentException) {
+            invalid(cause.message ?: "invalid transaction status request")
+        } catch (cause: Exception) {
+            failure(cause)
         }
     }
 

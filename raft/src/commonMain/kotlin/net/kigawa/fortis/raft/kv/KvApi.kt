@@ -5,6 +5,7 @@ import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
 import net.kigawa.fortis.raft.batch.KvCondition
 import net.kigawa.fortis.raft.batch.KvMutation
 import net.kigawa.fortis.raft.sharding.KeyOrder
+import net.kigawa.fortis.raft.txn.KvTransactionState
 
 /**
  * クライアント向け KV API（unary）の要求。
@@ -41,6 +42,16 @@ sealed interface KvRequest {
 
     /** 受付記録を照会する。実行しない。 */
     data class Lookup(override val requestId: String, val batch: KvConditionalBatch) : KvRequest
+
+    /**
+     * トランザクションの状態を照会する（実行しない）。
+     *
+     * [requestId] は `SubmitTxn` と同じものを渡す。サーバは `(principal, requestId)` から
+     * TxnId を導出し、ジャーナル記録の状態を返す（[KvResponse.TxnStatus]）。
+     * 記録が無い場合は [KvResponse.ReceiptExpiredOrUnknown]、トランザクションの
+     * ジャーナルを持たない構成では [KvResponse.Unsupported]。
+     */
+    data class TxnStatus(override val requestId: String) : KvRequest
 
     /** revision 固定の prefix scan を 1 ページ返す。[readRevision] は 0 なら「未指定（最新）」。 */
     data class Scan(
@@ -190,6 +201,12 @@ sealed interface KvResponse {
 
     /** [KvRequest.Lookup] の結果。受付記録が存在する。 */
     data class Found(val receipt: KvReceipt) : KvResponse
+
+    /**
+     * [KvRequest.TxnStatus] の結果。ジャーナル記録の状態と、確定・適用が完了したかを表す。
+     * 記録が無い場合は [ReceiptExpiredOrUnknown]、ジャーナルを持たない構成では [Unsupported]。
+     */
+    data class TxnStatus(val state: KvTransactionState, val complete: Boolean) : KvResponse
 
     /** 同じ requestId で別の内容が記録されている。保存結果は返さない。 */
     data object DigestMismatch : KvResponse

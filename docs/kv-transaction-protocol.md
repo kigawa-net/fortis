@@ -5,7 +5,7 @@
 冪等提出、サーバへの journal グループ配線、ジャーナルと参加レンジのリーダーへの提案転送
 （`ForwardProposal` / `ForwardParticipantProposal`、1 ホップ）、トランザクション計の `/metrics` 配線
 （`fortis_raft_txn_*`、ノード単位）までを実装した。
-`Submit` のフォロワー受付と `TxnStatus` は未実装。
+`Submit` のフォロワー受付は未実装。`TxnStatus` は実装済み（要求 kind 7、11 節）。
 
 対象: #24 の残件「レンジを跨ぐ一括更新」。現在の KV サーバは、レンジを跨ぐ
 `Submit`（条件付き batch）を `INVALID_ARGUMENT` で拒否する
@@ -47,7 +47,11 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
   - 同じ requestId で別内容 → `DigestMismatch`
   - その他は既存の `Error` 体系（`INVALID_ARGUMENT` / `NOT_LEADER` / `PERMISSION_DENIED` など）
 - `Lookup` は拡張しない（現行はレンジの受付記録照合）。トランザクションの状態照会は
-  `record(id)` を公開する別 kind（`TxnStatus`）を後段で検討する（#33 SDK と一緒）
+  `KvRequest.TxnStatus(requestId)`（要求 kind 7）で行う。サーバは `(principal, requestId)`
+  から TxnId を導出し、ジャーナル記録の状態を `KvResponse.TxnStatus(state, complete)`
+  （応答 kind 34）で返す。記録が無ければ `ReceiptExpiredOrUnknown`、ジャーナルを持たない
+  構成では `Unsupported`、ジャーナルのリーダーでなければ `NOT_LEADER`（ヒント付き）を返す。
+  書き込みは行わない
 
 ## 4. ルーティング（単一レンジ / 複数レンジ）
 
@@ -132,10 +136,10 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 2. **slice 2**: `ForwardProposal` / `ForwardParticipantProposal` フレームと転送経路（案 2）。
    クライアント提案のフォロワー受付と、ジャーナルリーダーから参加レンジリーダーへの参加者提案転送
    （KV API のフォロワー受付は未実装）
-3. **slice 3**: メトリクス配線（実装済み）、`TxnStatus` の検討（#33 SDK）、docs
+3. **slice 3**: メトリクス配線（実装済み）、`TxnStatus`（実装済み）、docs
 
 未決（この doc で決めないこと）: 跨レンジ分岐（方式 C）、対話セッション、
-`TxnStatus` の要求 kind、参加者受付記録の retention（#80）。
+参加者受付記録の retention（#80）。
 
 ## 11. 実装状況（slice 2 + 可観測性）
 
@@ -191,4 +195,7 @@ slice の残件（slice 3 または #24 の残件）:
   `openBeforeRevision` で回収された未着手 OPEN 記録への再送は、ジャーナルに痕跡が無いため新規の記録として
   受け付ける。参加者の受付記録は退役しないため、同じ内容なら同じ確定結果に収束する（6 節の
   `OutcomeUnknown` 契約とは異なる）。別内容なら参加者の digest 不一致で `DigestMismatch` を返す
-- `TxnStatus`・`Lookup` の拡張は未実装
+- `TxnStatus`（実装済み）: `KvRequest.TxnStatus(requestId)` が `KvResponse.TxnStatus(state, complete)` を返す。
+  `complete` は確定判断と全参加者への適用が完了したか。記録が無ければ `ReceiptExpiredOrUnknown`
+  （未提出・GC 済み・未知を区別しない）、ジャーナルを持たない構成では `Unsupported`。ジャーナルの
+  リーダー以外では `NOT_LEADER`（ヒント付き）で、転送はしない。`Lookup` の拡張は未実装
