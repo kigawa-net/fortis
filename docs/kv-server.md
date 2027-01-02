@@ -31,13 +31,13 @@ docker run --rm -p 7443:7443/udp -p 8081:8081 \
 
 | 変数 | 必須 | 内容 |
 | --- | --- | --- |
-| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ。既定の単一レンジでは直下に log / state / snapshot を置き、複数レンジ（`FORTIS_RANGES`）では `nodes/<nodeId>/ranges/<rangeId>/` の下にレンジごとの `raft.log` / `raft.state` / `raft.snapshot` を置く。mvcc の複数レンジでは跨レンジ `SubmitTxn` 用のジャーナル Group `kv-transaction-journal` も同じ下に置く |
+| `FORTIS_DATA_DIR` | ✅ | レプリカの書き込みディレクトリ。既定の単一レンジでは直下に log / state / snapshot を置き、複数レンジ（`FORTIS_RANGES`）では `nodes/<nodeId>/ranges/<rangeId>/` の下にレンジごとの `raft.log` / `raft.state` / `raft.snapshot` を置く。mvcc の複数レンジでは跨レンジ `SubmitTxn` 用のジャーナル Group `kv-transaction-journal` も同じ下に置く。`FORTIS_VALUE_ENGINE=mvcc-disk` では各レンジのディレクトリの `mvcc/` に永続 MVCC の `base` / `tail` を置く |
 | `FORTIS_NODE_ID` | ✅ | このノードの nodeId。サーバ証明書の `fortis://raft/<nodeId>` SAN と一致すること |
 | `FORTIS_TLS_CERT` | ✅ | サーバ証明書チェーンの PEM |
 | `FORTIS_TLS_KEY` | ✅ | 上記の **PKCS#8** 秘密鍵 PEM（暗号化鍵は未対応） |
 | `FORTIS_TLS_CA` | ✅ | クライアント証明書を署名するルート CA の PEM |
 | `FORTIS_ALLOWED_PRINCIPALS` | ✅ | 許可する principal のカンマ区切り一覧（空は拒否） |
-| `FORTIS_VALUE_ENGINE` | | Value エンジン: `mvcc`（既定）または `merkle`（重複排除型 Merkle Storage。[KV API プロトコル](kv-api-protocol.md) 10 節のサブセットを提供） |
+| `FORTIS_VALUE_ENGINE` | | Value エンジン: `mvcc`（既定、メモリ上の履歴を Raft ログ・スナップショットで復元）、`mvcc-disk`（履歴を `mvcc/base` + `mvcc/tail` に永続化。[永続 MVCC エンジン](persistent-mvcc-engine.md)）、または `merkle`（重複排除型 Merkle Storage。[KV API プロトコル](kv-api-protocol.md) 10 節のサブセットを提供） |
 | `FORTIS_KV_HOST` | | KV の待ち受けアドレス（既定 `0.0.0.0`） |
 | `FORTIS_KV_PORT` | | KV のポート（既定 `7443`、QUIC = UDP） |
 | `FORTIS_HEALTH_HOST` / `FORTIS_HEALTH_PORT` | | health の待ち受け（既定 `0.0.0.0:8081`、TCP） |

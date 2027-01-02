@@ -174,15 +174,19 @@ empty state に暗黙変換しない。
    変更 + 受付記録の原子的な永続化、起動時の保持 / 置き換えの判定、publish・
    InstallSnapshot での base 書き直しを実装済み（`FileMvccRaftIntegrationTest`）。
    tail 容量閾値による自動書き直し（`open` の `tailRewriteThresholdBytes`、既定 1 MiB）も
-   実装済み。サーバ配線（`ServerConfig.VALUE_ENGINES` に `mvcc-disk` を追加し
-   `ranges/<rangeId>/mvcc/` に開く。既定は `mvcc` のまま）は残件
+   実装済み。サーバ配線も実装済み: `FORTIS_VALUE_ENGINE=mvcc-disk` を追加し、各レンジの
+   永続ディレクトリの `mvcc/` に `base` / `tail` を開く（単一レンジ `default` は
+   `dataDir/mvcc/`、複数レンジは `nodes/<nodeId>/ranges/<rangeId>/mvcc/`。跨レンジ
+   `SubmitTxn` のジャーナル Group も同じ配置で永続 MVCC を使う）。既定は `mvcc` のまま。
+   テストは `FortisKvServerTest` の `mvcc-disk` 系（再起動復元・複数レンジ + ジャーナル）
+   と `ServerConfigTest` / `RaftStorageNamespaceTest`
 4. ベンチ（#58 のランナーでメモリ実装と比較）: `RaftKvBenchmark` に耐久 MVCC 構成
    `file-log-mvcc` / `file-log-mvcc-3voter` を追加し、成果物に `value_engine` を足した
    （[benchmark.md](benchmark.md)）。ローカルの実ディスクで `memory` / `file-log` /
    `file-log-mvcc` の比較実行を確認済み（書き込みは追加の fsync 1 回分劣化、読み取りは同等）
    [operations.md](operations.md) と [backup.md](backup.md) の記載確認: バックアップは
    RangeScan と条件付き Put によるエンジン非依存の手順なので変更不要。operations.md 8 節の
-   データディレクトリ表（`mvcc/base` / `mvcc/tail`）はサーバ配線時に追記する
+   データディレクトリ表（`mvcc/base` / `mvcc/tail`）と kv-server.md の設定表を更新済み
 
 ## 13. 残件
 

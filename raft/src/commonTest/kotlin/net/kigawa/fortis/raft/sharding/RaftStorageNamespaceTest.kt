@@ -21,9 +21,13 @@ class RaftStorageNamespaceTest {
         assertEquals("fortis-data/nodes/node-1/ranges/left/raft.log", left.log.path.toString())
         assertEquals("fortis-data/nodes/node-1/ranges/left/raft.state", left.state.path.toString())
         assertEquals("fortis-data/nodes/node-1/ranges/left/raft.snapshot", left.snapshot.path.toString())
+        assertEquals("fortis-data/nodes/node-1/ranges/left/mvcc/base", left.mvccBase.path.toString())
+        assertEquals("fortis-data/nodes/node-1/ranges/left/mvcc/tail", left.mvccTail.path.toString())
         assertNotEquals(left.log, right.log)
         assertNotEquals(left.state, right.state)
         assertNotEquals(left.snapshot, right.snapshot)
+        assertNotEquals(left.mvccBase, right.mvccBase)
+        assertNotEquals(left.mvccTail, right.mvccTail)
     }
 
     @Test

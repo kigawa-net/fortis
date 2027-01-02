@@ -80,6 +80,142 @@ class FortisKvServerTest {
     }
 
     @Test
+    fun mvccDiskPersistsValuesAndSurvivesRestart() = runBlocking {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        try {
+            val first = start(directory, ca, cert, privateKey, valueEngine = ServerConfig.VALUE_ENGINE_MVCC_DISK)
+            val client = client(first, certificates)
+            try {
+                assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.Submit("s1", batch())))
+                val read = assertIs<KvResponse.Value>(
+                    client.call(NODE_ID, KvRequest.GetWithRevision("g1", key)),
+                )
+                assertContentEquals(value, read.value)
+            } finally {
+                client.close()
+            }
+            first.close()
+
+            // 永続 MVCC エンジンは単一レンジのデータディレクトリの mvcc/ に base と tail を書く
+            val data = directory.resolve("data").toRealPath()
+            assertTrue(Files.isRegularFile(data.resolve("mvcc").resolve("base")), "missing mvcc/base")
+            assertTrue(Files.isRegularFile(data.resolve("mvcc").resolve("tail")), "missing mvcc/tail")
+
+            val second = start(directory, ca, cert, privateKey, valueEngine = ServerConfig.VALUE_ENGINE_MVCC_DISK)
+            val reopened = client(second, certificates)
+            try {
+                val read = assertIs<KvResponse.Value>(
+                    reopened.call(NODE_ID, KvRequest.GetWithRevision("g2", key)),
+                )
+                assertContentEquals(value, read.value)
+            } finally {
+                reopened.close()
+                second.close()
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun defaultMvccEngineDoesNotCreateMvccDirectory() = runBlocking {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        try {
+            val server = start(directory, ca, cert, privateKey)
+            try {
+                val client = client(server, certificates)
+                try {
+                    assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.Submit("s1", batch())))
+                } finally {
+                    client.close()
+                }
+            } finally {
+                server.close()
+            }
+            val data = directory.resolve("data").toRealPath()
+            assertFalse(Files.exists(data.resolve("mvcc")), "mvcc/ must not exist for the default mvcc engine")
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun twoRangesWithMvccDiskCommitCrossRangeSubmitTxnAndPersistJournal() = runBlocking {
+        val directory = Files.createTempDirectory("fortis-server-")
+        val certificates = ServerTestCertificates.create()
+        val (ca, cert, privateKey) = certificates.writeServerMaterial(directory.toFile(), NODE_ID)
+        val ranges = listOf(
+            KeyRange("left", null, byteArrayOf(0x80.toByte())),
+            KeyRange("right", byteArrayOf(0x80.toByte()), null),
+        )
+        val leftKey = "txn/tenant-a/c/1".encodeToByteArray()
+        val rightKey = byteArrayOf(0x80.toByte()) + "tenant-b/c/1".encodeToByteArray()
+        val crossRange = KvConditionalBatch(
+            conditions = emptyList(),
+            mutations = listOf(
+                KvMutation.Put(leftKey, "l1".encodeToByteArray()),
+                KvMutation.Put(rightKey, "r1".encodeToByteArray()),
+            ),
+        )
+        try {
+            val server = start(
+                directory, ca, cert, privateKey, ranges = ranges,
+                valueEngine = ServerConfig.VALUE_ENGINE_MVCC_DISK,
+            )
+            val client = client(server, certificates)
+            try {
+                val stored = assertIs<KvResponse.Stored>(client.call(NODE_ID, KvRequest.SubmitTxn("t1", crossRange)))
+                assertIs<KvOutcome.Applied>(stored.receipt.outcome)
+                // RangeScan も mvcc-disk で使える
+                val page = assertIs<KvResponse.RangeScanPage>(
+                    client.call(NODE_ID, KvRequest.RangeScan("r1", null, null, byteArrayOf(), null, null, 10)),
+                )
+                assertEquals(listOf("left", "right"), page.entries.map { it.rangeId })
+            } finally {
+                client.close()
+                server.close()
+            }
+            // データレンジとトランザクション・ジャーナルのすべてに永続 MVCC のファイルができる。
+            // データレンジは close 時のスナップショット publish で base が書き直され、
+            // ジャーナルはスナップショットを取らないので tail だけを持つ
+            val rangesDirectory = directory.resolve("data").toRealPath().resolve("nodes").resolve(NODE_ID).resolve("ranges")
+            for (rangeId in listOf("left", "right", FortisKvServer.TXN_JOURNAL_RANGE_ID)) {
+                val mvccDirectory = rangesDirectory.resolve(rangeId).resolve("mvcc")
+                assertTrue(Files.isDirectory(mvccDirectory), "missing mvcc directory for $rangeId")
+                assertTrue(Files.isRegularFile(mvccDirectory.resolve("tail")), "missing mvcc/tail for $rangeId")
+            }
+            for (rangeId in listOf("left", "right")) {
+                val base = rangesDirectory.resolve(rangeId).resolve("mvcc").resolve("base")
+                assertTrue(Files.isRegularFile(base), "missing mvcc/base for $rangeId")
+            }
+
+            val restarted = start(
+                directory, ca, cert, privateKey, ranges = ranges,
+                valueEngine = ServerConfig.VALUE_ENGINE_MVCC_DISK,
+            )
+            val reopened = client(restarted, certificates)
+            try {
+                // 再起動後もジャーナル記録から冪等に同じ結果を返す
+                val replayed = assertIs<KvResponse.Stored>(reopened.call(NODE_ID, KvRequest.SubmitTxn("t1", crossRange)))
+                assertIs<KvOutcome.Applied>(replayed.receipt.outcome)
+                assertContentEquals(
+                    "r1".encodeToByteArray(),
+                    assertIs<KvResponse.Value>(reopened.call(NODE_ID, KvRequest.GetWithRevision("g1", rightKey))).value,
+                )
+            } finally {
+                reopened.close()
+                restarted.close()
+            }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun secondWriterOnTheSameDirectoryIsRefused() = runBlocking {
         val directory = Files.createTempDirectory("fortis-server-")
         val certificates = ServerTestCertificates.create()
@@ -388,8 +524,11 @@ class FortisKvServerTest {
         principals: String = "recl",
         ranges: List<KeyRange> = listOf(KeyRange(ServerConfig.DEFAULT_RANGE_ID, null, null)),
         metricsEnabled: Boolean = true,
+        valueEngine: String = ServerConfig.DEFAULT_VALUE_ENGINE,
     ): FortisKvServer = withContext(Dispatchers.IO) {
-        FortisKvServer.start(serverConfig(directory, ca, cert, privateKey, principals, ranges, metricsEnabled))
+        FortisKvServer.start(
+            serverConfig(directory, ca, cert, privateKey, principals, ranges, metricsEnabled, valueEngine),
+        )
     }
 
     private fun put(key: ByteArray, value: String) = KvConditionalBatch(
@@ -405,6 +544,7 @@ class FortisKvServerTest {
         principals: String,
         ranges: List<KeyRange> = listOf(KeyRange(ServerConfig.DEFAULT_RANGE_ID, null, null)),
         metricsEnabled: Boolean = true,
+        valueEngine: String = ServerConfig.DEFAULT_VALUE_ENGINE,
     ) = ServerConfig(
         dataDir = directory.resolve("data"),
         nodeId = NODE_ID,
@@ -428,6 +568,7 @@ class FortisKvServerTest {
         heartbeatInterval = 50.milliseconds,
         ranges = ranges,
         metricsEnabled = metricsEnabled,
+        valueEngine = valueEngine,
     )
 
     private fun client(server: FortisKvServer, certificates: ServerTestCertificates): NettyQuicKvClient =

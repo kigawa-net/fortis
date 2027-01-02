@@ -48,6 +48,15 @@ class GroupStorageNamespace internal constructor(
     /** スナップショットのファイル。 */
     val snapshot: FortisFile = directory.withFile(SNAPSHOT_FILE)
 
+    /** 永続 MVCC エンジン（base + tail）のディレクトリ。 */
+    val mvccDirectory: FsPath = directory.withNames(MVCC_DIRECTORY)
+
+    /** 永続 MVCC エンジンの base ファイル。 */
+    val mvccBase: FortisFile = mvccDirectory.withFile(MVCC_BASE_FILE)
+
+    /** 永続 MVCC エンジンの tail ファイル。 */
+    val mvccTail: FortisFile = mvccDirectory.withFile(MVCC_TAIL_FILE)
+
     override fun equals(other: Any?): Boolean =
         other is GroupStorageNamespace && namespace.root == other.namespace.root &&
             namespace.nodeId == other.namespace.nodeId && rangeId == other.rangeId
@@ -66,6 +75,9 @@ class GroupStorageNamespace internal constructor(
         const val LOG_FILE = "raft.log"
         const val STATE_FILE = "raft.state"
         const val SNAPSHOT_FILE = "raft.snapshot"
+        const val MVCC_DIRECTORY = "mvcc"
+        const val MVCC_BASE_FILE = "base"
+        const val MVCC_TAIL_FILE = "tail"
     }
 }
 

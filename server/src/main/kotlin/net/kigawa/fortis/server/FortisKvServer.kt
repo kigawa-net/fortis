@@ -72,6 +72,7 @@ import net.kigawa.fortis.raft.txn.KvTransactionCoordinator
 import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.vote.RaftVolatileState
 import net.kigawa.fortis.storage.engine.merkle.MemoryMerkleNodeStore
+import net.kigawa.fortis.storage.engine.mvcc.FileMvccStorageEngine
 import net.kigawa.fortis.storage.engine.mvcc.MemoryMvccStorageEngine
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -99,6 +100,7 @@ class FortisKvServer private constructor(
     private val owner: JvmExclusiveFileOwner,
     private val groups: Map<String, RaftRuntime>,
     private val transactionJournal: RaftRuntime?,
+    private val durableEngines: List<FileMvccStorageEngine>,
     val kvServer: NettyQuicKvServer,
     private val health: HealthEndpoint,
     private val metrics: ServerMetrics,
@@ -167,6 +169,7 @@ class FortisKvServer private constructor(
                                             } finally {
                                                 transactionJournal?.stop()
                                             }
+                                            durableEngines.forEach { it.close() }
                                         } finally {
                                             job.cancelAndJoin()
                                             owner.close()
@@ -212,6 +215,7 @@ class FortisKvServer private constructor(
             var peerChannel: NettyQuicRaftRpcChannel? = null
             var peerServer: NettyQuicRaftRpcServer? = null
             val started = mutableListOf<RaftRuntime>()
+            val durableEngines = mutableListOf<FileMvccStorageEngine>()
             try {
                 val directory = owner.dataDirectory
                 val ranges = config.ranges
@@ -243,11 +247,12 @@ class FortisKvServer private constructor(
                 val groups = linkedMapOf<String, RaftRuntime>()
                 val services = linkedMapOf<String, KvService>()
                 for (range in ranges) {
-                    val machine = newStateMachine(config.valueEngine)
+                    val files = storageFiles(directory, config.nodeId, range.rangeId, legacyLayout)
+                    val machine = newStateMachine(config.valueEngine, files, durableEngines)
                     // ランタイム（提案・ReadIndex・タームなど）と applier（適用件数）で同じ集計先を共有する
                     val runtime = startGroup(
                         config = config,
-                        directory = directory,
+                        files = files,
                         keyRange = range,
                         legacyLayout = legacyLayout,
                         machine = machine,
@@ -262,15 +267,17 @@ class FortisKvServer private constructor(
                     services[range.rangeId] = singleGroupService(machine, runtime, config.allowedPrincipals)
                 }
 
-                // 複数レンジの mvcc 構成では、跨レンジ SubmitTxn 用のトランザクション・ジャーナル Group を起動する
+                // 複数レンジの MVCC 系構成では、跨レンジ SubmitTxn 用のトランザクション・ジャーナル Group を起動する
                 var transactionJournal: RaftRuntime? = null
-                if (ranges.size > 1 && config.valueEngine == "mvcc") {
+                if (ranges.size > 1 && ServerConfig.isMvcc(config.valueEngine)) {
+                    val journalRange = KeyRange(TXN_JOURNAL_RANGE_ID, null, null)
+                    val journalFiles = storageFiles(directory, config.nodeId, journalRange.rangeId, legacyLayout = false)
                     transactionJournal = startGroup(
                         config = config,
-                        directory = directory,
-                        keyRange = KeyRange(TXN_JOURNAL_RANGE_ID, null, null),
+                        files = journalFiles,
+                        keyRange = journalRange,
                         legacyLayout = false,
-                        machine = StorageEngineStateMachine(MemoryMvccStorageEngine()),
+                        machine = newStateMachine(config.valueEngine, journalFiles, durableEngines),
                         job = job,
                         peerChannel = peerChannel,
                         raftLogger = raftLogger,
@@ -298,7 +305,7 @@ class FortisKvServer private constructor(
                 }
 
                 val router = MultiRaftRouter.fromMetadata(ranges.map { RangeMetadata(it) })
-                val rangeScan: KvService = if (config.valueEngine == "mvcc") {
+                val rangeScan: KvService = if (ServerConfig.isMvcc(config.valueEngine)) {
                     MultiRangeKvService(manager, router, config.allowedPrincipals)
                 } else {
                     // Merkle エンジンは RangeScan を提供しない。認証と allow-list は他の操作と同じ順で先に検証する
@@ -448,12 +455,15 @@ class FortisKvServer private constructor(
                         "principals ${config.allowedPrincipals.size}, peers ${config.peers.size})",
                 )
                 return FortisKvServer(
-                    config, owner, groups, transactionJournal, kvServer, health, serverMetrics, peerServer,
-                    peerChannel, job, config.snapshotInterval,
+                    config, owner, groups, transactionJournal, durableEngines, kvServer, health, serverMetrics,
+                    peerServer, peerChannel, job, config.snapshotInterval,
                 )
             } catch (failure: Throwable) {
                 runCatching {
                     withContext(NonCancellable) { started.asReversed().forEach { it.stop() } }
+                }.onFailure(failure::addSuppressed)
+                runCatching {
+                    withContext(NonCancellable) { durableEngines.forEach { it.close() } }
                 }.onFailure(failure::addSuppressed)
                 runCatching {
                     withContext(NonCancellable) { job.cancelAndJoin() }
@@ -491,7 +501,7 @@ class FortisKvServer private constructor(
          */
         private suspend fun startGroup(
             config: ServerConfig,
-            directory: Path,
+            files: GroupFiles,
             keyRange: KeyRange,
             legacyLayout: Boolean,
             machine: RaftStateMachine,
@@ -503,7 +513,6 @@ class FortisKvServer private constructor(
             manager: RaftGroupManager,
         ): RaftRuntime {
             val rangeId = keyRange.rangeId
-            val files = storageFiles(directory, config.nodeId, rangeId, legacyLayout)
             val log = FileRaftLog.open(files.log, metrics = metrics)
             val state = FileRaftPersistentStateStore(files.state)
             val snapshots = FileRaftSnapshotStore.open(files.snapshot)
@@ -562,8 +571,20 @@ class FortisKvServer private constructor(
             return runtime
         }
 
-        private fun newStateMachine(valueEngine: String): RaftStateMachine = when (valueEngine) {
-            "merkle" -> MerkleKvStateMachine(KvEngine(MemoryKvRecordStore(), MemoryMerkleNodeStore()))
+        private suspend fun newStateMachine(
+            valueEngine: String,
+            files: GroupFiles,
+            durableEngines: MutableList<FileMvccStorageEngine>,
+        ): RaftStateMachine = when (valueEngine) {
+            ServerConfig.VALUE_ENGINE_MERKLE ->
+                MerkleKvStateMachine(KvEngine(MemoryKvRecordStore(), MemoryMerkleNodeStore()))
+            ServerConfig.VALUE_ENGINE_MVCC_DISK -> {
+                // 永続 MVCC エンジンのファイルはレンジの永続ディレクトリの mvcc/ に置く
+                files.mvccBase.path.toJvmPath().parent?.let { Files.createDirectories(it) }
+                val engine = FileMvccStorageEngine.open(files.mvccBase, files.mvccTail)
+                durableEngines += engine
+                StorageEngineStateMachine(engine)
+            }
             else -> StorageEngineStateMachine(MemoryMvccStorageEngine())
         }
 
@@ -593,17 +614,28 @@ class FortisKvServer private constructor(
         /**
          * レンジの永続ファイル配置。既定の単一レンジは従来の `log` / `state` / `snapshot` を使い、
          * 複数レンジでは `nodes/{nodeId}/ranges/{rangeId}/` の下に置く。親ディレクトリはここで作る。
+         * 永続 MVCC の `mvcc/base` / `mvcc/tail` はレンジのディレクトリの `mvcc/` に置き、
+         * ディレクトリはエンジンを開くときに作る（mvcc / merkle では作らない）。
          */
         private fun storageFiles(directory: Path, nodeId: String, rangeId: String, legacyLayout: Boolean): GroupFiles {
             val files = if (legacyLayout) {
+                val mvccDirectory = directory.resolve("mvcc")
                 GroupFiles(
                     Fs.getPath(directory.resolve("log").toString()).toFile(),
                     Fs.getPath(directory.resolve("state").toString()).toFile(),
                     Fs.getPath(directory.resolve("snapshot").toString()).toFile(),
+                    Fs.getPath(mvccDirectory.resolve("base").toString()).toFile(),
+                    Fs.getPath(mvccDirectory.resolve("tail").toString()).toFile(),
                 )
             } else {
                 val namespace = RaftStorageNamespace(Fs.getPath(directory.toString()), nodeId).range(rangeId)
-                GroupFiles(namespace.log, namespace.state, namespace.snapshot)
+                GroupFiles(
+                    namespace.log,
+                    namespace.state,
+                    namespace.snapshot,
+                    namespace.mvccBase,
+                    namespace.mvccTail,
+                )
             }
             for (file in listOf(files.log, files.state, files.snapshot)) {
                 file.path.toJvmPath().parent?.let { Files.createDirectories(it) }
@@ -617,6 +649,12 @@ class FortisKvServer private constructor(
                 error("single-node Fortis has no Raft peers (peer $peerId)")
         }
 
-        private data class GroupFiles(val log: FortisFile, val state: FortisFile, val snapshot: FortisFile)
+        private data class GroupFiles(
+            val log: FortisFile,
+            val state: FortisFile,
+            val snapshot: FortisFile,
+            val mvccBase: FortisFile,
+            val mvccTail: FortisFile,
+        )
     }
 }

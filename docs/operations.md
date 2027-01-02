@@ -146,7 +146,9 @@ voter かどうかを検証しない）。取り除いた `nodeId` を別のデ�
 ### 5.3 その他の設定
 
 タイムアウト、`FORTIS_ALLOWED_PRINCIPALS`、`FORTIS_VALUE_ENGINE`、`FORTIS_RANGES` などは再起動で反映される。
-ホットリロードは無い。`FORTIS_VALUE_ENGINE` を変えると状態機械が変わるので、既存データとは互換性が無い。
+ホットリロードは無い。`FORTIS_VALUE_ENGINE` を変えると状態機械が変わるので、既存データとは互換性が無い
+（`mvcc` と `mvcc-disk` の間の切替も、既存データをバックアップして空のサーバへリストアする）。
+`mvcc-disk` は監視用のファイルが増える（8 節）。
 
 ## 6. バックアップとリストア
 
@@ -186,6 +188,7 @@ voter かどうかを検証しない）。取り除いた `nodeId` を別のデ�
 | `state`（複数レンジでは `nodes/<nodeId>/ranges/<rangeId>/raft.state`） | currentTerm / votedFor | **消さない**。term と投票を失うと Raft の安全性保証が崩れる |
 | `log`（同上の `raft.log`） | Raft ログ | **消さない**。データそのもの |
 | `snapshot`（同上の `raft.snapshot`） | スナップショット | **消さない**。ログの圧縮で切り捨てられた範囲のデータはスナップショットにしか無い |
+| `mvcc/base` / `mvcc/tail`（複数レンジでは `nodes/<nodeId>/ranges/<rangeId>/mvcc/`。`FORTIS_VALUE_ENGINE=mvcc-disk` のときだけ） | 永続 MVCC エンジンの履歴（base = チェックポイント、tail = 追記 WAL） | 消しても Raft ログ・スナップショットからの再適用で復元できるが、起動が遅くなる。**単一プロセスからのみ開く**ので、動作中にコピー・編集しない |
 
 - リーダーは `FORTIS_SNAPSHOT_INTERVAL_SECONDS`（既定 300）ごとにスナップショットを取り、ログを圧縮する。
   `fortis_raft_snapshots_taken_total` / `fortis_raft_compactions_total` で進行を見る。フォロワーは書かない

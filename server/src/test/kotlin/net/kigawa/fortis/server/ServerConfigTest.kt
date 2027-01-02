@@ -37,6 +37,10 @@ class ServerConfigTest {
     fun valueEngineDefaultsToMvccAndRejectsUnknown() {
         assertEquals("mvcc", ServerConfig.fromEnv(env()).valueEngine)
         assertEquals("merkle", ServerConfig.fromEnv(env("FORTIS_VALUE_ENGINE" to "MERKLE")).valueEngine)
+        assertEquals("mvcc-disk", ServerConfig.fromEnv(env("FORTIS_VALUE_ENGINE" to "mvcc-disk")).valueEngine)
+        assertTrue(ServerConfig.isMvcc(ServerConfig.VALUE_ENGINE_MVCC))
+        assertTrue(ServerConfig.isMvcc(ServerConfig.VALUE_ENGINE_MVCC_DISK))
+        assertFalse(ServerConfig.isMvcc(ServerConfig.VALUE_ENGINE_MERKLE))
         val failure = assertFailsWith<IllegalArgumentException> {
             ServerConfig.fromEnv(env("FORTIS_VALUE_ENGINE" to "unknown"))
         }

@@ -35,7 +35,7 @@ data class ServerConfig(
     val tlsPrivateKeyPath: String,
     val tlsCaPath: String,
     val allowedPrincipals: Set<String>,
-    /** Value を保持するエンジン: "mvcc"（既存）または "merkle"（重複排除型 Merkle Storage）。 */
+    /** Value を保持するエンジン: "mvcc"（メモリ、既定）、"mvcc-disk"（永続 MVCC、base + tail）、"merkle"（重複排除型 Merkle Storage）。 */
     val valueEngine: String = DEFAULT_VALUE_ENGINE,
     val snapshotInterval: Duration,
     val peers: Map<String, Pair<String, Int>>,
@@ -59,8 +59,15 @@ data class ServerConfig(
         const val DEFAULT_HEALTH_HOST = "0.0.0.0"
         const val DEFAULT_HEALTH_PORT = 8081
         val DEFAULT_SNAPSHOT_INTERVAL: Duration = 300.seconds
-        const val DEFAULT_VALUE_ENGINE: String = "mvcc"
-        val VALUE_ENGINES: Set<String> = setOf("mvcc", "merkle")
+        const val VALUE_ENGINE_MVCC: String = "mvcc"
+        const val VALUE_ENGINE_MVCC_DISK: String = "mvcc-disk"
+        const val VALUE_ENGINE_MERKLE: String = "merkle"
+        const val DEFAULT_VALUE_ENGINE: String = VALUE_ENGINE_MVCC
+        val VALUE_ENGINES: Set<String> = setOf(VALUE_ENGINE_MVCC, VALUE_ENGINE_MVCC_DISK, VALUE_ENGINE_MERKLE)
+
+        /** MVCC 系（RangeScan と跨レンジ SubmitTxn に対応する）のエンジンか。 */
+        fun isMvcc(valueEngine: String): Boolean =
+            valueEngine == VALUE_ENGINE_MVCC || valueEngine == VALUE_ENGINE_MVCC_DISK
         const val DEFAULT_PEER_HOST = "0.0.0.0"
         const val DEFAULT_PEER_PORT = 7444
         val DEFAULT_RAFT_CONNECT_TIMEOUT: Duration = 5.seconds
