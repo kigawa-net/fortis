@@ -21,4 +21,8 @@ object RaftRpcMessageType {
     /** リーダーへの提案転送（1 ホップ）の要求・応答。 */
     const val FORWARD_PROPOSAL_REQUEST: Byte = 12
     const val FORWARD_PROPOSAL_RESPONSE: Byte = 13
+
+    /** 参加者レンジのリーダーへの提案転送（1 ホップ）の要求・応答。 */
+    const val FORWARD_PARTICIPANT_PROPOSAL_REQUEST: Byte = 14
+    const val FORWARD_PARTICIPANT_PROPOSAL_RESPONSE: Byte = 15
 }

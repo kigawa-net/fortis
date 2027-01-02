@@ -22,8 +22,9 @@ import net.kigawa.fortis.raft.txn.KvTransactionState
  * - `SubmitTxn`: ジャーナルを持つ（複数レンジ）構成では単一レンジの提出も含めて
  *   [KvTransactionCoordinator] の journal 2PC で確定し、ジャーナルのリーダーでないノードは
  *   リーダーへ 1 ホップ転送する。転送された要求（[handleForwarded]）をさらに転送することはなく、
- *   リーダーでなければ `NOT_LEADER` を返す。ジャーナルを持たない構成では単一レンジは
- *   [Submit] と同じ経路、跨レンジは不可
+ *   リーダーでなければ `NOT_LEADER` を返す。2PC の参加者提案はコーディネーターが各参加レンジの
+ *   リーダーへ直接または転送で送る（転送経路とリーダーヒントが無い参加レンジがあれば `Unavailable`）。
+ *   ジャーナルを持たない構成では単一レンジは [Submit] と同じ経路、跨レンジは不可
  * - `Scan`: prefix が単一レンジに収まるならそこへ。複数レンジ構成での空 prefix や、
  *   境界を跨ぐ prefix は `INVALID_ARGUMENT`（複数レンジの走査は `RangeScan` を使う）
  * - `RangeScan`: [rangeScan] に委譲
@@ -121,11 +122,14 @@ class MultiGroupKvService(
                 hint,
             )
         }
-        // 2PC の提案は参加レンジのリーダーからも行う。参加レンジの転送は後続スライス
+        // 2PC の提案は参加レンジのリーダーからも行う。転送経路とリーダーヒントが無い
+        // 参加レンジがあれば、確定処理に入る前に UNAVAILABLE で返す
         val rangeIds = request.batch.keys().map(router::rangeIdOf).toSet()
-        val notLed = transactions.rangesNotLedHere(rangeIds)
-        if (notLed.isNotEmpty()) {
-            return KvResponse.Unavailable("participant range leader is on another node: ${notLed.sorted().joinToString(",")}")
+        val unreachable = transactions.rangesNotReachable(rangeIds)
+        if (unreachable.isNotEmpty()) {
+            return KvResponse.Unavailable(
+                "participant range leader is on another node: ${unreachable.sorted().joinToString(",")}",
+            )
         }
         return try {
             val submission = transactions.submit(

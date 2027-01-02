@@ -1,9 +1,10 @@
 # KV トランザクション公開 API の設計
 
-状態: **slice 2 を実装済み（ジャーナルへの提案転送まで）**。
+状態: **slice 2 を実装済み（提案転送 案 2）**。
 `KvRequest.SubmitTxn` / codec と `MultiGroupKvService` の経路、`KvTransactionCoordinator.submit` の
-冪等提出、サーバへの journal グループ配線、ジャーナルのフォロワーからリーダーへの提案転送
-（`ForwardProposal`、1 ホップ）までを実装した。参加レンジへの転送と `Submit` のフォロワー受付は未実装。
+冪等提出、サーバへの journal グループ配線、ジャーナルと参加レンジのリーダーへの提案転送
+（`ForwardProposal` / `ForwardParticipantProposal`、1 ホップ）までを実装した。
+`Submit` のフォロワー受付は未実装。
 
 対象: #24 の残件「レンジを跨ぐ一括更新」。現在の KV サーバは、レンジを跨ぐ
 `Submit`（条件付き batch）を `INVALID_ARGUMENT` で拒否する
@@ -120,7 +121,9 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 1. **slice 1**: プロトコル型・codec・`MultiGroupKvService` の `SubmitTxn` 経路
    （単一レンジ → 既存経路、跨レンジ → 2PC）。リーダー配置は「案 1」で開始し、
    全レンジのリーダーでないノードは `NOT_LEADER` / `UNAVAILABLE` を返す
-2. **slice 2**: `ForwardProposal` フレームと転送経路（案 2）。KV API のフォロワー受付にも使う
+2. **slice 2**: `ForwardProposal` / `ForwardParticipantProposal` フレームと転送経路（案 2）。
+   クライアント提案のフォロワー受付と、ジャーナルリーダーから参加レンジリーダーへの参加者提案転送
+   （KV API のフォロワー受付は未実装）
 3. **slice 3**: メトリクス配線、`TxnStatus` の検討（#33 SDK）、docs
 
 未決（この doc で決めないこと）: 跨レンジ分岐（方式 C）、対話セッション、
@@ -147,21 +150,30 @@ B は既存の部品と一致する。`KvTransactionCoordinator` の 2PC は
 
 slice 2 で実装済み:
 
-- 提案転送（案 2、5 節）: ピア RPC に `RaftRpcMessage.ForwardProposal / ForwardProposalResult`
-  （type 12 / 13、KvApiCodec で要求・応答を内包）を追加。ジャーナルのフォロワーに届いた
-  `SubmitTxn` は、既知のジャーナルリーダーへ 1 ホップで転送され、転送先ノードの KV サービス
-  （メトリクス・要求ログ込み）が処理する。転送先がさらに転送することはなく、参加レンジの
-  リーダーが他ノードなら `Unavailable` がそのまま返る。転送の受け口は `RaftGroupManager.forwardSink`、
-  送信側は `MultiGroupKvService` の `forwardSubmitTxn`。転送が無い構成（ピアなし・単一レンジ・
-  テスト）では従来どおり `NOT_LEADER`（ヒント付き）
+- 提案転送（案 2、5 節）
+  - クライアント提案: ピア RPC に `RaftRpcMessage.ForwardProposal / ForwardProposalResult`
+    （type 12 / 13、KvApiCodec で要求・応答を内包）を追加。ジャーナルのフォロワーに届いた
+    `SubmitTxn` は、既知のジャーナルリーダーへ 1 ホップで転送され、転送先ノードの KV サービス
+    （メトリクス・要求ログ込み）が処理する。転送先がさらに転送することはない。転送の受け口は
+    `RaftGroupManager.forwardSink`、送信側は `MultiGroupKvService` の `forwardSubmitTxn`。
+    転送が無い構成（ピアなし・単一レンジ・テスト）では従来どおり `NOT_LEADER`（ヒント付き）
+  - 参加者提案: ピア RPC に `RaftRpcMessage.ForwardParticipantProposal /
+    ForwardParticipantProposalResult`（type 14 / 15、`ConditionalBatchCodec` で参加者 batch を内包）を
+    追加。ジャーナルリーダーのコーディネーターは、自分がリーダーでない参加レンジの
+    PREPARE / COMMIT_PREPARED / APPLY を、そのレンジの既知のリーダーへグループ付きピア RPC で
+    1 ホップ転送する（`RpcRaftTransport.forwardParticipantProposal`）。受信側は
+    `RaftGroupManager.handleRpc` が対象レンジのグループへ提案し、転送先がリーダーでなければ
+    再転送せず `OutcomeUnknown` を返す。コーディネーターは `KvTransactionOutcomeUnknownException`
+    に写像し、クライアントには `OutcomeUnknown` が返る（確定判断はジャーナルに残り、同じ要求の
+    再送・`recover()` で進む）。転送経路（ピアなし）やリーダーヒントが無い参加レンジがある場合は
+    `Unavailable` を返す（案 1 のフォールバック）
 - 単一レンジの提出もジャーナル経由に統一したため、同じ `(principal, requestId)` の冪等性は
   複数レンジ構成では 1 つの名前空間で扱える（slice 1 の「使い回さないこと」の制約は廃止）
 
 slice の残件（slice 3 または #24 の残件）:
 
-- ジャーナルのリーダーでも参加レンジのリーダーでなければ `Unavailable` を返す（案 1 のフォールバック）。
-  参加レンジへの提案の転送（コーディネーターが各レンジのリーダーへ PREPARE / APPLY を転送する経路）は
-  次のスライス
+- 参加レンジのリーダーが不明な間（選挙の過渡期）は `Unavailable` を返す。選挙完了後は次の提出で
+  転送される
 - abort の応答は `Stored(KvReceipt(logIndex, Rejected(-1, 0, logIndex)))`。
   どの条件が失敗したかは参加者ごとの失敗位置を公開側の条件列に写像していないため、`failedCondition` は `-1`
 - 公開 API 由来の完了済み記録は `collectGarbage` の対象外（冪等再試行を壊さないため。retention は #80）。

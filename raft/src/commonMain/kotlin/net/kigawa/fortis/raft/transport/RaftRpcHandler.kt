@@ -46,6 +46,8 @@ class RaftRpcHandler(
         )
 
         is RaftRpcMessage.ForwardProposalResult,
+        is RaftRpcMessage.ForwardParticipantProposal,
+        is RaftRpcMessage.ForwardParticipantProposalResult,
         is RaftRpcMessage.TimeoutNowResult,
         is RaftRpcMessage.SnapshotChunkResult,
         is RaftRpcMessage.RequestVoteResult,

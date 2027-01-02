@@ -16,5 +16,6 @@ internal fun RaftRpcMessage.senderId(): String = when (this) {
     is RaftRpcMessage.InstallSnapshot -> request.leaderId
     is RaftRpcMessage.TimeoutNow -> request.leaderId
     is RaftRpcMessage.ForwardProposal -> senderId
+    is RaftRpcMessage.ForwardParticipantProposal -> senderId
     else -> throw RaftTransportException("Raft RPC server received a response message")
 }
