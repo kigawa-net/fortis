@@ -6,6 +6,7 @@ import net.kigawa.fortis.raft.batch.ConditionalBatchCodec
 import net.kigawa.fortis.raft.append.AppendEntriesRequest
 import net.kigawa.fortis.raft.append.AppendEntriesResponse
 import net.kigawa.fortis.raft.kv.KvApiCodec
+import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.log.RaftLogEntryPayload
 import net.kigawa.fortis.raft.snapshot.InstallSnapshotChunk
@@ -105,6 +106,16 @@ class RaftRpcCodec(
                 type = RaftRpcMessageType.FORWARD_PROPOSAL_RESPONSE
                 // 応答は KV API の codec でそのまま載せる
                 KvApiCodec.encodeResponse(message.response)
+            }
+
+            is RaftRpcMessage.ForwardParticipantProposal -> {
+                type = RaftRpcMessageType.FORWARD_PARTICIPANT_PROPOSAL_REQUEST
+                encodeForwardParticipantProposal(message)
+            }
+
+            is RaftRpcMessage.ForwardParticipantProposalResult -> {
+                type = RaftRpcMessageType.FORWARD_PARTICIPANT_PROPOSAL_RESPONSE
+                encodeForwardParticipantProposalResult(message.outcome)
             }
         }
         require(payload.size <= maxPayloadLength) {
@@ -255,6 +266,27 @@ class RaftRpcCodec(
         request.copyInto(payload, 8 + sender.size + principal.size)
         return payload
     }
+
+    private fun encodeForwardParticipantProposal(message: RaftRpcMessage.ForwardParticipantProposal): ByteArray {
+        require(message.senderId.isNotEmpty()) { "Forward participant proposal sender must not be empty" }
+        val sender = message.senderId.encodeToByteArray(throwOnInvalidSequence = true)
+        val request = ConditionalBatchCodec.encode(message.request)
+        val payload = ByteArray(requirePayloadSize(4 + sender.size + request.size))
+        writeInt(payload, 0, sender.size)
+        sender.copyInto(payload, 4)
+        request.copyInto(payload, 4 + sender.size)
+        return payload
+    }
+
+    private fun encodeForwardParticipantProposalResult(outcome: ParticipantProposalOutcome): ByteArray =
+        when (outcome) {
+            is ParticipantProposalOutcome.Settled -> ByteArray(2).also {
+                it[0] = OUTCOME_SETTLED
+                writeBoolean(it, 1, outcome.applied)
+            }
+            ParticipantProposalOutcome.DigestMismatch -> byteArrayOf(OUTCOME_DIGEST_MISMATCH)
+            ParticipantProposalOutcome.OutcomeUnknown -> byteArrayOf(OUTCOME_UNKNOWN)
+        }
 
     private fun encodeTimeoutNow(request: TimeoutNowRequest): ByteArray {
         requireTerm(request.term)
@@ -448,6 +480,8 @@ class RaftRpcCodec(
         RaftRpcMessageType.TIMEOUT_NOW_RESPONSE -> decodeTimeoutNowResponse(data, start, end)
         RaftRpcMessageType.FORWARD_PROPOSAL_REQUEST -> decodeForwardProposal(data, start, end)
         RaftRpcMessageType.FORWARD_PROPOSAL_RESPONSE -> decodeForwardProposalResponse(data, start, end)
+        RaftRpcMessageType.FORWARD_PARTICIPANT_PROPOSAL_REQUEST -> decodeForwardParticipantProposal(data, start, end)
+        RaftRpcMessageType.FORWARD_PARTICIPANT_PROPOSAL_RESPONSE -> decodeForwardParticipantProposalResult(data, start, end)
         else -> corrupted("Unknown Raft RPC message type: $type")
     }
 
@@ -477,6 +511,48 @@ class RaftRpcCodec(
             return corrupted("Invalid forward proposal response: ${failure.message}")
         }
         return PayloadResult.Success(RaftRpcMessage.ForwardProposalResult(response))
+    }
+
+    private fun decodeForwardParticipantProposal(data: ByteArray, start: Int, end: Int): PayloadResult {
+        if (end - start < 5) return corrupted("Truncated forward participant proposal payload")
+        val senderSize = readInt(data, start)
+        if (senderSize <= 0 || start + 4 + senderSize >= end) {
+            return corrupted("Invalid forward participant proposal sender length")
+        }
+        val sender = decodeString(data, start + 4, start + 4 + senderSize)
+            ?: return corrupted("Invalid forward participant proposal sender encoding")
+        val requestStart = start + 4 + senderSize
+        val request = try {
+            ConditionalBatchCodec.decode(data.copyOfRange(requestStart, end))
+        } catch (failure: Exception) {
+            return corrupted("Invalid forward participant proposal request: ${failure.message}")
+        }
+        return PayloadResult.Success(RaftRpcMessage.ForwardParticipantProposal(sender, request))
+    }
+
+    private fun decodeForwardParticipantProposalResult(data: ByteArray, start: Int, end: Int): PayloadResult {
+        if (start >= end) return corrupted("Truncated forward participant proposal result")
+        val outcome = when (data[start]) {
+            OUTCOME_SETTLED -> {
+                if (end - start != 2) return corrupted("Invalid forward participant proposal result length")
+                val applied = readBoolean(data[start + 1])
+                    ?: return corrupted("Invalid forward participant proposal applied flag")
+                ParticipantProposalOutcome.Settled(applied)
+            }
+
+            OUTCOME_DIGEST_MISMATCH -> {
+                if (end - start != 1) return corrupted("Invalid forward participant proposal result length")
+                ParticipantProposalOutcome.DigestMismatch
+            }
+
+            OUTCOME_UNKNOWN -> {
+                if (end - start != 1) return corrupted("Invalid forward participant proposal result length")
+                ParticipantProposalOutcome.OutcomeUnknown
+            }
+
+            else -> return corrupted("Unknown forward participant proposal outcome: ${data[start]}")
+        }
+        return PayloadResult.Success(RaftRpcMessage.ForwardParticipantProposalResult(outcome))
     }
 
     private fun decodeTimeoutNow(data: ByteArray, start: Int, end: Int): PayloadResult {
@@ -836,6 +912,9 @@ class RaftRpcCodec(
         private const val NO_OP: Byte = 3
         private const val CONDITIONAL_BATCH: Byte = 4
         private const val COLLECT_GARBAGE: Byte = 5
+        private const val OUTCOME_SETTLED: Byte = 1
+        private const val OUTCOME_DIGEST_MISMATCH: Byte = 2
+        private const val OUTCOME_UNKNOWN: Byte = 3
         private val MAGIC = byteArrayOf(
             'F'.code.toByte(),
             'R'.code.toByte(),
@@ -855,6 +934,8 @@ class RaftRpcCodec(
             RaftRpcMessageType.TIMEOUT_NOW_RESPONSE,
             RaftRpcMessageType.FORWARD_PROPOSAL_REQUEST,
             RaftRpcMessageType.FORWARD_PROPOSAL_RESPONSE,
+            RaftRpcMessageType.FORWARD_PARTICIPANT_PROPOSAL_REQUEST,
+            RaftRpcMessageType.FORWARD_PARTICIPANT_PROPOSAL_RESPONSE,
         )
     }
 }

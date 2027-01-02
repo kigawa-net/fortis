@@ -6,14 +6,20 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.kigawa.fortis.raft.RaftCommand
 import net.kigawa.fortis.raft.StorageEngineStateMachine
+import net.kigawa.fortis.raft.batch.BatchOutcome
+import net.kigawa.fortis.raft.batch.ConditionalBatchClient
+import net.kigawa.fortis.raft.batch.ConditionalBatchRequest
+import net.kigawa.fortis.raft.batch.ConditionalBatchResponse
 import net.kigawa.fortis.raft.kv.KvRequest
 import net.kigawa.fortis.raft.kv.KvResponse
+import net.kigawa.fortis.raft.leader.LeaderNode
 import net.kigawa.fortis.raft.log.RaftLogEntry
 import net.kigawa.fortis.raft.runtime.RaftReadLeadershipLostException
 import net.kigawa.fortis.raft.runtime.RaftReadNotLeaderException
 import net.kigawa.fortis.raft.runtime.RaftProposalNotLeaderException
 import net.kigawa.fortis.raft.runtime.RaftRuntime
 import net.kigawa.fortis.raft.scan.ScanEntry
+import net.kigawa.fortis.raft.txn.ParticipantProposalOutcome
 import net.kigawa.fortis.raft.transport.RaftPeerResolver
 import net.kigawa.fortis.raft.transport.RaftRpcHandler
 import net.kigawa.fortis.raft.transport.RaftTransportException
@@ -419,6 +425,17 @@ class RaftGroupManager(
             }
             return GroupRaftRpcMessage(request.groupId, RaftRpcMessage.ForwardProposalResult(sink(inbound.principal, inbound.request)))
         }
+        if (inbound is RaftRpcMessage.ForwardParticipantProposal) {
+            if (inbound.senderId.isEmpty() || inbound.senderId == nodeId) {
+                throw RaftTransportException("Invalid proposal forwarder: ${inbound.senderId}")
+            }
+            val target = registryLock.withLock { groups[RangeId(request.groupId)] }
+                ?: throw RaftTransportException("Unknown Raft group: ${request.groupId}")
+            return GroupRaftRpcMessage(
+                request.groupId,
+                RaftRpcMessage.ForwardParticipantProposalResult(forwardParticipant(target, inbound.request)),
+            )
+        }
         val group = registryLock.withLock { groups[RangeId(request.groupId)] }
             ?: throw RaftTransportException("Unknown Raft group: ${request.groupId}")
         return group.rpcLock.withLock {
@@ -427,6 +444,26 @@ class RaftGroupManager(
                 throw RaftTransportException("Raft peer $sender is unavailable in group ${request.groupId}")
             }
             GroupRaftRpcMessage(request.groupId, group.handler.handle(request.message))
+        }
+    }
+
+    /**
+     * 転送された 2PC の参加者提案を、このノードの対象レンジグループへ提案する
+     * （docs/kv-transaction-protocol.md 5 節 案 2）。リーダーでなければ再転送せず
+     * [ParticipantProposalOutcome.OutcomeUnknown] を返す（1 ホップ制限）。
+     */
+    private suspend fun forwardParticipant(
+        group: Group,
+        request: ConditionalBatchRequest,
+    ): ParticipantProposalOutcome {
+        if (group.runtime.currentNode !is LeaderNode) {
+            return ParticipantProposalOutcome.OutcomeUnknown
+        }
+        return when (val response = ConditionalBatchClient(group.runtime).submit(request)) {
+            is ConditionalBatchResponse.Stored ->
+                ParticipantProposalOutcome.Settled(response.receipt.outcome is BatchOutcome.Applied)
+            ConditionalBatchResponse.DigestMismatch -> ParticipantProposalOutcome.DigestMismatch
+            ConditionalBatchResponse.OutcomeUnknown -> ParticipantProposalOutcome.OutcomeUnknown
         }
     }
 

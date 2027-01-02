@@ -51,6 +51,12 @@ class KvTransactionCoordinator(
     ranges: Map<String, RaftRuntime>,
     private val journalRuntime: RaftRuntime,
     private val metrics: FortisMetrics? = null,
+    /**
+     * 参加レンジのリーダーが他ノードのとき、そのリーダーへ参加者提案を 1 ホップ転送する経路
+     * （docs/kv-transaction-protocol.md 5 節 案 2）。[net.kigawa.fortis.raft.txn.ParticipantProposalOutcome]
+     * を返す。null なら転送せず、リーダーでない参加レンジへの提案は結果不明になる。
+     */
+    private val forwardParticipant: (suspend (nodeId: String, rangeId: String, request: ConditionalBatchRequest) -> ParticipantProposalOutcome)? = null,
 ) {
     private val ranges = ranges.toMap()
     private val clients = this.ranges.mapValues { (_, runtime) -> ConditionalBatchClient(runtime) }
@@ -144,15 +150,24 @@ class KvTransactionCoordinator(
     suspend fun journalLeaderHint(): String? = journalRuntime.knownLeaderId()
 
     /**
-     * 指定レンジのうち、このノードがリーダーでないレンジを返す（案 1 のフォールバック）。
-     *
-     * 2PC の提案はジャーナルと全参加レンジのリーダーから行う必要があるため、
-     * 空でない場合は提出を受け付けられない（転送は slice 2 の `ForwardProposal`）。
+     * 指定レンジのうち、このノードがリーダーでないレンジを返す。
+     * 転送経路（[forwardParticipant]）が無い構成では、空でない場合は提出を受け付けられない。
      */
     fun rangesNotLedHere(rangeIds: Collection<String>): List<String> =
         rangeIds.filter { rangeId ->
             val runtime = ranges.getValue(rangeId)
             runtime.currentNode !is LeaderNode
+        }
+
+    /**
+     * 指定レンジのうち、このノードから 2PC の参加者提案を送れないレンジを返す。
+     * 自分がリーダーでないレンジでも、転送経路があり既知のリーダー（ヒント）があれば送れる。
+     */
+    suspend fun rangesNotReachable(rangeIds: Collection<String>): List<String> =
+        rangeIds.filter { rangeId ->
+            val runtime = ranges.getValue(rangeId)
+            runtime.currentNode !is LeaderNode &&
+                (forwardParticipant == null || runtime.knownLeaderId() == null)
         }
 
     /**
@@ -504,7 +519,7 @@ class KvTransactionCoordinator(
                         .map { batch ->
                             {
                                 val commit = batch.request.withMode(id.value, BatchMode.COMMIT_PREPARED)
-                                check(clients.getValue(batch.rangeId).submitFor(id, commit)) {
+                                check(submitParticipant(id, batch.rangeId, commit)) {
                                     "A prepared transaction must accept its commit decision"
                                 }
                             }
@@ -548,19 +563,46 @@ class KvTransactionCoordinator(
     private suspend fun execute(id: TxnId, batches: List<RangeBatch>): JournalPhase {
         if (batches.size == 1) {
             val batch = batches.single()
-            val applied = clients.getValue(batch.rangeId).submitFor(id, batch.request)
+            val applied = submitParticipant(id, batch.rangeId, batch.request)
             return if (applied) JournalPhase.COMMITTED else JournalPhase.ABORTED
         }
         val results = fanOut(
             batches.map { batch ->
                 {
                     val prepare = batch.request.withMode(id.value + PREPARED_BATCH_SUFFIX, BatchMode.PREPARE)
-                    clients.getValue(batch.rangeId).submitFor(id, prepare)
+                    submitParticipant(id, batch.rangeId, prepare)
                 }
             },
         )
         results.firstOrNull { it.isFailure }?.getOrThrow()
         return if (results.all { it.getOrThrow() }) JournalPhase.PREPARED else JournalPhase.ABORTED
+    }
+
+    /**
+     * 参加レンジへ 2PC の提案を提出する。自分がリーダーなら直接、そうでなければ既知の
+     * レンジリーダーへ 1 ホップ転送する（docs/kv-transaction-protocol.md 5 節 案 2）。
+     * 転送できない・結果不明なら [KvTransactionOutcomeUnknownException] を投げ、
+     * 確定判断はジャーナルに残して再送・[recover] に任せる。
+     */
+    private suspend fun submitParticipant(
+        id: TxnId,
+        rangeId: String,
+        request: ConditionalBatchRequest,
+    ): Boolean {
+        val runtime = ranges.getValue(rangeId)
+        if (runtime.currentNode is LeaderNode) {
+            return clients.getValue(rangeId).submitFor(id, request)
+        }
+        val forwarder = forwardParticipant
+        val leaderId = runtime.knownLeaderId()
+        if (forwarder == null || leaderId == null) {
+            throw KvTransactionOutcomeUnknownException(id)
+        }
+        return when (val outcome = forwarder(leaderId, rangeId, request)) {
+            is ParticipantProposalOutcome.Settled -> outcome.applied
+            ParticipantProposalOutcome.DigestMismatch -> throw KvTransactionDigestMismatchException(id)
+            ParticipantProposalOutcome.OutcomeUnknown -> throw KvTransactionOutcomeUnknownException(id)
+        }
     }
 
     private fun checkRoute(batch: RangeBatch) {
