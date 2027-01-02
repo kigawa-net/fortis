@@ -101,6 +101,9 @@ fsync の失敗が「不明」になる点は、KV の `OutcomeUnknown`（同じ
 スナップショットの publish とインストールは、クラッシュ後の再開で
 「旧世代または新世代のどちらかの有効な状態」に収束することをテストで資格付けしている
 （`SnapshotPublicationTest` / `SnapshotDurabilityTest` / `FileRaftPersistentStateCrashTest` 等）。
+Raft ログの append / truncate / compaction publish / reopen 境界の障害は `RaftLogFileAccess` の
+注入シームを使う `FileRaftLogCrashTest` で、部分書き込み・fsync 失敗・rename / dir fsync 失敗後の
+再起動と回復を検証している。
 本 doc はそれらの下支えとなる `io` 層の挙動を明示したものであり、新たな資格の主張を追加しない。
 
 ## 9. 残件（資格付けを進めるため）

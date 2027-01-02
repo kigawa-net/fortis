@@ -3,18 +3,12 @@ package net.kigawa.fortis.raft.log
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.kigawa.fortis.io.fs.FortisFile
-import net.kigawa.fortis.io.fs.FsFileNotFoundException
-import net.kigawa.fortis.io.fs.openRead
-import net.kigawa.fortis.io.fs.openWrite
 import net.kigawa.fortis.raft.log.codec.RaftLogCodec
 import net.kigawa.fortis.raft.log.codec.RaftLogDecodeResult
 import net.kigawa.fortis.raft.metrics.FortisMetrics
 import net.kigawa.fortis.raft.metrics.RaftMetrics
-
 import net.kigawa.fortis.raft.snapshot.SnapshotMetadata
-import net.kigawa.fortis.raft.snapshot.replaceSnapshotFile
 import net.kigawa.fortis.raft.snapshot.snapshotChecksum
-import net.kigawa.fortis.raft.snapshot.syncSnapshotFile
 
 class FileRaftLog private constructor(
     private val file: FortisFile,
@@ -23,6 +17,7 @@ class FileRaftLog private constructor(
     private var fileSize: Long,
     private var base: SnapshotMetadata? = null,
     private val metrics: FortisMetrics? = null,
+    private val access: RaftLogFileAccess = FortisRaftLogFileAccess,
 ) : RaftLog {
     private val mutex = Mutex()
     private var publicationFailed = false
@@ -56,7 +51,7 @@ class FileRaftLog private constructor(
             offset += entry.length
         }
         try {
-            replaceSnapshotFile(file, bytes)
+            access.replaceAndSync(file, bytes)
         } catch (failure: Throwable) {
             publicationFailed = true
             throw failure
@@ -106,20 +101,7 @@ class FileRaftLog private constructor(
 
         val bytes = codec.encode(entry)
         val offset = fileSize
-        file.openWrite(isCreate = true) { output ->
-            var dataOffset = 0
-            while (dataOffset < bytes.size) {
-                val written = output.writeAt(
-                    offset = offset + dataOffset,
-                    data = bytes,
-                    dataOffset = dataOffset,
-                    length = bytes.size - dataOffset,
-                )
-                check(written > 0) { "Raft log write made no progress" }
-                dataOffset += written
-            }
-            output.sync()
-        }
+        access.appendAndSync(file, offset, bytes)
         index[entry.index] = RaftLogIndexEntry(offset, bytes.size)
         fileSize += bytes.size
         metrics?.incrementCounter(RaftMetrics.LOG_ENTRIES_APPENDED)
@@ -132,10 +114,7 @@ class FileRaftLog private constructor(
         checkPublication()
         require(index > (base?.lastIncludedIndex ?: 0)) { "Raft log index must be positive" }
         val firstRemoved = this.index[index] ?: return@withLock
-        file.openWrite(isCreate = true) { output ->
-            output.truncate(firstRemoved.offset)
-            output.sync()
-        }
+        access.truncateAndSync(file, firstRemoved.offset)
         val removedIndexes = this.index.keys.filter { it >= index }
         for (removedIndex in removedIndexes) {
             this.index.remove(removedIndex)
@@ -146,27 +125,8 @@ class FileRaftLog private constructor(
         Unit
     }
 
-    private suspend fun readExact(offset: Long, length: Int): ByteArray {
-        val bytes = ByteArray(length)
-        file.openRead { input ->
-            var dataOffset = 0
-            while (dataOffset < bytes.size) {
-                val read = input.readAt(
-                    offset = offset + dataOffset,
-                    buffer = bytes,
-                    bufferOffset = dataOffset,
-                    length = bytes.size - dataOffset,
-                )
-                if (read <= 0) {
-                    throw RaftLogCorruptionException(
-                        "Unexpected EOF in Raft log at offset ${offset + dataOffset}",
-                    )
-                }
-                dataOffset += read
-            }
-        }
-        return bytes
-    }
+    private suspend fun readExact(offset: Long, length: Int): ByteArray =
+        access.readExact(file, offset, length)
 
     companion object {
         private val BASE_MAGIC = byteArrayOf(70, 82, 76, 66)
@@ -185,10 +145,17 @@ class FileRaftLog private constructor(
             file: FortisFile,
             codec: RaftLogCodec = RaftLogCodec(),
             metrics: FortisMetrics? = null,
+        ): FileRaftLog = openWithAccess(file, codec, metrics, FortisRaftLogFileAccess)
+
+        internal suspend fun openWithAccess(
+            file: FortisFile,
+            codec: RaftLogCodec = RaftLogCodec(),
+            metrics: FortisMetrics? = null,
+            access: RaftLogFileAccess,
         ): FileRaftLog {
-            val data = readAll(file) ?: run {
-                file.openWrite(isCreate = true) { output -> output.sync() }
-                return FileRaftLog(file, codec, mutableMapOf(), 0, metrics = metrics)
+            val data = access.readAll(file) ?: run {
+                access.createEmpty(file)
+                return FileRaftLog(file, codec, mutableMapOf(), 0, metrics = metrics, access = access)
             }
             val index = linkedMapOf<Long, RaftLogIndexEntry>()
             var base: SnapshotMetadata? = null
@@ -223,10 +190,7 @@ class FileRaftLog private constructor(
                     }
 
                     RaftLogDecodeResult.Incomplete -> {
-                        file.openWrite(isCreate = true) { output ->
-                            output.truncate(offset.toLong())
-                            output.sync()
-                        }
+                        access.truncateAndSync(file, offset.toLong())
                         break
                     }
 
@@ -237,42 +201,8 @@ class FileRaftLog private constructor(
                     }
                 }
             }
-            if (base != null) syncSnapshotFile(file)
-            return FileRaftLog(file, codec, index, offset.toLong(), base, metrics)
-        }
-
-        private suspend fun readAll(file: FortisFile): ByteArray? {
-            var result: ByteArray? = null
-            try {
-                file.openRead { input ->
-                    val size = input.size()
-                    if (size > Int.MAX_VALUE) {
-                        throw RaftLogCorruptionException(
-                            "Raft log file is too large: $size",
-                        )
-                    }
-                    val data = ByteArray(size.toInt())
-                    var offset = 0
-                    while (offset < data.size) {
-                        val read = input.readAt(
-                            offset = offset.toLong(),
-                            buffer = data,
-                            bufferOffset = offset,
-                            length = data.size - offset,
-                        )
-                        if (read <= 0) {
-                            throw RaftLogCorruptionException(
-                                "Unexpected EOF in Raft log at offset $offset",
-                            )
-                        }
-                        offset += read
-                    }
-                    result = data
-                }
-            } catch (_: FsFileNotFoundException) {
-                return null
-            }
-            return result
+            if (base != null) access.syncExistingAndDirectory(file)
+            return FileRaftLog(file, codec, index, offset.toLong(), base, metrics, access)
         }
     }
 }
