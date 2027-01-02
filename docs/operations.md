@@ -28,6 +28,7 @@ Fortis KV サーバ（単一ノード / 3 voter の HA / 複数レンジ）の�
 | `fortis_raft_leader_changes_total` | 増え続けるとリーダーが不安定（4.4） |
 | `fortis_raft_snapshots_sent_total` / `fortis_raft_snapshots_installed_total` | 遅れたフォロワーや再参加したノードがスナップショットで追従すると増える |
 | `fortis_kv_requests_total{kind,response}` | `response="OutcomeUnknown"` / `Unavailable` が増えると確定できていない（4.2） |
+| `fortis_kv_request_duration_seconds{kind,response}` | 要求の処理時間（秒）のヒストグラム。`histogram_quantile(0.99, sum by (le) (rate(fortis_kv_request_duration_seconds_bucket[5m])))` などで p99 を見る。書き込みは合意と fsync を含むためディスクや過半数の遅延に敏感。閾値は実測 baseline（[benchmark.md](benchmark.md)）の後に決める |
 
 probe ポートは認証しない。kubelet と Prometheus が届く範囲にだけ出すこと。
 
@@ -60,6 +61,7 @@ probe ポートは認証しない。kubelet と Prometheus が届く範囲にだ
 | `FORTIS_HEARTBEAT_INTERVAL_MS must be less than FORTIS_ELECTION_TIMEOUT_MIN_MS` | タイマー設定の矛盾 |
 | `Another durable writer owns replica directory: ...` | 別プロセスが同じ `FORTIS_DATA_DIR` を掴んでいる（前の Pod が残っているなど）。ロックはプロセス終了で解放される |
 | `Replica data root must be an existing non-symlink directory` | `FORTIS_DATA_DIR` がシンボリックリンク。実ディレクトリを渡す |
+| `Directory sync is not supported for ...` | この JDK / OS / FS はディレクトリ flush 非対応（fail closed）。ローカル FS と対応 JDK を使う（[io-durability.md](io-durability.md) 3 節） |
 | `could not read X.509 certificates` / `must contain a PKCS#8 "BEGIN PRIVATE KEY" block` | 証明書か秘密鍵の形式（7 節） |
 | クライアント側で証明書エラー | サーバ証明書の SAN `fortis://raft/<nodeId>` と `FORTIS_NODE_ID` が一致していない。クライアントは接続先 nodeId と SAN を照合する |
 

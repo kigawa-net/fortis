@@ -1,5 +1,6 @@
 package net.kigawa.fortis.server
 
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.LongAdder
 import net.kigawa.fortis.raft.kv.KvRequest
@@ -17,6 +18,7 @@ import net.kigawa.fortis.raft.metrics.RaftMetrics
  *   `range` ラベルなしで出す
  * - KV API の要求数を `kind`（要求の型）と `response`（応答の型）で数える
  * - 型付きエラー（[KvResponse.Error]）は `fortis_kv_errors_total{kind,code}` でエラーコード別にも数える
+ * - 所要時間を渡された要求は `fortis_kv_request_duration_seconds` のヒストグラム（kind, response 別）に記録する
  * - リーダー状態と readiness は書き出し時に [FortisKvServer] から聞いた値で出す
  *
  * 名前は `fortis_` + [RaftMetrics] の名前（`.` は `_`、カウンタは `_total` 付き）。
@@ -26,6 +28,7 @@ internal class ServerMetrics(private val nodeId: String) {
     private val transactions = InMemoryMetrics()
     private val requests = ConcurrentHashMap<String, LongAdder>()
     private val errors = ConcurrentHashMap<String, LongAdder>()
+    private val durations = ConcurrentHashMap<String, HistogramState>()
 
     /** トランザクション・コーディネーターに渡す [FortisMetrics]。`/metrics` にはノード単位で出る。 */
     val transactionMetrics: FortisMetrics
@@ -35,13 +38,19 @@ internal class ServerMetrics(private val nodeId: String) {
     @Synchronized
     fun register(rangeId: String): FortisMetrics = InMemoryMetrics().also { groups[rangeId] = it }
 
-    /** KV API の要求と応答を 1 件数える。型付きエラーは [KvErrorCode] 別にも数える。 */
-    fun countRequest(request: KvRequest, response: KvResponse) {
+    /**
+     * KV API の要求と応答を 1 件数える。型付きエラーは [KvErrorCode] 別にも数える。
+     * [durationNanos] を渡した場合は所要時間のヒストグラムにも記録する。
+     */
+    fun countRequest(request: KvRequest, response: KvResponse, durationNanos: Long? = null) {
         val kind = request::class.simpleName ?: "Unknown"
         val result = response::class.simpleName ?: "Unknown"
         requests.computeIfAbsent("$kind/$result") { LongAdder() }.increment()
         if (response is KvResponse.Error) {
             errors.computeIfAbsent("$kind/${response.code.name}") { LongAdder() }.increment()
+        }
+        if (durationNanos != null) {
+            durations.computeIfAbsent("$kind/$result") { HistogramState() }.observe(durationNanos)
         }
     }
 
@@ -67,7 +76,7 @@ internal class ServerMetrics(private val nodeId: String) {
                 help = spec.help,
                 samples = snapshots.map { (rangeId, snapshot) ->
                     val values = if (spec.counter) snapshot.counters else snapshot.gauges
-                    Sample(mapOf(RANGE_LABEL to rangeId), values[spec.source] ?: 0L)
+                    Sample(mapOf(RANGE_LABEL to rangeId), (values[spec.source] ?: 0L).toDouble())
                 },
             )
         }
@@ -78,7 +87,7 @@ internal class ServerMetrics(private val nodeId: String) {
                 name = prometheusName(spec.source, spec.counter),
                 type = if (spec.counter) "counter" else "gauge",
                 help = spec.help,
-                samples = listOf(Sample(emptyMap(), txnSnapshot.counters[spec.source] ?: 0L)),
+                samples = listOf(Sample(emptyMap(), (txnSnapshot.counters[spec.source] ?: 0L).toDouble())),
             )
         }
         // 表に無い名前も、記録されていれば同じ規則で出す（将来追加されるメトリクス取りこぼし防止）
@@ -91,7 +100,7 @@ internal class ServerMetrics(private val nodeId: String) {
                 help = null,
                 samples = snapshots.map { (rangeId, snapshot) ->
                     val values = if (counter) snapshot.counters else snapshot.gauges
-                    Sample(mapOf(RANGE_LABEL to rangeId), values[source] ?: 0L)
+                    Sample(mapOf(RANGE_LABEL to rangeId), (values[source] ?: 0L).toDouble())
                 },
             )
         }
@@ -103,7 +112,7 @@ internal class ServerMetrics(private val nodeId: String) {
             samples = counted.map { (key, count) ->
                 Sample(
                     mapOf(KIND_LABEL to key.substringBefore('/'), RESPONSE_LABEL to key.substringAfter('/')),
-                    count.sum(),
+                    count.sum().toDouble(),
                 )
             },
         )
@@ -112,7 +121,7 @@ internal class ServerMetrics(private val nodeId: String) {
             .map { (key, count) ->
                 Sample(
                     mapOf(KIND_LABEL to key.substringBefore('/'), CODE_LABEL to key.substringAfter('/')),
-                    count.sum(),
+                    count.sum().toDouble(),
                 )
             }
         families += Family(
@@ -121,25 +130,88 @@ internal class ServerMetrics(private val nodeId: String) {
             help = "KV API の型付きエラー応答数（kind=要求の型、code=[KvErrorCode]。[KvResponse.Error] のみ）",
             samples = errorSamples,
         )
+        val durationEntries = durations.entries
+            .sortedWith(compareBy({ it.key.substringBefore('/') }, { it.key.substringAfter('/') }))
+        if (durationEntries.isNotEmpty()) {
+            families += Family(
+                name = "$PREFIX$KV_REQUEST_DURATION_SECONDS",
+                type = "histogram",
+                help = "KV API 要求の処理時間（秒。kind=要求の型、response=応答の型。ReadIndex・合意・fsync を含む）",
+                samples = histogramSamples(durationEntries),
+            )
+        }
         families += Family(
             name = "$PREFIX${KV_IS_LEADER}",
             type = "gauge",
             help = "このノードがそのレンジのリーダーなら 1",
-            samples = snapshots.keys.map { Sample(mapOf(RANGE_LABEL to it), if (leader(it)) 1L else 0L) },
+            samples = snapshots.keys.map { Sample(mapOf(RANGE_LABEL to it), if (leader(it)) 1.0 else 0.0) },
         )
         families += Family(
             name = "$PREFIX${KV_READY}",
             type = "gauge",
             help = "全レンジでリーダーなら 1（`/ready` と同じ）",
-            samples = listOf(Sample(emptyMap(), if (ready) 1L else 0L)),
+            samples = listOf(Sample(emptyMap(), if (ready) 1.0 else 0.0)),
         )
         families += Family(
             name = "$PREFIX${KV_INFO}",
             type = "gauge",
             help = "起動構成（常に 1）",
-            samples = listOf(Sample(mapOf(NODE_LABEL to nodeId) + info, 1L)),
+            samples = listOf(Sample(mapOf(NODE_LABEL to nodeId) + info, 1.0)),
         )
         return PrometheusText.render(families)
+    }
+
+    /** kind / response 別の所要時間ヒストグラムのサンプル（累積バケット・sum・count）を組み立てる。 */
+    private fun histogramSamples(entries: List<Map.Entry<String, HistogramState>>): List<Sample> {
+        val familyName = "$PREFIX$KV_REQUEST_DURATION_SECONDS"
+        val samples = mutableListOf<Sample>()
+        for ((key, state) in entries) {
+            val kind = key.substringBefore('/')
+            val response = key.substringAfter('/')
+            var cumulative = 0L
+            for (index in BUCKET_BOUNDS.indices) {
+                cumulative += state.buckets[index].sum()
+                samples += Sample(
+                    linkedMapOf(KIND_LABEL to kind, RESPONSE_LABEL to response, LE_LABEL to BUCKET_LABELS[index]),
+                    cumulative.toDouble(),
+                    name = "${familyName}_bucket",
+                )
+            }
+            cumulative += state.buckets.last().sum()
+            samples += Sample(
+                linkedMapOf(KIND_LABEL to kind, RESPONSE_LABEL to response, LE_LABEL to "+Inf"),
+                cumulative.toDouble(),
+                name = "${familyName}_bucket",
+            )
+            samples += Sample(
+                linkedMapOf(KIND_LABEL to kind, RESPONSE_LABEL to response),
+                state.sumNanos.sum() / 1_000_000_000.0,
+                name = "${familyName}_sum",
+            )
+            samples += Sample(
+                linkedMapOf(KIND_LABEL to kind, RESPONSE_LABEL to response),
+                state.count.sum().toDouble(),
+                name = "${familyName}_count",
+            )
+        }
+        return samples
+    }
+
+    /** kind / response 別に所要時間（ナノ秒）をバケットへ数える。 */
+    private class HistogramState {
+        val buckets = Array(BUCKET_BOUNDS.size + 1) { LongAdder() }
+        val sumNanos = LongAdder()
+        val count = LongAdder()
+
+        fun observe(durationNanos: Long) {
+            var index = 0
+            while (index < BUCKET_BOUNDS.size && durationNanos > (BUCKET_BOUNDS[index] * 1_000_000_000.0).toLong()) {
+                index += 1
+            }
+            buckets[index].increment()
+            sumNanos.add(durationNanos)
+            count.increment()
+        }
     }
 
     private data class Spec(val source: String, val counter: Boolean, val help: String)
@@ -152,10 +224,20 @@ internal class ServerMetrics(private val nodeId: String) {
         const val RESPONSE_LABEL = "response"
         const val KV_REQUESTS = "kv_requests"
         const val KV_ERRORS = "kv_errors"
+        const val KV_REQUEST_DURATION_SECONDS = "kv_request_duration_seconds"
+        const val LE_LABEL = "le"
         const val KV_IS_LEADER = "kv_is_leader"
         const val KV_READY = "kv_ready"
         const val KV_INFO = "kv_info"
         const val CODE_LABEL = "code"
+
+        /** 要求の処理時間ヒストグラムのバケット上限（秒）。最後の +Inf は [histogramSamples] が足す。 */
+        val BUCKET_BOUNDS = doubleArrayOf(
+            0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+        )
+        val BUCKET_LABELS = BUCKET_BOUNDS.map { value ->
+            String.format(Locale.ROOT, "%.6f", value).trimEnd('0').trimEnd('.')
+        }
 
         /** Raft ランタイムと applier が記録するメトリクス（range ラベル付き）。トランザクション系は [TXN_METRICS]。 */
         val RAFT_METRICS = listOf(
@@ -203,8 +285,17 @@ internal class ServerMetrics(private val nodeId: String) {
 /** 同じ名前の時系列の集まり。[help] は無い場合がある。 */
 internal data class Family(val name: String, val type: String, val help: String?, val samples: List<Sample>)
 
-/** ラベル付きの測定値 1 件。 */
-internal data class Sample(val labels: Map<String, String>, val value: Long)
+/**
+ * ラベル付きの測定値 1 件。
+ *
+ * [name] を指定すると族の名前の代わりにその名前で出力する（ヒストグラムの `_bucket` など）。
+ * 整数値は小数を付けずに、小数は末尾の 0 を落として出力する。
+ */
+internal data class Sample(
+    val labels: Map<String, String>,
+    val value: Double,
+    val name: String? = null,
+)
 
 /** Prometheus text 形式（0.0.4）の書き出し。サンプルが無い族は出力しない。 */
 internal object PrometheusText {
@@ -216,15 +307,23 @@ internal object PrometheusText {
             family.help?.let { append("# HELP ").append(family.name).append(' ').append(escapeText(it)).append('\n') }
             append("# TYPE ").append(family.name).append(' ').append(family.type).append('\n')
             for (sample in family.samples) {
-                append(family.name)
+                append(sample.name ?: family.name)
                 if (sample.labels.isNotEmpty()) {
                     append('{')
                     append(sample.labels.entries.joinToString(",") { (name, value) -> "$name=\"${escapeLabel(value)}\"" })
                     append('}')
                 }
-                append(' ').append(sample.value).append('\n')
+                append(' ').append(formatValue(sample.value)).append('\n')
             }
         }
+    }
+
+    /** 整数なら小数点なし、そうでなければ小数 6 桁までで末尾の 0 を落とす。 */
+    internal fun formatValue(value: Double): String {
+        if (value.isFinite() && value == Math.floor(value) && Math.abs(value) < 1e15) {
+            return value.toLong().toString()
+        }
+        return String.format(Locale.ROOT, "%.6f", value).trimEnd('0').trimEnd('.')
     }
 
     fun escapeLabel(value: String): String =

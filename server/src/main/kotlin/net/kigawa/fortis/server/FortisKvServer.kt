@@ -19,6 +19,7 @@ import net.kigawa.fortis.io.fs.Fs
 import net.kigawa.fortis.io.fs.FortisFile
 import net.kigawa.fortis.io.fs.toJvmPath
 import net.kigawa.fortis.io.fs.JvmExclusiveFileOwner
+import net.kigawa.fortis.io.fs.verifyDirectorySyncSupport
 import net.kigawa.fortis.kv.engine.KvEngine
 import net.kigawa.fortis.kv.engine.MemoryKvRecordStore
 import net.kigawa.fortis.raft.FileRaftPersistentStateStore
@@ -235,6 +236,8 @@ class FortisKvServer private constructor(
          */
         suspend fun start(config: ServerConfig): FortisKvServer {
             val owner = JvmExclusiveFileOwner.tryAcquire(Files.createDirectories(config.dataDir))
+            // ディレクトリ flush に非対応の環境では、WAL / ログを開く前に起動を拒否する（fail closed）
+            Fs.getPath(owner.dataDirectory.toString()).toFile().verifyDirectorySyncSupport()
             val job = SupervisorJob()
             var peerChannel: NettyQuicRaftRpcChannel? = null
             var peerServer: NettyQuicRaftRpcServer? = null
@@ -416,14 +419,16 @@ class FortisKvServer private constructor(
                 // 転送された要求（handleForwarded）も同じ集計対象なので、1 ホップ制限を保持する
                 val counted: KvService = object : KvService {
                     override suspend fun handle(principal: String, request: KvRequest): KvResponse {
+                        val began = System.nanoTime()
                         val response = service.handle(principal, request)
-                        serverMetrics.countRequest(request, response)
+                        serverMetrics.countRequest(request, response, System.nanoTime() - began)
                         return response
                     }
 
                     override suspend fun handleForwarded(principal: String, request: KvRequest): KvResponse {
+                        val began = System.nanoTime()
                         val response = service.handleForwarded(principal, request)
-                        serverMetrics.countRequest(request, response)
+                        serverMetrics.countRequest(request, response, System.nanoTime() - began)
                         return response
                     }
                 }

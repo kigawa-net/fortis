@@ -44,7 +44,9 @@ Fortis `io` モジュール（[FortisFile](../io/src/commonMain/kotlin/net/kigaw
   確認済み（2027-01、`FileChannel.open(dir, READ).force(true)`）。他 JDK / Windows / ネットワーク FS では
   `IOException` になる可能性があり、その場合は例外として失敗する（暗黙の省略はしない）
 - JVM 経由でのディレクトリ flush が要求される環境では、起動時に 1 回この操作を実行して
-  対応有無を確定させる（fail closed）のが運用上の推奨
+  対応有無を確定させる（fail closed）。`FortisFile.verifyDirectorySyncSupport()` がこの検査を提供し、
+  KV サーバの起動時は writer ロック取得直後（WAL / ログを開く前）に呼ぶ。非対応なら
+  `Directory sync is not supported for ...` で起動しない
 
 ## 4. macOS の注意（電源断耐性を主張しない）
 
@@ -104,5 +106,4 @@ fsync の失敗が「不明」になる点は、KV の `OutcomeUnknown`（同じ
 ## 9. 残件（資格付けを進めるため）
 
 - [ ] 書き込み / fsync / rename / dirsync / close / 再開の各境界での決定論的 fault injection テストの拡充（独立プロセスでの reopen 検査を含む）
-- [ ] JVM の dir flush 対応有無の起動時 fail-closed チェックの一般化（3 節）
 - [ ] 対応環境での実測に基づく電源断資格（UPS / ドライブキャッシュ設定込み）と、Kivra #71/#64 等の下流 cutover gate への証跡提供

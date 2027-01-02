@@ -132,12 +132,55 @@ class ServerMetricsTest {
     }
 
     @Test
+    fun rendersKvRequestDurationHistogramWithCumulativeBuckets() = runBlocking<Unit> {
+        val metrics = ServerMetrics("n1")
+        metrics.register("default")
+        val get = KvRequest.GetWithRevision("g1", byteArrayOf(1))
+        val submit = KvRequest.Submit("r1", KvConditionalBatch(emptyList(), listOf(KvMutation.Put(byteArrayOf(1), byteArrayOf(2)))))
+
+        // 所要時間を渡さない要求はヒストグラムに載らない
+        metrics.countRequest(get, KvResponse.Absent)
+        assertFalse(metrics.render({ true }, true).lines().any { it.startsWith("fortis_kv_request_duration_seconds") })
+
+        // 0.5ms（境界ちょうど）・2ms・3s
+        metrics.countRequest(get, KvResponse.Value(byteArrayOf(1), 1), 500_000)
+        metrics.countRequest(get, KvResponse.Value(byteArrayOf(1), 1), 2_000_000)
+        metrics.countRequest(get, KvResponse.Value(byteArrayOf(1), 2), 3_000_000_000)
+        metrics.countRequest(submit, KvResponse.Error(KvErrorCode.NOT_LEADER, "x"), 100_000)
+
+        val lines = metrics.render({ true }, true).lines()
+        assertTrue("# TYPE fortis_kv_request_duration_seconds histogram" in lines)
+        val getPrefix = "fortis_kv_request_duration_seconds_bucket{kind=\"GetWithRevision\",response=\"Value\",le="
+        // 累積バケット: 0.5ms ちょうどは le="0.0005" に入る
+        assertTrue("${getPrefix}\"0.0005\"} 1" in lines)
+        assertTrue("${getPrefix}\"0.001\"} 1" in lines)
+        assertTrue("${getPrefix}\"0.0025\"} 2" in lines)
+        assertTrue("${getPrefix}\"2.5\"} 2" in lines)
+        // 3 秒は 5 秒バケットに入る
+        assertTrue("${getPrefix}\"5\"} 3" in lines)
+        assertTrue("${getPrefix}\"+Inf\"} 3" in lines)
+        assertTrue("fortis_kv_request_duration_seconds_sum{kind=\"GetWithRevision\",response=\"Value\"} 3.0025" in lines)
+        assertTrue("fortis_kv_request_duration_seconds_count{kind=\"GetWithRevision\",response=\"Value\"} 3" in lines)
+        // kind / response 別に分かれる
+        assertTrue("fortis_kv_request_duration_seconds_bucket{kind=\"Submit\",response=\"Error\",le=\"+Inf\"} 1" in lines)
+        assertTrue("fortis_kv_request_duration_seconds_sum{kind=\"Submit\",response=\"Error\"} 0.0001" in lines)
+    }
+
+    @Test
+    fun formatsSampleValuesWithoutTrailingNoise() {
+        assertEquals("0", PrometheusText.formatValue(0.0))
+        assertEquals("3", PrometheusText.formatValue(3.0))
+        assertEquals("0.0005", PrometheusText.formatValue(0.0005))
+        assertEquals("3.0025", PrometheusText.formatValue(3.0025))
+    }
+
+    @Test
     fun prometheusTextEscapesLabelValuesAndHelp() {
         val text = PrometheusText.render(
             listOf(
-                Family("demo_quotes", "gauge", "path with \"quotes\" and\nnewline", listOf(Sample(mapOf("path" to "a\"b\\c\nd"), 1))),
+                Family("demo_quotes", "gauge", "path with \"quotes\" and\nnewline", listOf(Sample(mapOf("path" to "a\"b\\c\nd"), 1.0))),
                 Family("demo_empty", "gauge", null, emptyList()),
-                Family("demo_plain", "counter", null, listOf(Sample(emptyMap(), 42))),
+                Family("demo_plain", "counter", null, listOf(Sample(emptyMap(), 42.0))),
             ),
         )
         assertEquals(
